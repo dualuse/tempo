@@ -106,7 +106,7 @@ public final class MetricsAndListeners {
     private static Handled handle(int record, ExecutorService shards, CacheClient cache) throws Exception {
         List<Long> persists = new ArrayList<>();
         int tries = 0;
-        Tempo.Trace t = Tempo.trace(POST, new Tempo.Options().strict(true));
+        Tempo.Trace t = Tempo.trace(POST, Tempo.Options.DEFAULTS.strict(true));
         try (t) {
             // This trace's own listener. Listeners run on whichever thread ends the span, so the plain
             // list is locked.

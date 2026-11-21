@@ -47,7 +47,7 @@ public final class StopwatchSteps {
     public static void main(String[] args) throws Exception {
         List<String> log = new ArrayList<>(); // stands in for the job's logger
         Checksum checksum = new Checksum();
-        Tempo.Trace t = Tempo.trace(IMPORT, new Tempo.Options().strict(true));
+        Tempo.Trace t = Tempo.trace(IMPORT, Tempo.Options.DEFAULTS.strict(true));
         // The old stopwatch logged one line at the end of the job; this does the same when the trace closes.
         t.printOnClose(line -> {
             log.add(line);

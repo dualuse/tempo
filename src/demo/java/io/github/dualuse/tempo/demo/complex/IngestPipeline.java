@@ -179,7 +179,7 @@ public final class IngestPipeline {
     }
 
     static void upload(List<Worker> decoders, Worker describer, Worker writer) throws Exception {
-        Tempo.Trace t = Tempo.trace(UPLOAD, new Tempo.Options().budget(BUDGET)
+        Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.budget(BUDGET)
                 .headerBytes(HEADER_BYTES).strict(true)).records(Tempo.STEP);
         try (t) {
             t.set(FRAMES, FRAME_COUNT);

@@ -142,14 +142,14 @@ public final class Tempo {
      * trace left open on a pool thread takes in every later trace there: close each one.
      */
     public static Trace trace(Name name, Options options) {
-        long zero = options == null ? SYSTEM_CLOCK.getAsLong() : options.clock.getAsLong(); // DEFAULTS.clock is SYSTEM_CLOCK
-        return Trace.open(name, null, options, zero);
+        Options o = options == null ? Options.DEFAULTS : options;
+        return Trace.open(name, null, o, o.clock.getAsLong());
     }
 
     /** Like {@link #trace(Name, Options)}, the name looked up as for {@link #span(String)}. */
     public static Trace trace(String name, Options options) {
-        long zero = options == null ? SYSTEM_CLOCK.getAsLong() : options.clock.getAsLong();
-        return Trace.open(null, name, options, zero);
+        Options o = options == null ? Options.DEFAULTS : options;
+        return Trace.open(null, name, o, o.clock.getAsLong());
     }
 
     /**
@@ -535,11 +535,7 @@ public final class Tempo {
      * each setter says. A top-level trace takes the defaults for what is unset.
      */
     public static final class Options {
-        /**
-         * The defaults, what a trace takes without {@code Options}; the same as {@link #Options()}. Every
-         * setter returns a copy, so this is the place to derive a configuration from:
-         * {@code Tempo.Options.DEFAULTS.strict(true)}.
-         */
+        /** The defaults, what a trace takes without {@code Options}: derive a configuration from it. */
         public static final Options DEFAULTS = new Options();
         // Bits of `set`: the settings given by a setter, which a block takes instead of the outer trace's.
         static final int BUDGET = 1, HEADER_BYTES = 1 << 1, LINK_BASE = 1 << 2;
@@ -551,10 +547,7 @@ public final class Tempo {
         final String linkBase;              // null: Link.base()
         final int set;                      // BUDGET, HEADER_BYTES, LINK_BASE: given by a setter (cpu: not CPU_AUTO)
 
-        /**
-         * The defaults, equal to {@link #DEFAULTS}: a budget of 512, 3,000 header bytes, 256 lanes, CPU time
-         * as the level decides, lenient.
-         */
+        /** The defaults: a budget of 512, 3,000 header bytes, 256 lanes, CPU time as the level decides, lenient. */
         public Options() {
             this(512, 3000, 256, CPU_AUTO, false, SYSTEM_CLOCK, null, System::currentTimeMillis, null, 0);
         }
@@ -5576,12 +5569,15 @@ public final class Tempo {
             mode = (SPAN + 1) << 1;
         }
 
-        /** {@link Tempo#trace}: {@code zero} is the clock read first, {@code text} the name when given as a String. */
+        /**
+         * {@link Tempo#trace}: {@code options} never null, {@code zero} the clock read first, {@code text} the
+         * name when given as a String.
+         */
         static Trace open(Name name, String text, Options options, long zero) {
             ThreadSlot slot = SLOT.get();
             Lane cur = slot.current;
             if (cur != null && !cur.ctx.released) return nest(cur, name, text, options);
-            Context ctx = new Context(options == null ? Options.DEFAULTS : options, zero); // zero: the root's start
+            Context ctx = new Context(options, zero); // zero: the root's start
             Trace t = ctx.root;
             // Right after: CPU covers the root like its wall time, and the first CPU read of a JVM (it loads
             // the management bean, milliseconds) happens here, counted in the root's own time.
@@ -5609,7 +5605,7 @@ public final class Tempo {
          */
         private static Trace nest(Lane cur, Name name, String text, Options options) {
             Context ctx = cur.ctx;
-            Trace t = new Trace(cur, ctx, cur.depth, cur.scope, options == null ? Options.DEFAULTS : options);
+            Trace t = new Trace(cur, ctx, cur.depth, cur.scope, options);
             int flags = 0;
             if (text != null) {
                 name = t.nameOf(text);

@@ -111,7 +111,7 @@ public final class ResponseHeaders {
 
     static Response search(ExecutorService matcher) throws Exception {
         // linkBase: every Tempo-Link of this trace opens our own viewer instead of the public one.
-        Tempo.Trace t = Tempo.trace(SEARCH, new Tempo.Options().linkBase(VIEWER).strict(true)).records(Tempo.STEP);
+        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.linkBase(VIEWER).strict(true)).records(Tempo.STEP);
         List<String> hits = new ArrayList<>();
         try (t) {
             // Labelled phases of the root are what Runtime and Server-Timing print.
@@ -217,7 +217,7 @@ public final class ResponseHeaders {
     static void ladder(ExecutorService indexer) throws Exception {
         // A large budget records all 2,000 spans as rows, so that rendering, not recording, decides what
         // to fold: the same trace can then go out whole as JSON and trimmed in a header.
-        Tempo.Trace t = Tempo.trace(UPDATE, new Tempo.Options().budget(4_096).strict(true)).records(Tempo.STEP);
+        Tempo.Trace t = Tempo.trace(UPDATE, Tempo.Options.DEFAULTS.budget(4_096).strict(true)).records(Tempo.STEP);
         try (t) {
             List<Future<?>> shards = new ArrayList<>();
             for (int i = 0; i < SHARDS; i++) {

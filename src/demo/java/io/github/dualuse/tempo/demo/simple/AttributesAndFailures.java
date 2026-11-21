@@ -62,7 +62,7 @@ public final class AttributesAndFailures {
         // detects it, instead of being healed and counted. set, fail and cancel after close are allowed
         // until the trace is released (see thumbnails below), and are not misuse. In production leave
         // it off.
-        Tempo.Trace t = Tempo.trace(UPLOAD, new Tempo.Options().strict(true));
+        Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.strict(true));
         try (t) {
             upload();
         }
@@ -215,7 +215,7 @@ public final class AttributesAndFailures {
 
         // With strict, as in a test: the same close throws, naming the mistake.
         String error = null;
-        try (Tempo.Trace s = Tempo.trace(STATUS, new Tempo.Options().strict(true))) {
+        try (Tempo.Trace s = Tempo.trace(STATUS, Tempo.Options.DEFAULTS.strict(true))) {
             Tempo.run(RENDER, () -> leakyLookup("logo"));
         } catch (AssertionError e) {
             error = e.getMessage();

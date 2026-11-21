@@ -103,7 +103,7 @@ public final class LevelsAndOptIn {
     static Tempo.Trace serve(String query) {
         // SPAN (the default level): cheap enough for every request in production. A later widening records
         // steps, and the root's CPU time from then on; pass Options.cpu(true) to measure it from the start.
-        Tempo.Trace t = Tempo.trace(SEARCH, new Tempo.Options().strict(true).budget(BUDGET));
+        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true).budget(BUDGET));
         try (t) {
             // The gate comes first: records(level) works once, and only before the first step or tick.
             // Asking for SPAN on a SPAN trace changes nothing, so the gate needs no if.

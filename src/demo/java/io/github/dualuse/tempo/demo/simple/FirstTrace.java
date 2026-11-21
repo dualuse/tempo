@@ -35,7 +35,7 @@ public final class FirstTrace {
     public static void main(String[] args) throws Exception {
         // The trace's root span opens here, on this thread; strict turns any misuse into an AssertionError.
         // It is declared before the try so that it can still be read after it closed.
-        Tempo.Trace t = Tempo.trace("GET /hello", new Tempo.Options().strict(true));
+        Tempo.Trace t = Tempo.trace("GET /hello", Tempo.Options.DEFAULTS.strict(true));
         try (t) {
             handle("name=Ada");
         }

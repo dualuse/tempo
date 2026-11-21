@@ -51,7 +51,7 @@ public final class SelfContainedBlocks {
      * The renderer's own settings, configured once and shared by every run: Options are immutable, so no
      * caller can change them for the others. At most 16 steps and tasks drawn per run, strict in tests.
      */
-    static final Tempo.Options RENDERER = new Tempo.Options().budget(16).strict(true);
+    static final Tempo.Options RENDERER = Tempo.Options.DEFAULTS.budget(16).strict(true);
 
     static final int PICTURES = 3;
 

@@ -141,7 +141,7 @@ public final class PoolDiagnosis {
     /** One request, on a request thread: the traced code is the same under both layouts. */
     private static Tempo.Trace search(ThreadPoolExecutor loads, ThreadPoolExecutor matches, int pools) throws Exception {
         // STEP measures the CPU time of every task, which the diagnosis needs.
-        Tempo.Trace t = Tempo.trace(SEARCH, new Tempo.Options().strict(true)).records(Tempo.STEP);
+        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true)).records(Tempo.STEP);
         try (t) {
             t.set(POOLS, pools);     // tells the layouts apart in a viewer
             List<Future<Future<?>>> pending = new ArrayList<>();

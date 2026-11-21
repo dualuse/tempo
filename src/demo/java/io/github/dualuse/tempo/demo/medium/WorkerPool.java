@@ -63,7 +63,7 @@ public final class WorkerPool {
         // STEP (see LevelsAndOptIn): tasks and the load steps are drawn, and every task begun on a pool
         // thread (a lane root) samples its thread's CPU time, so the response shows CPU next to wall
         // time per task.
-        Tempo.Trace t = Tempo.trace(REQUEST, new Tempo.Options().strict(true)).records(Tempo.STEP);
+        Tempo.Trace t = Tempo.trace(REQUEST, Tempo.Options.DEFAULTS.strict(true)).records(Tempo.STEP);
         Outcome o;
         try (t) {
             o = match(matcher, writer, notifier);

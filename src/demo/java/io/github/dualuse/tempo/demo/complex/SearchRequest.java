@@ -115,7 +115,7 @@ public final class SearchRequest {
      */
     Response filter(String query) throws Exception {
         // SPAN, before anyone has read the request: cheap enough for every request in production.
-        Tempo.Trace t = Tempo.trace(SEARCH, new Tempo.Options().strict(true).headerBytes(TEMPO_BYTES));
+        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true).headerBytes(TEMPO_BYTES));
         Response r;
         try (t) {
             t.phase(ROUTING).label("Routing"); // the time before the handler

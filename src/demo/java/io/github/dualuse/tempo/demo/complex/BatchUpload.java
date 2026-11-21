@@ -76,7 +76,7 @@ public final class BatchUpload {
         ExecutorService tiles = Tempo.executor(cpu, TILE), describer = Tempo.executor(cpu, DESCRIBE);
 
         // STEP: the items and the tiles are tasks, which a trace draws when it records steps.
-        Tempo.Trace t = Tempo.trace(UPLOAD, new Tempo.Options().strict(true).cpu(true)).records(Tempo.STEP);
+        Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.strict(true).cpu(true)).records(Tempo.STEP);
         List<Item> items = new ArrayList<>();
         try (t) {
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DEADLINE_MS); // from the request's start

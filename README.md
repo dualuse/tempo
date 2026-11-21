@@ -466,8 +466,7 @@ or shares a handle, so every stale use throws: use it in tests.
 
 `Options` are immutable: every setter returns a new `Options` with that one setting changed, so
 a constant configured once is safe to share, and a setting derived from it never leaks back
-(`static final Tempo.Options BLOCK = Tempo.Options.DEFAULTS.budget(64).strict(true)`;
-`Options.DEFAULTS` is what a trace takes without `Options`, the same as `new Tempo.Options()`). A
+(`static final Tempo.Options BLOCK = Tempo.Options.DEFAULTS.budget(64).strict(true)`). A
 self-contained block takes `clock` and `lanes` from the outer trace and honours the rest for
 its subtree; what it leaves unset it inherits from the outer trace (see
 [Self-contained blocks](#self-contained-blocks)).
