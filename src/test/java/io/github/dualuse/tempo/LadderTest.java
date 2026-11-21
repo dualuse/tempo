@@ -43,7 +43,7 @@ class LadderTest {
      */
     static Snapshot ladderTrace() {
         try (GoldenTest.Script s = new GoldenTest.Script("ladder")) {
-            Trace t = s.on(0, 0, () -> Tempo.trace(RENDER, s.options().cpu(true)).records(Tempo.STEP));
+            Trace t = s.on(0, 0, () -> Tempo.trace(RENDER, s.options().cpu(true)));
             Span root = t;
             Span parse = s.on(0, 100, () -> root.span(PARSE).set(BYTES, 5120));
             s.run(0, 2100, parse::close);

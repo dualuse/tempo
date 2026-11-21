@@ -14,7 +14,7 @@ public final class WithoutManagement {
         } catch (ClassNotFoundException e) {
             management = false;
         }
-        Tempo.Trace t = Tempo.trace(Tempo.name("search"), new Tempo.Options().cpu(true)).records(Tempo.STEP);
+        Tempo.Trace t = Tempo.trace(Tempo.name("search"), new Tempo.Options().cpu(true));
         t.span(Tempo.name("decode")).cpu().close();
         t.close();
         StringBuilder b = new StringBuilder("management=" + management);

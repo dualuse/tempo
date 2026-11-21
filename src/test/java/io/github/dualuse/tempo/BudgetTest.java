@@ -16,7 +16,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
-import static io.github.dualuse.tempo.Tempo.STEP;
 import static io.github.dualuse.tempo.Tempo.NOOP;
 import static io.github.dualuse.tempo.TempoTest.allocatedBy;
 import static io.github.dualuse.tempo.TempoTest.lines;
@@ -44,7 +43,7 @@ class BudgetTest {
     /** Opens and closes a detail span {@code name} under {@code s} for each duration, one tick apart. */
     private void spans(Span s, Name name, long... durations) {
         for (long d : durations) {
-            Span x = s.step(name);
+            Span x = s.span(name);
             clock.add(d);
             x.close();
             clock.add(1);
@@ -53,31 +52,67 @@ class BudgetTest {
 
     @Test
     void detailSpansPastTheBudgetFoldIntoOneAggregatePerAnchor() {
-        Trace t = Tempo.trace(SEARCH, opts(3)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(3));
         spans(t, LOAD, 4, 1, 6, 2, 9, 3, 5);
-        t.span(DECODE).close(); // coarse spans are not budgeted
+        t.span(DECODE).close(); // late: the budget is spent first come, first served
         t.close();
         assertEquals(lines(
                 "search 0+37",
-                "  load 0+4 step",
-                "  load 5+1 step",
-                "  load 7+6 step",
+                "  load 0+4",
+                "  load 5+1",
+                "  load 7+6",
                 "  load 14+19 agg*4 min=2 max=9 maxAt=3 extent=22", // count, min and max leave the rows out
-                "  decode 37+0"), tree(t));
-        assertEquals(4, t.folded());
+                "  decode 37+0 agg*1 min=0 max=0 maxAt=0 extent=0"), tree(t));
+        assertEquals(5, t.folded());
         assertEquals(0, t.ctx.unspent());
         assertEquals("count=7 sum=30 mean=4 min=1 max=9 waitSum=0 waitMax=0", t.total(LOAD).toString());
         assertEquals(0, t.misuses() + t.dropped());
     }
 
+    /**
+     * Every span counts against the budget; past it, a span folds into the summary row of its name under
+     * its parent: one per parent and name, with the count, sum, min and max of its occurrences and where
+     * the slowest started.
+     */
+    @Test
+    void aSpanPastTheBudgetFoldsIntoTheSummaryRowOfItsNameUnderItsParent() {
+        Trace t = Tempo.trace(SEARCH, opts(2));
+        Span s = t;
+        Span m = s.span(MATCH);      // the budget's first
+        spans(m, LOAD, 3);           // and its last
+        spans(m, LOAD, 5, 2, 7);     // past it: one summary row of load under match
+        spans(m, DECODE, 4);         // one of decode beside it
+        m.close();
+        spans(s, LOAD, 6);           // and one of load under the root
+        t.close();
+        assertEquals(lines(
+                "search 0+33",
+                "  match 0+26",
+                "    load 0+3",
+                "    load 4+14 agg*3 min=2 max=7 maxAt=9 extent=16",
+                "    decode 21+4 agg*1 min=4 max=4 maxAt=0 extent=4",
+                "  load 26+6 agg*1 min=6 max=6 maxAt=0 extent=6"), tree(t));
+        List<String> rows = new ArrayList<>();
+        t.forEachSpan(v -> {
+            if (v.aggregate()) rows.add(v.name() + "<" + v.parent() + " count=" + v.count() + " sum=" + v.durationNanos()
+                    + " min=" + v.minNanos() + " max=" + v.maxNanos());
+        });
+        assertEquals(List.of("load<1 count=3 sum=14 min=2 max=7", "decode<1 count=1 sum=4 min=4 max=4",
+                "load<0 count=1 sum=6 min=6 max=6"), rows);
+        assertEquals(5, t.folded());
+        assertEquals(0, t.ctx.unspent());
+        assertEquals("count=5 sum=23 mean=4 min=2 max=7 waitSum=0 waitMax=0", t.total(LOAD).toString());
+        assertEquals(0, t.misuses() + t.dropped());
+    }
+
     @Test
     void foldedSpansNestAndTheirCoarseChildrenAreRecorded() {
-        Trace t = Tempo.trace(SEARCH, opts(0)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(0));
         Span s = t;
         for (int i = 0; i < 2; i++) {
-            Span m = s.step(MATCH);
+            Span m = s.span(MATCH);
             spans(m, LOAD, 2 + i);
-            Span d = m.span(DECODE); // recorded, under the nearest recorded span
+            Trace d = Tempo.trace(DECODE); // a block, drawn whatever the budget, under the nearest recorded span
             clock.add(3);
             d.close();
             m.close();
@@ -96,7 +131,7 @@ class BudgetTest {
     /** Phases are sections, not parents: the folded spans of a span form one aggregate under it, whatever phase they fall in. */
     @Test
     void phasesDoNotSplitTheFoldedSpansOfTheirSpan() {
-        Trace t = Tempo.trace(SEARCH, opts(1)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(1));
         Span s = t;
         spans(s, LOAD, 0, 1);       // the first is recorded, the second folds
         s.done(DECODE);             // names the time so far
@@ -110,7 +145,7 @@ class BudgetTest {
         assertEquals(lines(
                 "search 0+18",
                 "  decode 0+3 phase",
-                "  load 0+0 step",
+                "  load 0+0",
                 "  load 1+11 agg*6 min=0 max=4 maxAt=12 extent=16",
                 "  rerank 3+6 phase",
                 "  match 13+5 phase"), tree(t));
@@ -121,7 +156,7 @@ class BudgetTest {
 
     @Test
     void idleLanesGiveTheirUnspentCreditsBack() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(128)).records(STEP); // blocks of 2
+        Trace t = Tempo.trace(SEARCH, opts(128)); // blocks of 2
         Span s = t;
         int lanes = 10;
         Task[] hs = new Task[lanes];
@@ -132,18 +167,18 @@ class BudgetTest {
             Task h = hs[i];
             assertNull(onThread("worker-" + i, () -> {
                 try (Span w = h.tryBegin()) {
-                    w.step(LOAD).close();
+                    w.span(LOAD).close();
                     assertEquals(before - 2, t.ctx.unspent()); // the lane holds the rest of its block while open
                 }
             }));
         }
         assertEquals(128 - 2 * lanes, t.ctx.unspent()); // one credit used per lane, the rest returned when idle
-        for (int i = 0; i < 200; i++) s.step(LOAD).close();
+        for (int i = 0; i < 200; i++) s.span(LOAD).close();
         t.close();
         int[] rows = {0}, folded = {0};
         t.forEachSpan(v -> {
             if (v.aggregate()) folded[0] += v.count();
-            else if (v.level() == STEP) rows[0]++;
+            else if (v.name() == LOAD) rows[0]++;
         });
         assertEquals(128 - lanes, rows[0]);
         assertEquals(200 + 2 * lanes - 128, folded[0]);
@@ -157,12 +192,12 @@ class BudgetTest {
         int threads = 8, tasks = 200, perTask = 5, budget = 1000, block = budget / 64;
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
-            Trace t = Tempo.trace(SEARCH, new Options().budget(budget)).records(STEP);
+            Trace t = Tempo.trace(SEARCH, new Options().budget(budget));
             CountDownLatch go = new CountDownLatch(1);
             List<Future<?>> fs = new ArrayList<>();
             for (int i = 0; i < tasks; i++) {
                 Runnable task = Tempo.runnable(MATCH, () -> {
-                    for (int k = 0; k < perTask; k++) Tempo.current().step(LOAD).close();
+                    for (int k = 0; k < perTask; k++) Tempo.current().span(LOAD).close();
                 });
                 fs.add(pool.submit(() -> {
                     go.await();
@@ -195,15 +230,15 @@ class BudgetTest {
     @Test
     void foldedSpansCountAndSumTheirCpuTime() {
         TempoTest.Clock cpu = new TempoTest.Clock();
-        Trace t = Tempo.trace(SEARCH, opts(0).cpuClock(cpu)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(0).cpuClock(cpu).cpu(true));
         Span s = t;
         for (long d : new long[] {3, 4}) {
-            Span x = s.step(LOAD).cpu();
+            Span x = s.span(LOAD).cpu();
             cpu.add(d - 1);
             clock.add(d);
             x.close();
         }
-        s.step(LOAD).close(); // not measured: adds nothing to the CPU time
+        s.span(LOAD).close(); // not measured: adds nothing to the CPU time
         t.add(LOAD, 10);         // lane-less, merged into the aggregate
         t.close();
         assertEquals("count=4 sum=17 mean=4 min=0 max=10 waitSum=0 waitMax=0", t.total(LOAD).toString());
@@ -215,15 +250,17 @@ class BudgetTest {
         assertEquals("count=4 sum=17 mean=4 min=0 max=10 waitSum=0 waitMax=0", t.total(LOAD).toString());
     }
 
-    /** Each coarse span is a new anchor, so its folded child needs a new aggregate until the lane has its maximum. */
+    /**
+     * Each block, drawn whatever the budget, is a new anchor, so its folded child needs a new aggregate
+     * until the lane has its maximum: the blocks' share first, then the request's.
+     */
     @Test
     void detailSpansPastTheAggregateCapAreDroppedNotFolded() {
-        Trace t = Tempo.trace(SEARCH, opts(0)).records(STEP);
-        Span s = t;
+        Trace t = Tempo.trace(SEARCH, opts(0));
         int opened = Tempo.Aggs.MAX + 904;
         for (int i = 0; i < opened; i++) {
-            Span m = s.span(MATCH);
-            Span x = m.step(LOAD);
+            Trace m = Tempo.trace(MATCH);
+            Span x = m.span(LOAD);
             clock.add(1);
             x.close();
             m.close();
@@ -242,12 +279,13 @@ class BudgetTest {
         assertEquals(904, t.dropped());
         assertEquals(opened, rows[0] + t.folded() + t.dropped());
         assertEquals("count=4096 sum=4096 mean=1 min=1 max=1 waitSum=0 waitMax=0", t.total(LOAD).toString());
+        assertEquals(Tempo.Aggs.MAX - Tempo.Aggs.SCOPED, t.unattributed());
         assertEquals(0, t.misuses());
     }
 
     @Test
     void traceAggregateSumsInPlaceWhatTheSnapshotSums() {
-        Trace t = Tempo.trace(SEARCH, opts(3)).records(STEP); // the two handoffs and one span
+        Trace t = Tempo.trace(SEARCH, opts(3)); // the two handoffs and one span
         Span s = t;
         Span a = s.span(MATCH);
         clock.add(3);
@@ -282,7 +320,7 @@ class BudgetTest {
     /** Trace.total reads the lanes in place: one result object per call, however large the trace. */
     @Test
     void traceAggregateCopiesNothing() {
-        Trace t = Tempo.trace(SEARCH, opts(100)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(100));
         Span s = t;
         for (int i = 0; i < 5_000; i++) {
             s.span(MATCH).set(DECODE, i).close();
@@ -303,12 +341,12 @@ class BudgetTest {
 
     @Test
     void foldedSpansAllocateNothingOnceWarm() {
-        Trace t = Tempo.trace(SEARCH, opts(0)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(0));
         Span s = t;
         Runnable folds = () -> {
             for (int i = 0; i < 10_000; i++) {
-                Span m = s.step(MATCH);
-                m.step(LOAD).close();
+                Span m = s.span(MATCH);
+                m.span(LOAD).close();
                 m.close();
             }
         };
@@ -328,7 +366,7 @@ class BudgetTest {
      */
     @Test
     void foldedHandoffsKeepTheirWaitsThreadsAndSharedFlags() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(1)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(1));
         Span s = t;
         RunnableTask first = Tempo.runnable(MATCH, () -> clock.add(1)); // the budget
         Task[] load = new Task[3];
@@ -368,11 +406,11 @@ class BudgetTest {
                 "search 0+85",
                 "  match 0+1 handoff~84 @w1",
                 "  load 10+30 failed agg*3 min=5 max=15 maxAt=0 extent=65 handoff~110/40 @_",
-                "  rerank 75+9",
+                "  rerank 75+9 agg*1 min=9 max=9 maxAt=0 extent=9",                 // past the budget too
                 "    match 75+4 agg*2 min=0 max=4 maxAt=0 extent=9 handoff~7/5 @w1"), tree(t));
         assertEquals("count=3 sum=30 mean=10 min=5 max=15 waitSum=110 waitMax=40", t.total(LOAD).toString());
         assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
-        assertEquals(5, t.folded());
+        assertEquals(6, t.folded());
         assertEquals(0, t.misuses() + t.dropped());
     }
 
@@ -383,7 +421,7 @@ class BudgetTest {
      */
     @Test
     void foldedHandoffsThatNeverRanAreCancelledOrNeverStarted() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(0).cpu(false)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(1).cpu(false)); // rerank's
         Span rerank = t.span(RERANK);
         clock.add(10_000);
         Task a = Tempo.task(LOAD);
@@ -430,7 +468,7 @@ class BudgetTest {
      */
     @Test
     void foldedHandoffsStillQueuedWaitFromTheGroupsFirstSubmit() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(0).cpu(false)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(0).cpu(false));
         Span root = t;
         Task a = Tempo.task(LOAD);                    // at 0
         clock.add(10_000);
@@ -462,7 +500,7 @@ class BudgetTest {
     /** The two probes of the review: a caller-runs task, or one begun late, beside one still queued. */
     @Test
     void foldedHandoffStillQueuedBesideOneThatRan() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(0).cpu(false)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(0).cpu(false));
         Task a = Tempo.task(LOAD);                // at 0
         clock.add(1_000);
         a.tryBegin().close();                                 // caller-runs: waited 1, ran 0
@@ -474,7 +512,7 @@ class BudgetTest {
                 "search 0+100000",
                 "  load 0+0 agg*2 min=0 max=0 maxAt=0 extent=100000 handoff~11000/10000"), tree(t));
 
-        Trace u = Tempo.trace(SEARCH, opts(0).cpu(false)).records(STEP);
+        Trace u = Tempo.trace(SEARCH, opts(0).cpu(false));
         Task b = Tempo.task(LOAD);                // at 0
         clock.add(50_000);
         Tempo.task(LOAD);                            // at 50: never starts, waits 50
@@ -493,7 +531,7 @@ class BudgetTest {
      */
     @Test
     void aSummaryRowCountsTheWaitOfTheHandoffThatNeverStarted() {
-        Trace t = Tempo.trace(SEARCH, opts(0).cpu(false)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(0).cpu(false));
         Tempo.task(LOAD);                         // never starts
         for (int i = 0; i < 10_000; i++) Tempo.task(LOAD).tryBegin().close();
         clock.add(10_000);
@@ -510,7 +548,7 @@ class BudgetTest {
      */
     @Test
     void spansInAFoldedTaskOutsideTheTraceAreAggregateOnly() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(0).cpu(false)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(0).cpu(false));
         Task h = Tempo.task(MATCH);
         Task[] g = new Task[1];
         assertNull(onThread("w1", () -> {
@@ -520,7 +558,7 @@ class BudgetTest {
                 assertEquals(Tempo.Lane.FRAME, d.row);
                 clock.add(5_000);
                 d.close();
-                Span l = x.step(LOAD);
+                Span l = x.span(LOAD);
                 clock.add(3_000);
                 l.close();
                 g[0] = Tempo.task(LOAD);
@@ -554,7 +592,7 @@ class BudgetTest {
      */
     @Test
     void foldedHandoffsOfASpanFormOneAggregateAcrossItsPhases() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(0)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(0));
         Span s = t;
         Task h1 = Tempo.task(LOAD);
         clock.add(5);
@@ -590,7 +628,7 @@ class BudgetTest {
         int threads = 8, tasks = 2000, budget = 100;
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
-            Trace t = Tempo.trace(SEARCH, new Options().budget(budget).cpu(false)).records(STEP);
+            Trace t = Tempo.trace(SEARCH, new Options().budget(budget).cpu(false));
             java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
             java.util.concurrent.atomic.AtomicReference<Throwable> thrown = new java.util.concurrent.atomic.AtomicReference<>();
             Thread renderer = new Thread(() -> {
@@ -604,11 +642,10 @@ class BudgetTest {
                 }
             }, "renderer");
             renderer.start();
+            List<Runnable> submitted = new ArrayList<>(); // all submitted first: the budget goes to the first handoffs
+            for (int i = 0; i < tasks; i++) submitted.add(Tempo.runnable(MATCH, () -> Tempo.current().span(LOAD).close()));
             List<Future<?>> fs = new ArrayList<>();
-            for (int i = 0; i < tasks; i++) {
-                Runnable task = Tempo.runnable(MATCH, () -> Tempo.current().span(LOAD).close());
-                fs.add(pool.submit(task));
-            }
+            for (Runnable task : submitted) fs.add(pool.submit(task));
             for (Future<?> f : fs) f.get();
             stop.set(true);
             renderer.join();
@@ -620,10 +657,10 @@ class BudgetTest {
             });
             assertEquals(budget, handoffs[0]);
             assertEquals(tasks - budget, handoffs[1]);
-            assertEquals(tasks - budget, t.folded());
+            assertEquals(tasks, t.folded()); // the handoffs past the budget, and the spans in the drawn ones
             assertEquals(tasks, t.total(MATCH).count());
             assertEquals(tasks, t.total(LOAD).count()); // aggregate-only inside the folded tasks
-            assertEquals((long) tasks - budget, WireDecoder.decode(t.toHeader()).get("folded"));
+            assertEquals((long) tasks, WireDecoder.decode(t.toHeader()).get("folded"));
             assertEquals(0, t.misuses());
             t.release();
         } finally {
@@ -634,7 +671,7 @@ class BudgetTest {
     /** A folded task past the lane cap is dropped, not left as never started; its wait still counts. */
     @Test
     void foldedTasksPastTheLaneCapAreDropped() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(0).lanes(2).cpu(false)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts(0).lanes(2).cpu(false));
         Span root = t;
         Task a = Tempo.task(MATCH), b = Tempo.task(MATCH), c = Tempo.task(MATCH);
         clock.add(4_000);

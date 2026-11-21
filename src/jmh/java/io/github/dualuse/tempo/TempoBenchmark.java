@@ -43,10 +43,8 @@ public class TempoBenchmark {
 
     static final Tempo.Name ROOT = Tempo.name("bench"), CHILD = Tempo.name("child"), KEY = Tempo.name("key"),
             RATIO = Tempo.name("ratio"), BLOCK = Tempo.name("block");
-    /** Drawn tasks count against the budget; the cycling benchmarks record every one of theirs. */
+    /** Spans and tasks count against the budget; the cycling benchmarks record every one of theirs. */
     static final Tempo.Options UNBUDGETED = new Tempo.Options().budget(Integer.MAX_VALUE);
-    /** For the traces that draw their tasks (records steps), without CPU time, as at the level of spans. */
-    static final Tempo.Options DRAWN = new Tempo.Options().budget(Integer.MAX_VALUE).cpu(false);
     static final Runnable NOTHING = () -> { };
     static final Tempo.ThrowingRunnable<RuntimeException> BODY = () -> { };
     static final Callable<Integer> ANSWER = () -> 42;   // a cached Integer: the body allocates nothing
@@ -93,7 +91,10 @@ public class TempoBenchmark {
         }
     }
 
-    /** Like {@link Cycling} for an operation that takes two rows and two events, so 8000 fit a lane. */
+    /**
+     * Like {@link Cycling} for an operation that takes two rows and two events, so 8000 fit a lane: a task
+     * run inline takes its record at the submit and its run, and a link and its queue wait.
+     */
     @State(Scope.Thread)
     public static class CyclingTwice {
         @Param({"1000", "8000"})
@@ -123,41 +124,9 @@ public class TempoBenchmark {
         }
     }
 
-    /**
-     * Like {@link CyclingTwice}, in a trace that records steps, so its tasks are drawn: a task run inline
-     * takes two rows (its record at the submit and its run) and two events (link and queue wait).
-     */
+    /** One trace for the whole trial. */
     @State(Scope.Thread)
-    public static class Drawing {
-        @Param({"1000", "8000"})
-        int cycle;
-        Tempo.Trace trace;
-        int used;
-
-        @Setup(Level.Trial)
-        public void setUp() {
-            trace = Tempo.trace(ROOT, DRAWN).records(Tempo.STEP);
-        }
-
-        @TearDown(Level.Trial)
-        public void tearDown() {
-            trace.close();
-            trace.release();
-        }
-
-        void cycle() {
-            if (++used == cycle) {
-                trace.close();
-                trace.release();
-                trace = Tempo.trace(ROOT, DRAWN).records(Tempo.STEP);
-                used = 0;
-            }
-        }
-    }
-
-    /** A trace that records spans only, for the whole trial: steps are undrawn, ticks unrecorded. */
-    @State(Scope.Thread)
-    public static class SpansOnly {
+    public static class OneTrace {
         Tempo.Trace trace;
 
         @Setup(Level.Trial)
@@ -172,14 +141,14 @@ public class TempoBenchmark {
         }
     }
 
-    /** A trace that records steps, without budget: every step folds into the lane's aggregate. */
+    /** A trace without budget: every span and task folds into the lane's aggregates. */
     @State(Scope.Thread)
     public static class Folding {
         Tempo.Trace trace;
 
         @Setup(Level.Trial)
         public void setUp() {
-            trace = Tempo.trace(ROOT, new Tempo.Options().budget(0)).records(Tempo.STEP);
+            trace = Tempo.trace(ROOT, new Tempo.Options().budget(0));
         }
 
         @TearDown(Level.Trial)
@@ -225,9 +194,9 @@ public class TempoBenchmark {
         }
     }
 
-    /** Like {@link Drawing}, with a self-contained block open in the trace the whole time: its tasks are the block's. */
+    /** Like {@link CyclingTwice}, with a self-contained block open in the trace the whole time: its tasks are the block's. */
     @State(Scope.Thread)
-    public static class DrawingInBlock {
+    public static class TwiceInBlock {
         @Param({"1000", "8000"})
         int cycle;
         Tempo.Trace trace, block;
@@ -235,7 +204,7 @@ public class TempoBenchmark {
 
         @Setup(Level.Trial)
         public void setUp() {
-            trace = Tempo.trace(ROOT, DRAWN).records(Tempo.STEP);
+            trace = Tempo.trace(ROOT, UNBUDGETED);
             block = Tempo.trace(BLOCK);
         }
 
@@ -251,37 +220,18 @@ public class TempoBenchmark {
                 block.close();
                 trace.close();
                 trace.release();
-                trace = Tempo.trace(ROOT, DRAWN).records(Tempo.STEP);
+                trace = Tempo.trace(ROOT, UNBUDGETED);
                 block = Tempo.trace(BLOCK);
                 used = 0;
             }
         }
     }
 
-    /** A trace of spans only with a self-contained block open in it for the whole trial: steps in it are undrawn. */
-    @State(Scope.Thread)
-    public static class SpansOnlyInBlock {
-        Tempo.Trace trace, block;
-
-        @Setup(Level.Trial)
-        public void setUp() {
-            trace = Tempo.trace(ROOT, UNBUDGETED);
-            block = Tempo.trace(BLOCK);
-        }
-
-        @TearDown(Level.Trial)
-        public void tearDown() {
-            block.close();
-            trace.close();
-            trace.release();
-        }
-    }
-
     /**
-     * A trace of spans that calls a self-contained block {@code cycle} times, each call with an undrawn task,
-     * then the next trace. Each call keeps an aggregate entry of its own (the block's totals read it), so
-     * a lane's table grows with the calls; up to {@code Kit.KEEP_AGGS} entries the thread keeps it for its
-     * next trace. The cycles stay below that, so the per-trace setup is the same at both.
+     * A trace that calls a self-contained block {@code cycle} times, then the next trace. A call that keeps
+     * an aggregate entry of its own (an {@code add} in the block, which the block's totals read) grows the
+     * lane's table with the calls; up to {@code Kit.KEEP_AGGS} entries the thread keeps it for its next
+     * trace. The cycles stay below that, so the per-trace setup is the same at both.
      */
     @State(Scope.Thread)
     public static class Blocks {
@@ -338,13 +288,6 @@ public class TempoBenchmark {
         Tempo.run(CHILD, BODY);
     }
 
-    /** A step in a trace that records steps: drawn, one row (cost promise 1). */
-    @Benchmark
-    public void stepDrawn(Drawing s) {
-        s.cycle();
-        Tempo.step(CHILD).close();
-    }
-
     @Benchmark
     public void spanNotInlined(Cycling s) {
         open(s.cycled()).close();
@@ -372,18 +315,10 @@ public class TempoBenchmark {
         s.cycled().set(KEY, 42L);
     }
 
-    /** Cost promise 3: an unrecorded tick through a span, {@code s.tick(name)}, in a trace of spans only: a branch. */
-    @Benchmark
-    public Tempo.Span tickUnrecorded(SpansOnly s) {
-        Tempo.Span d = s.trace.tick(CHILD);
-        d.close();
-        return d;
-    }
-
     /** Submit side of a drawn task: its record and the one {@code Task} object (cost promise 2). */
     @Benchmark
-    public Tempo.Task task(Drawing s) {
-        s.cycle();
+    public Tempo.Task task(CyclingTwice s) {
+        s.cycled();
         return Tempo.task(CHILD);
     }
 
@@ -392,8 +327,8 @@ public class TempoBenchmark {
      * child span with its queue wait, and the one {@code RunnableTask} object.
      */
     @Benchmark
-    public void taskInline(Drawing s) {
-        s.cycle();
+    public void taskInline(CyclingTwice s) {
+        s.cycled();
         Tempo.runnable(CHILD, NOTHING).run();
     }
 
@@ -408,22 +343,16 @@ public class TempoBenchmark {
 
     /** A drawn callable task called on the submitting thread: one {@code CallableTask}, which is also its future. */
     @Benchmark
-    public Integer callableInline(Drawing s) throws Exception {
-        s.cycle();
+    public Integer callableInline(CyclingTwice s) throws Exception {
+        s.cycled();
         return Tempo.callable(CHILD, ANSWER).call();
     }
 
     /** A drawn supplier task got on the submitting thread: one {@code SupplierTask}. */
     @Benchmark
-    public Integer supplierInline(Drawing s) {
-        s.cycle();
+    public Integer supplierInline(CyclingTwice s) {
+        s.cycled();
         return Tempo.supplier(CHILD, SUPPLY).get();
-    }
-
-    /** A task a trace of spans does not draw, run on the submitting thread: two clock reads, its totals, one object. */
-    @Benchmark
-    public void taskUndrawn(SpansOnly s) {
-        Tempo.runnable(CHILD, NOTHING).run();
     }
 
     /**
@@ -431,15 +360,15 @@ public class TempoBenchmark {
      * future returned, so one object (cost promise 2).
      */
     @Benchmark
-    public Future<?> executorSubmit(Drawing s) {
-        s.cycle();
+    public Future<?> executorSubmit(CyclingTwice s) {
+        s.cycled();
         return EXECUTOR.submit(NOTHING);
     }
 
     /** A callable submitted to {@code Tempo.executor}: one task, which is the future returned (cost promise 2). */
     @Benchmark
-    public Future<Integer> executorCall(Drawing s) {
-        s.cycle();
+    public Future<Integer> executorCall(CyclingTwice s) {
+        s.cycled();
         return EXECUTOR.submit(ANSWER);
     }
 
@@ -448,26 +377,15 @@ public class TempoBenchmark {
      * executor hands the task itself to the pool, and returns it as the future, so one object (cost promise 2).
      */
     @Benchmark
-    public Future<Integer> executorCallableTask(Drawing s) {
-        s.cycle();
+    public Future<Integer> executorCallableTask(CyclingTwice s) {
+        s.cycled();
         return EXECUTOR.submit(Tempo.callable(CHILD, ANSWER));
     }
 
     /** A duration measured elsewhere, added to the totals of its name: {@code s.add(name, nanos)}. */
     @Benchmark
-    public Tempo.Span add(SpansOnly s) {
+    public Tempo.Span add(OneTrace s) {
         return s.trace.add(CHILD, 1000);
-    }
-
-    /**
-     * Cost promise 3: an undrawn step through a span, in a trace of spans only: two clock reads and its
-     * totals, no row, 0 B.
-     */
-    @Benchmark
-    public Tempo.Span stepUndrawn(SpansOnly s) {
-        Tempo.Span d = s.trace.step(CHILD);
-        d.close();
-        return d;
     }
 
     /**
@@ -478,14 +396,6 @@ public class TempoBenchmark {
     public void spanInBlock(InBlock s) {
         s.cycle();
         Tempo.span(CHILD).close();
-    }
-
-    /** An undrawn step inside an open block, through the block: timed into its lane's entry of the block's scope, 0 B. */
-    @Benchmark
-    public Tempo.Span stepUndrawnInBlock(SpansOnlyInBlock s) {
-        Tempo.Span d = s.block.step(CHILD);
-        d.close();
-        return d;
     }
 
     /**
@@ -505,21 +415,15 @@ public class TempoBenchmark {
      * and the one {@code RunnableTask} object (cost promise 2).
      */
     @Benchmark
-    public void taskInBlock(DrawingInBlock s) {
+    public void taskInBlock(TwiceInBlock s) {
         s.cycle();
         Tempo.runnable(CHILD, NOTHING).run();
     }
 
-    /** An undrawn task run inline in an open block: its totals in the block's entry, the one {@code RunnableTask}. */
-    @Benchmark
-    public void taskUndrawnInBlock(SpansOnlyInBlock s) {
-        Tempo.runnable(CHILD, NOTHING).run();
-    }
-
     /**
-     * A block called many times in one trace, each call with an undrawn task run inline: the block's {@code
+     * A block called many times in one trace, each call with a drawn task run inline: the block's {@code
      * Trace} and the {@code RunnableTask} are the call's allocations, and its cost does not grow with the
-     * calls before it (its entry is found in constant time).
+     * calls before it.
      */
     @Benchmark
     public Tempo.Trace blockCallWithTask(Blocks s) {
@@ -531,8 +435,8 @@ public class TempoBenchmark {
     }
 
     /**
-     * {@code add} in a block called many times: the duration goes to the lane's undrawn entry of the name in
-     * the block, so the call allocates its {@code Trace} only.
+     * {@code add} in a block called many times: the duration goes to the lane's entry of the name in the
+     * block, found in constant time, so the call allocates its {@code Trace} only.
      */
     @Benchmark
     public Tempo.Trace addInBlock(Blocks s) {
@@ -557,10 +461,10 @@ public class TempoBenchmark {
         return in.total(CHILD);
     }
 
-    /** Explicit handle, a trace of steps over its budget: a folded step (two clock reads, an aggregate update). */
+    /** Explicit handle, a trace over its budget: a folded span (two clock reads, an aggregate update). */
     @Benchmark
     public Tempo.Span folded(Folding s) {
-        Tempo.Span d = s.trace.step(CHILD);
+        Tempo.Span d = s.trace.span(CHILD);
         d.close();
         return d;
     }
@@ -569,26 +473,6 @@ public class TempoBenchmark {
     @Benchmark
     public long cpuTime() {
         return Tempo.Cpu.now();
-    }
-
-    /** A static tick without a trace, opened and closed: the ThreadLocal read and a branch. */
-    @Benchmark
-    public Tempo.Span tickNoTrace() {
-        Tempo.Span d = Tempo.tick(CHILD);
-        d.close();
-        return d;
-    }
-
-    /**
-     * Cost promise 3: a static tick in a trace of spans only, opened and closed, which may add the
-     * ThreadLocal read to the branch. Closed, so a tick that opened a frame by mistake would show its
-     * clock reads here instead of filling the stack and taking its cheap early exit.
-     */
-    @Benchmark
-    public Tempo.Span tickStatic(SpansOnly s) {
-        Tempo.Span d = Tempo.tick(CHILD);
-        d.close();
-        return d;
     }
 
     /**
@@ -609,13 +493,13 @@ public class TempoBenchmark {
         int used;
 
         /** The submit side: the trace of the next task, a new one every {@code cycle} tasks. */
-        Tempo.Trace cycled(boolean drawn) {
+        Tempo.Trace cycled() {
             if (trace == null || ++used == cycle) {
                 if (trace != null) {
                     trace.close();
                     trace.release();
                 }
-                trace = drawn ? Tempo.trace(ROOT, DRAWN).records(Tempo.STEP) : Tempo.trace(ROOT, UNBUDGETED);
+                trace = Tempo.trace(ROOT, UNBUDGETED);
                 used = 0;
             }
             return trace;
@@ -647,7 +531,7 @@ public class TempoBenchmark {
     @Benchmark
     @Group("across")
     public void submit(Pipe p, Control c) {
-        p.cycled(true);
+        p.cycled();
         p.put(Tempo.task(CHILD), c);
     }
 
@@ -656,24 +540,6 @@ public class TempoBenchmark {
     public void work(Pipe p, Control c) {
         Tempo.Task h = p.take(c);
         if (h != null) h.tryBegin().close();
-    }
-
-    /**
-     * An undrawn {@code RunnableTask}, as a trace of spans makes by default, run on the worker: 56 B, the
-     * one task, which is also its future (cost promise 2).
-     */
-    @Benchmark
-    @Group("acrossUndrawn")
-    public void submitUndrawn(Pipe p, Control c) {
-        p.cycled(false);
-        p.put(Tempo.runnable(CHILD, NOTHING), c);
-    }
-
-    @Benchmark
-    @Group("acrossUndrawn")
-    public void runUndrawn(Pipe p, Control c) {
-        Tempo.Task h = p.take(c);
-        if (h != null) ((Tempo.RunnableTask) h).run();
     }
 
     /**

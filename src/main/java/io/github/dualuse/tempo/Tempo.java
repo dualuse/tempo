@@ -54,10 +54,9 @@ import java.util.zip.Deflater;
  * t.release();
  * }</pre>
  *
- * <p>Three words open a span, and the word says what is measured: a {@link #span} is always timed and
- * drawn; a {@link #step} is always timed (its totals), and drawn when the trace records steps ({@link
- * Trace#records(int)}); a {@link #tick} is timed and drawn only when the trace records ticks, and costs
- * about a branch otherwise. Outside a trace each of them is the no-op {@link #NOOP}.
+ * <p>Every span is timed and counts in the totals of its name ({@link Trace#total}). It is drawn while the
+ * trace has budget ({@link Options#budget}); past it, it folds into the summary row of its name under its
+ * parent ({@link SpanView#aggregate()}). Outside a trace a span is the no-op {@link #NOOP}.
  *
  * <p>A {@link Span} is a handle that only its lane's owner thread may use. Each recorded span has a
  * handle of its own for the whole trace, so {@code set}, {@code fail} and {@code cancel} after close, as
@@ -66,24 +65,18 @@ import java.util.zip.Deflater;
  * Options#strict} throws, and never reuses a handle). Spans folded past the budget share one handle per
  * depth. Work for another thread is a {@link Task}: {@link #runnable}, {@link #callable} or {@link
  * #supplier} where it is submitted, or a {@link #executor} that makes one of every submit; it records its
- * queue wait, and counts like a step.
+ * queue wait, and counts against the budget like a span.
  * Build with {@code -Xlint} and a span opened by try-with-resources but not used in its block warns;
  * {@code @SuppressWarnings("try")} silences it, or {@link #run} and {@link #call} are the compact form.
  */
 public final class Tempo {
 
-    /**
-     * What a trace records ({@link Trace#records(int)}): spans always; steps and ticks drawn on request.
-     * Levels are a recorder concept and do not appear on the wire.
-     */
-    public static final int SPAN = 0, STEP = 1, TICK = 2;
-
     // Row flag bits (16-bit column). RETRO: a phase named after the fact (done(name) with none open), which
     // the render puts before the spans that started with it. LABELED: a phase with a label, for Runtime.
     static final int PHASE = 1, RETRO = 1 << 1, HANDOFF = 1 << 2, WAIT = 1 << 3, FAILED = 1 << 4,
-            CANCELLED = 1 << 5, HEALED = 1 << 6, MISUSE = 1 << 7, STEP_ROW = 1 << 8, TICK_ROW = 1 << 9,
-            LABELED = 1 << 10, TASK = 1 << 11, UNRUN = 1 << 12; // UNRUN: a task cancelled before it began
-    static final int NEVER = 1 << 13; // in an aggregate's flags only: no handoff of it started
+            CANCELLED = 1 << 5, HEALED = 1 << 6, MISUSE = 1 << 7, LABELED = 1 << 8, TASK = 1 << 9,
+            UNRUN = 1 << 10; // UNRUN: a task cancelled before it began
+    static final int NEVER = 1 << 11; // in an aggregate's flags only: no handoff of it started
 
     // Event kinds, in the low KIND_BITS of an event's key; the rest is a Name id for attributes.
     static final int KIND_BITS = 4, KIND_MASK = (1 << KIND_BITS) - 1,
@@ -126,8 +119,8 @@ public final class Tempo {
      *
      * <p>Started on a thread that is inside a trace already (one not released), it joins that trace
      * instead, as a self-contained block: it opens a span under the innermost one, and the returned {@code
-     * Trace} works for that span's subtree as if it were top-level. Its {@link Trace#total} and {@link
-     * Trace#records(int)} cover the subtree, its tasks on other threads included; its
+     * Trace} works for that span's subtree as if it were top-level. Its {@link Trace#total} covers the
+     * subtree, its tasks on other threads included; its
      * renders are of the subtree, with the block's {@link Options#headerBytes}; its {@link Options#strict}, {@link Options#cpu} and {@link Options#budget} (a
      * sub-budget, taken from what the outer trace has left) hold in the subtree and its tasks. What it
      * takes from the outer trace, its clock and lanes and whatever its options leave unset, {@link Options}
@@ -146,8 +139,9 @@ public final class Tempo {
     }
 
     /**
-     * Opens a span under the calling thread's innermost open span; always timed and drawn. Outside a trace
-     * it is {@link #NOOP}. Costs one {@code ThreadLocal} read more than {@link Span#span(Name)}.
+     * Opens a span under the calling thread's innermost open span: drawn while the trace has budget, past
+     * it folded into the summary row of its name under its parent. Outside a trace it is {@link #NOOP}.
+     * Costs one {@code ThreadLocal} read more than {@link Span#span(Name)}.
      */
     public static Span span(Name name) {
         Lane l = SLOT.get().current;
@@ -166,38 +160,6 @@ public final class Tempo {
     /** An unnamed span, labelled only by its phases: {@link #span(Name)} with the name {@code ""}. */
     public static Span span() {
         return span(Name.EMPTY);
-    }
-
-    /**
-     * Opens a step under the calling thread's innermost open span: always timed into the trace's totals,
-     * drawn when the trace records steps ({@link Trace#records(int)}), against its budget ({@link
-     * Options#budget}). Outside a trace like {@link #span(Name)}.
-     */
-    public static Span step(Name name) {
-        Lane l = SLOT.get().current;
-        return l != null ? l.openStep(name, 0) : NOOP;
-    }
-
-    /** Like {@link #step(Name)}, the name looked up as for {@link #span(String)}. */
-    public static Span step(String name) {
-        Lane l = SLOT.get().current;
-        return l != null ? l.openStep(name) : NOOP;
-    }
-
-    /**
-     * Opens a tick under the calling thread's innermost open span: timed and drawn only when the trace
-     * records ticks, against its budget; otherwise {@link #NOOP}, which costs the {@code ThreadLocal} read
-     * and a branch. Never timed outside a trace.
-     */
-    public static Span tick(Name name) {
-        Lane l = SLOT.get().current;
-        return l != null ? l.openTick(name, 0) : NOOP;
-    }
-
-    /** Like {@link #tick(Name)}, the name looked up as for {@link #span(String)}. */
-    public static Span tick(String name) {
-        Lane l = SLOT.get().current;
-        return l != null ? l.openTick(name) : NOOP;
     }
 
     /**
@@ -344,10 +306,6 @@ public final class Tempo {
         return pool;
     }
 
-    static int clampLevel(int level) {
-        return Math.max(SPAN, Math.min(TICK, level));
-    }
-
     /**
      * Thread CPU time from the management bean. A holder of its own, so {@code Tempo} loads and records
      * without the {@code java.management} module, where every read is -1 ("not measured").
@@ -487,7 +445,7 @@ public final class Tempo {
         final LongSupplier wallClock;       // tests only
         final int set;                      // BUDGET, HEADER_BYTES: given by a setter (cpu: not CPU_AUTO)
 
-        /** The defaults: a budget of 512, 3,000 header bytes, 256 lanes, CPU time as the level decides, lenient. */
+        /** The defaults: a budget of 512, 3,000 header bytes, 256 lanes, no CPU time, lenient. */
         public Options() {
             this(512, 3000, 256, CPU_AUTO, false, SYSTEM_CLOCK, null, System::currentTimeMillis, 0);
         }
@@ -511,8 +469,8 @@ public final class Tempo {
         }
 
         /**
-         * Steps, ticks and tasks drawn individually per trace, default 512; past it they fold into
-         * aggregates ({@link SpanView#aggregate()}), tasks with their queue waits.
+         * Spans and tasks drawn individually per trace, default 512; past it they fold into the summary
+         * row of their name under their parent ({@link SpanView#aggregate()}), tasks with their queue waits.
          * Lanes take the budget in blocks of {@code max(1, budget / 64)} and give back what they did not use
          * when their task ends. In a self-contained block it is a sub-budget: the block draws at most this
          * many in its subtree, taken from what the outer trace has left, never more; a block without one
@@ -525,14 +483,11 @@ public final class Tempo {
 
         /**
          * Thread CPU time of each lane root (the trace's root and every task begun on another thread) and
-         * of the spans that ask with {@link Span#cpu()}; see {@link SpanView#cpuNanos()}. By default it
-         * is measured whenever the trace records steps ({@link Trace#records(int)}) when the span opens, never
-         * while it records spans only; the root's then only with {@code true}. {@code true} measures at every
-         * level, {@code false} never. The first read in a JVM sets the clock up (it loads the management bean:
-         * milliseconds); a trace that measures CPU pays it on the thread that starts it, or widens it to
-         * measuring ({@link Trace#records(int)}), in the root's time, so no task's queue wait or run time ever
-         * includes it. A self-contained block that leaves it unset follows the outer trace's setting.
-         * Returns a copy.
+         * of the spans that ask with {@link Span#cpu()}; see {@link SpanView#cpuNanos()}. Not measured
+         * unless {@code true}. The first read in a JVM sets the clock up (it loads the management bean:
+         * milliseconds); a trace that measures CPU pays it on the thread that starts it, in the root's
+         * time, so no task's queue wait or run time ever includes it. A self-contained block that leaves it
+         * unset follows the outer trace's setting. Returns a copy.
          */
         public Options cpu(boolean on) {
             return new Options(budget, headerBytes, lanes, on ? CPU_ON : CPU_OFF, strict, clock, cpuClock, wallClock, set);
@@ -619,20 +574,15 @@ public final class Tempo {
                 DROPPED = Handles.field(Context.class, "dropped", int.class),
                 UNATTRIBUTED = Handles.field(Context.class, "unattributed", int.class);
 
-        static final Context NONE = new Context(-1); // below SPAN and never seen: a tick through NOOP or a pooled handle takes Span.unrecorded
+        static final Context NONE = new Context();
 
         final long id, epoch, wall; // wall: epoch milliseconds at the start
         final LongSupplier clock, cpuClock;
         final int maxLanes;
         private volatile int unattributed; // occurrences of blocks kept in an enclosing scope's entry (Lane#aggregate)
         final AtomicInteger misuses = new AtomicInteger();
-        // The level and whether a step, tick or task was seen, in one word of each scope (Trace#mode), so a
-        // step reads the level it is opened at in the same atomic step that fixes it, and records(level)
-        // cannot widen in between: (level + 1) << 1 | SEEN, which keeps the levels in order (below SPAN is
-        // Context.NONE's).
-        static final int SEEN = 1, STEP_MODE = (STEP + 1) << 1, TICK_MODE = (TICK + 1) << 1;
         /**
-         * The trace's own scope: its root {@link Trace}, which holds the level, budget, strictness, CPU
+         * The trace's own scope: its root {@link Trace}, which holds the budget, strictness, CPU
          * setting and lane-less totals of the whole trace. A self-contained block nested in it
          * is a scope of its own whose chain ({@link Trace#up}) ends here.
          */
@@ -643,7 +593,7 @@ public final class Tempo {
         private long[] lost;            // guarded by this: (laneId << 32 | row, submit) of handoffs whose task has no record
         private int lostCount;
 
-        private Context(int level) {
+        private Context() {
             id = -1;
             epoch = wall = 0;
             // Not Tempo.SYSTEM_CLOCK: this runs in Context's class initializer, which must not start Tempo's,
@@ -651,7 +601,7 @@ public final class Tempo {
             clock = System::nanoTime;
             cpuClock = null;
             maxLanes = 0;
-            root = new Trace(this, level);
+            root = new Trace(this);
         }
 
         /**
@@ -677,18 +627,8 @@ public final class Tempo {
             return clock.getAsLong() - epoch;
         }
 
-        /** Tests: sets the level as if widened, without the checks. */
-        void level(int level) {
-            root.level(level);
-        }
-
         long cpuNow() {
             return cpuClock == null ? Cpu.now() : cpuClock.getAsLong();
-        }
-
-        /** Tests: {@link Trace#widen(int)} of the trace's own scope. */
-        boolean widen(int level) {
-            return root.widen(level);
         }
 
         static AssertionError printerThrew(Throwable t) {
@@ -820,7 +760,8 @@ public final class Tempo {
         /**
          * The totals of {@code id} in the subtree of self-contained block {@code block}, computed on read:
          * the rows of the subtree, the queue waits of the task rows among them, the aggregate entries of the
-         * block's scope and of the blocks nested in it (folded spans and tasks, undrawn steps and tasks, adds),
+         * block's scope and of the blocks nested in it (folded spans and tasks, undrawn tasks, phases of
+         * folded spans, adds),
          * and the lane-less adds and waits of that scope. Recording pays nothing for it. The read is as large
          * as the block, not the trace: on the block's own lane it reads the rows, events and aggregates from
          * its open to its end, and further lanes only where a task of the block began or was cancelled (on
@@ -907,7 +848,7 @@ public final class Tempo {
             return in;
         }
 
-        /** Tests: the trace's own step and tick budget not handed out to a lane. */
+        /** Tests: the trace's own budget not handed out to a lane. */
         int unspent() {
             return root.unspent();
         }
@@ -1321,7 +1262,7 @@ public final class Tempo {
          * Aggregates up to this many entries are pooled with the kit, so a thread's next trace reuses the table
          * however many entries the last one grew it to: 512 entries take 152 B each, 76 KB per kit (one per
          * lane a thread has open at once). It covers a trace that calls a block a few hundred times per lane,
-         * each with an undrawn task or step, whose entries are kept per block. A larger table goes to the GC.
+         * each with a folded span or task, whose entries are kept per block. A larger table goes to the GC.
          */
         static final int KEEP_AGGS = 512;
 
@@ -1478,7 +1419,7 @@ public final class Tempo {
         private Span[] frames; // created with the first frame
         private Span issued, issuedTail;
         int depth, rowCount, eventCount, dropped;
-        int credit, folded; // step and tick budget held by this lane; those folded for want of it
+        int credit, folded; // budget held by this lane; spans and tasks folded for want of it
 
         // Folded and undrawn spans; replaced by a grown copy via AGGS.setRelease, like labels.
         private Aggs aggs;
@@ -1493,7 +1434,7 @@ public final class Tempo {
         long[] cpuAt;
 
         // The scope: the innermost self-contained block open here (a nested Trace), or the trace's own root
-        // when none is, which the spans at depths >= scopeAt belong to. Its level, budget, strictness and CPU
+        // when none is, which the spans at depths >= scopeAt belong to. Its budget, strictness and CPU
         // setting are what the lane records by. A block switches it at its depth, and so does a task submitted in another scope
         // than the one it begins in: outer[d] and outerAt[d] keep the scope and scopeAt from before the
         // switch at depth d, until the span there closes. Without blocks scopeAt stays -1 and nothing here
@@ -1641,38 +1582,35 @@ public final class Tempo {
 
         /**
          * The submit of task {@code t} under the innermost open span, named {@code n} or, if given, {@code
-         * text}. When the trace records steps it is drawn, against the budget: a closed record at the submit
-         * time; past the budget, or in a folded task (no recorded span to hang from), no row but a submit
-         * counted in a TASKS aggregate, which the task folds into. Otherwise, or at a cap, it is undrawn:
-         * nothing is written, and the task keeps the row its spans will hang from.
+         * text}. It is drawn against the budget: a closed record at the submit time; past the budget, or in a
+         * folded task (no recorded span to hang from), no row but a submit counted in a TASKS aggregate,
+         * which the task folds into. At a cap it is undrawn: nothing is written, and the task keeps the row
+         * its spans will hang from.
          */
         void submit(Task t, Name given, String text, int bits) {
             Trace sc = scope;
             Name n = sc.nameOf(given, text);
             int flags = Trace.nameFlags(given, text, n);
-            int mode = sc.sawStep();
             t.name = n;
             int p = rowAt[depth - 1];
-            if (mode >= Context.STEP_MODE) {
-                if (p >= 0 && (credit != 0 || (credit = sc.credits()) != 0)) {
-                    int r = row(n, flags | HANDOFF, p);
-                    if (r >= 0) {
-                        credit--;
-                        long now = ctx.now();
-                        closed(r, now, 0);
-                        publish();
-                        t.init(this, r, bits, now, sc);
-                        return;
-                    }
-                } else {
-                    int e = entry(n, Aggs.TASKS);
-                    if (e >= 0) {
-                        long now = ctx.now();
-                        aggs.submit(e, now);
-                        folded++;
-                        t.init(this, ~e, bits, now, sc);
-                        return;
-                    }
+            if (p >= 0 && (credit != 0 || (credit = sc.credits()) != 0)) {
+                int r = row(n, flags | HANDOFF, p);
+                if (r >= 0) {
+                    credit--;
+                    long now = ctx.now();
+                    closed(r, now, 0);
+                    publish();
+                    t.init(this, r, bits, now, sc);
+                    return;
+                }
+            } else {
+                int e = entry(n, Aggs.TASKS);
+                if (e >= 0) {
+                    long now = ctx.now();
+                    aggs.submit(e, now);
+                    folded++;
+                    t.init(this, ~e, bits, now, sc);
+                    return;
                 }
             }
             Lane at = this;
@@ -1867,51 +1805,18 @@ public final class Tempo {
 
         // ---- opening at the top of the stack (owner thread) ----
 
-        /** A span; {@code null} is misuse, recorded as {@code ?}. */
+        /** A span, against the budget; {@code null} is misuse, recorded as {@code ?}. */
         Span openSpan(Name n, int flags) {
             if (n == null) {
                 n = scope.unnamed();
                 flags |= MISUSE;
             }
-            return push(n, flags);
+            return budgeted(n, flags);
         }
 
         Span openSpan(String text) {
             Name n = scope.nameOf(text);
             return openSpan(n, Name.overflowed(n, text) ? MISUSE : 0);
-        }
-
-        /** A step: drawn when the trace records steps, against the budget; else an undrawn frame. */
-        Span openStep(Name n, int flags) {
-            int mode = scope.sawStep();
-            if (n == null) {
-                n = scope.unnamed();
-                flags |= MISUSE;
-            }
-            return mode < Context.STEP_MODE ? undrawn(n) : budgeted(n, flags | STEP_ROW);
-        }
-
-        Span openStep(String text) {
-            Name n = scope.nameOf(text);
-            return openStep(n, Name.overflowed(n, text) ? MISUSE : 0);
-        }
-
-        /** A tick: drawn when the trace records ticks, against the budget; else {@link #NOOP}. */
-        Span openTick(Name n, int flags) {
-            Trace sc = scope;
-            if (sc.mode < Context.TICK_MODE && sc.sawStep() < Context.TICK_MODE) return NOOP;
-            if (n == null) {
-                n = sc.unnamed();
-                flags |= MISUSE;
-            }
-            return budgeted(n, flags | TICK_ROW);
-        }
-
-        Span openTick(String text) {
-            Trace sc = scope;
-            if (sc.mode < Context.TICK_MODE && sc.sawStep() < Context.TICK_MODE) return NOOP;
-            Name n = sc.nameOf(text);
-            return openTick(n, Name.overflowed(n, text) ? MISUSE : 0);
         }
 
         /**
@@ -1972,22 +1877,6 @@ public final class Tempo {
             if (healed) scope.misuse("span opened under a span that is not the innermost");
         }
 
-        /**
-         * A step the trace does not draw: a frame timed into the lane's undrawn entry of its name, which
-         * {@link Trace#total} reads and no render shows. Spans opened inside it are recorded under its
-         * nearest recorded ancestor.
-         */
-        private Span undrawn(Name n) {
-            if (depth == MAX_DEPTH) {
-                dropped++;
-                return NOOP;
-            }
-            Span h = openFrame(n, aggregate(-1, 0, -1, n.id, Aggs.HIDDEN), 0, 0);
-            h.hidden = true;
-            h.time = ctx.now(); // read last: the bookkeeping is not timed
-            return h;
-        }
-
         /** A child span; inside a folded task, which has no row to hang it from, folded. */
         Span push(Name n, int flags) {
             if (rowAt[depth - 1] == NO_ROW) return frame(n);
@@ -1997,8 +1886,8 @@ public final class Tempo {
         }
 
         /**
-         * A drawn step or tick: a row while the lane holds budget, refilled a block at a time from the
-         * trace; once the trace's budget is spent, folded into the lane's aggregates.
+         * A span: a row while the lane holds budget, refilled a block at a time from the trace; once the
+         * trace's budget is spent, folded into the lane's aggregates.
          */
         Span budgeted(Name n, int flags) {
             if (rowAt[depth - 1] == NO_ROW) return frame(n);
@@ -2071,7 +1960,7 @@ public final class Tempo {
 
         /**
          * The aggregate entry for {@code n} folded on top of the stack: anchored at the nearest recorded span
-         * (-1 in a folded task without one), parented by the enclosing folded span, if any (an undrawn step
+         * (-1 in a folded task without one), parented by the enclosing folded span, if any (an undrawn task
          * is passed over, as it is not drawn). Phases do not split it: they are sections, not parents.
          */
         private int entry(Name n, int kind) {
@@ -2401,7 +2290,7 @@ public final class Tempo {
          * {@link Span#add} of name {@code id} in block {@code sc} of {@code ctx}, on the calling thread. On the
          * thread's current lane, while that lane records inside the block (the block's own lane while it is
          * open, or the lane of a task of it), it goes to the lane's undrawn entry of the name in the block's
-         * scope, like an undrawn step: no allocation once the entry exists, and the block's totals and those
+         * scope, as a phase of a folded span does: no allocation once the entry exists, and the block's totals and those
          * of the scopes enclosing it read it. Elsewhere, e.g. after the block closed, it goes to the
          * lane-less totals of the block and of every scope enclosing it.
          */
@@ -2771,8 +2660,8 @@ public final class Tempo {
     /**
      * The aggregates of one lane, keyed by (anchor row, lane, parent, name, kind) where the parent is -1 for
      * the anchor itself or the name of an enclosing folded span, and the lane 0 but for RAN and UNRUN.
-     * {@code SPANS} hold folded spans, {@code HIDDEN} the undrawn steps and the phases of folded or undrawn
-     * spans of a name, which only the totals read (anchor -1, parent -1).
+     * {@code SPANS} hold folded spans, {@code HIDDEN} the phases of folded or undrawn spans and the adds in
+     * blocks ({@link Lane#add}) of a name, which only the totals read (anchor -1, parent -1).
      * A handoff past the budget is a {@code TASKS} entry where it was submitted,
      * which counts the submits; its tasks are occurrences in the lane that runs ({@code RAN}) or cancels
      * ({@code UNRUN}) them, in an entry keyed by the {@code TASKS} entry instead: ANCHOR is its index, LANE
@@ -2930,7 +2819,7 @@ public final class Tempo {
 
         /**
          * The hash of a key with its scope, so the entries of one name in many blocks (a block called many
-         * times, each with an undrawn step or task) spread over the index instead of sharing one probe chain:
+         * times, each with a folded span or task) spread over the index instead of sharing one probe chain:
          * a find costs the same however many blocks the lane has seen.
          */
         private static int hash(int anchor, int lane, int parent, int name, int kind, Trace scope) {
@@ -3339,7 +3228,6 @@ public final class Tempo {
         }
 
         private Snapshot(Context ctx, int lane, int row, Trace block) {
-            now = ctx.now();
             Trace own = block != null ? block : ctx.root;
             headerBytes = own.headerBytes;
             Lane[] lanes = ctx.lanesById();
@@ -3349,6 +3237,7 @@ public final class Tempo {
             for (int i = 0; i < lanes.length; i++) {
                 if (lanes[i] != null && (i == lane || (ran & 1 << Math.min(i, 31)) != 0)) shapes[i] = Shape.of(lanes[i], block);
             }
+            now = ctx.now(); // after the copies: whatever they hold (a submit, a start) came before it
             boolean subtree = this.subtree = block != null;
             rootLane = lane;
             rootRow = row;
@@ -3729,7 +3618,7 @@ public final class Tempo {
             return dropped;
         }
 
-        /** Steps and ticks folded into aggregates for want of budget, open ones included. */
+        /** Spans and tasks folded into aggregates for want of budget, open ones included. */
         int folded() {
             return folded;
         }
@@ -4606,8 +4495,7 @@ public final class Tempo {
      *
      * <p>A trace started inside another one ({@link Tempo#trace(Name, Options)}) joins it as a subtree and
      * works as a self-contained block: for the block it behaves as if it were top-level. Its {@link
-     * #total} and {@link #records(int)} cover its own subtree, its tasks on other threads
-     * included; it renders that subtree with its own {@link Options#headerBytes}; its {@link Options#strict}, {@link Options#cpu} and {@link Options#budget} (a
+     * #total} covers its own subtree, its tasks on other threads included; it renders that subtree with its own {@link Options#headerBytes}; its {@link Options#strict}, {@link Options#cpu} and {@link Options#budget} (a
      * sub-budget) hold inside it and in its tasks. What its options leave unset comes from the outer trace
      * (see {@link Options}). A task belongs, with everything in it, to the block it was submitted from,
      * wherever it runs. The outer trace still counts and draws everything, the block's spans with the rest.
@@ -4624,8 +4512,7 @@ public final class Tempo {
      * }</pre>
      */
     public static final class Trace extends Span {
-        private static final VarHandle MODE = Handles.field(Trace.class, "mode", int.class),
-                CREDITS = Handles.field(Trace.class, "credits", int.class),
+        private static final VarHandle CREDITS = Handles.field(Trace.class, "credits", int.class),
                 TOTALS = Handles.field(Trace.class, "totals", Totals.class),
                 CLOSED = Handles.field(Span.class, "wait", long.class),
                 RAN = Handles.field(Span.class, "flags", int.class);
@@ -4640,10 +4527,8 @@ public final class Tempo {
         final boolean strict;         // strict here: its own, or any enclosing scope's
         final int cpu, block;         // CPU_ON, CPU_OFF or CPU_AUTO; budget handed to a lane at a time
         final int headerBytes;        // of its own output
-        volatile int mode;            // (level + 1) << 1 | SEEN; once seen, the effective level, fixed
-        private volatile int credits; // budget of steps, ticks and tasks not handed out to a lane
+        private volatile int credits; // budget of spans and tasks not handed out to a lane
         volatile Totals totals;       // lane-less: Span#add and the queue waits of lost tasks
-        boolean widened;              // guarded by ctx
 
         /** The root of a trace starting with {@code o}: its lane is attached when the trace opens. */
         Trace(Context ctx, Options o) {
@@ -4655,18 +4540,16 @@ public final class Tempo {
             credits = o.budget;
             block = Math.max(1, o.budget / 64);
             headerBytes = o.headerBytes;
-            mode = (SPAN + 1) << 1;
         }
 
-        /** The root of {@link Context#NONE}: records nothing at {@code level}. */
-        Trace(Context ctx, int level) {
+        /** The root of {@link Context#NONE}: records nothing. */
+        Trace(Context ctx) {
             super(null, ctx, 0);
             scope = this;
             up = null;
             strict = false;
             cpu = CPU_OFF;
             credits = block = headerBytes = 0;
-            mode = (level + 1) << 1;
         }
 
         /** A block opening at {@code depth} of {@code lane}, inside scope {@code up}, with options {@code o}. */
@@ -4680,7 +4563,6 @@ public final class Tempo {
             credits = own ? o.budget : Integer.MAX_VALUE;
             block = own ? Math.max(1, o.budget / 64) : up.block;
             headerBytes = o.isSet(Options.HEADER_BYTES) ? o.headerBytes : up.headerBytes;
-            mode = (SPAN + 1) << 1;
         }
 
         /**
@@ -4717,52 +4599,9 @@ public final class Tempo {
 
         // ---- the scope (any thread unless said otherwise) ----
 
-        /**
-         * Marks that a step, tick or task was opened in this scope: from now on its level is fixed, and so
-         * are the levels of the scopes enclosing it, whose subtree it is in too. Returns the mode it is
-         * fixed at, read in the same atomic step, so a widening either came before it or fails. A block's
-         * fixed level is the wider of its own and its enclosing scope's.
-         */
-        int sawStep() {
-            int m = mode;
-            return (m & Context.SEEN) != 0 ? m : markSeen();
-        }
-
-        private int markSeen() {
-            int u = up == null ? 0 : up.sawStep() & ~Context.SEEN;
-            int m;
-            while (((m = mode) & Context.SEEN) == 0 && !MODE.compareAndSet(this, m, Math.max(m, u) | Context.SEEN)) { }
-            return mode;
-        }
-
-        /**
-         * Widens this scope's level to {@code level}, unless a step, tick or task was seen in it first. Called
-         * under the context's lock, which orders it against another widening; the seen mark is a CAS, which
-         * this one races.
-         */
-        boolean widen(int level) {
-            int m;
-            do {
-                m = mode;
-                if ((m & Context.SEEN) != 0) return false;
-            } while (!MODE.compareAndSet(this, m, (level + 1) << 1));
-            return true;
-        }
-
-        /** The level of this scope: once seen, fixed; before, the wider of its own and its enclosing scope's. */
-        int level() {
-            int m = mode, own = (m >> 1) - 1;
-            return (m & Context.SEEN) != 0 || up == null ? own : Math.max(own, up.level());
-        }
-
-        /** Tests: sets the level as if widened, without the checks. */
-        void level(int level) {
-            mode = (level + 1) << 1 | mode & Context.SEEN;
-        }
-
         /** Whether a span opening now in this scope has its CPU time measured. */
         boolean measuresCpu() {
-            return cpu == CPU_ON || cpu == CPU_AUTO && level() >= STEP;
+            return cpu == CPU_ON;
         }
 
         /**
@@ -4899,53 +4738,6 @@ public final class Tempo {
         // ---- the public API ----
 
         /**
-         * What the trace records: {@link #SPAN} (from the start), {@link #STEP} or {@link #TICK}. Of a block,
-         * what its subtree records: the wider of its own level and the outer trace's.
-         */
-        public int records() {
-            return level();
-        }
-
-        /**
-         * Widens what the trace records to {@code level} ({@link #STEP} or {@link #TICK}), once, before the
-         * first step or tick opens, so it chains as {@code Tempo.trace(name).records(Tempo.STEP)}; afterwards
-         * it is misuse and changes nothing (strict mode throws), which {@link #records()} shows. Asking for
-         * the current level or a lower one changes nothing. A widening that turns on CPU time ({@link
-         * Options#cpu}) reads the CPU clock once on the calling thread, so the JVM's one-time setup of that
-         * clock (milliseconds) is paid here, in the trace's wall time, never inside a pool task; called on the
-         * owner thread while the trace is open, the trace's own CPU time is measured from that read on. On a
-         * block it widens the block's subtree only, its tasks included, before the first step or tick opens
-         * in that subtree; the outer trace's level is untouched, and its tree shows what the block drew.
-         */
-        public Trace records(int level) {
-            if (lane == null) return this;
-            int to = clampLevel(level);
-            String refused = null;
-            boolean cpuOn = false;
-            synchronized (ctx) {
-                if (to <= level()) return this;
-                boolean before = measuresCpu();
-                if (widened) {
-                    refused = "records widened twice";
-                } else if (!widen(to)) {
-                    refused = "records widened after a step or tick opened";
-                } else {
-                    widened = true;
-                    cpuOn = !before && measuresCpu();
-                }
-            }
-            if (refused != null) {
-                misuse(refused);
-            } else if (cpuOn) {
-                long cpu = ctx.cpuNow(); // the first read of a JVM sets the clock up, on this thread
-                Lane l = lane;
-                if (Thread.currentThread() == owner && depth < l.depth && l.handles[depth] == this
-                        && (l.cpuMask >>> depth & 1) == 0) l.startCpu(depth, cpu);
-            }
-            return this;
-        }
-
-        /**
          * Returns the trace's buffers to the pool. Optional and idempotent; afterwards every read is empty
          * and never throws, so take a {@link #snapshot()} first to render later. A thread still inside a
          * task of this trace keeps its lane until the task ends; tasks begun after release record nothing,
@@ -4957,8 +4749,8 @@ public final class Tempo {
         }
 
         /**
-         * Count, sum, mean and extremes of every timed occurrence of {@code name} that ended: spans, steps
-         * and tasks (drawn, folded over the budget or undrawn), recorded ticks, phases and {@link Span#add};
+         * Count, sum, mean and extremes of every timed occurrence of {@code name} that ended: spans and
+         * tasks (drawn, folded over the budget or undrawn at a cap), phases and {@link Span#add};
          * and the queue waits of its tasks, of tasks left unrecorded at a cap, begun or cancelled. The numbers are
          * the same whatever the trace drew. Exact once the contributing threads are done, best effort while
          * they run; empty after release. Reads the lanes in place: no copy, one allocation, time linear in
@@ -5129,7 +4921,7 @@ public final class Tempo {
             return ctx.dropped();
         }
 
-        /** Steps and ticks folded into aggregates for want of budget so far, open ones included. */
+        /** Spans and tasks folded into aggregates for want of budget so far, open ones included. */
         int folded() {
             return ctx.folded();
         }
@@ -5187,8 +4979,8 @@ public final class Tempo {
     /**
      * Same-thread handle to a span. A recorded span has a handle of its own for the whole trace: {@link
      * #set}, {@link #fail}, {@link #cancel} and {@link #waiting} work after close too, as in the catch block
-     * right after, until the trace is released. A span folded past the budget or an undrawn {@link #step}
-     * shares one handle with the others at its depth on that thread: it keeps no attributes, and flags only
+     * right after, until the trace is released. A span folded past the budget shares one handle with the
+     * others at its depth on that thread: it keeps no attributes, and flags only
      * while it is open. The other calls after close, and every call on a foreign thread, are ignored and
      * counted as misuse, and methods that open spans then return {@link #NOOP}.
      *
@@ -5217,8 +5009,8 @@ public final class Tempo {
         Thread owner;
         AtomicInteger misuses; // of the trace it was last issued in; kept while pooled, for stale uses
         // The scope its children open in, as its lane's was when it was issued (a frame's when it opened): the
-        // innermost self-contained block, or the trace's own root; a block's is the block itself. Its level
-        // decides a tick through it, its strictness every misuse of it. Context.NONE's root while pooled.
+        // innermost self-contained block, or the trace's own root; a block's is the block itself. Its
+        // strictness decides every misuse of it. Context.NONE's root while pooled.
         Trace scope;
         int depth;
         @SuppressWarnings("unused") private long stamp; // via STAMP
@@ -5227,7 +5019,7 @@ public final class Tempo {
         Name frame;
         int agg;    // its entry in the lane's aggregates, or -1
         boolean folded; // folded for want of budget
-        boolean hidden; // an undrawn step: only the totals read its entry
+        boolean hidden; // an undrawn task: only the totals read its entry
         int flags;  // flags set while open, kept where every occurrence of the aggregate has them
         long wait;  // the queue wait of a folded task while open; the duration once ended
         long time;  // the start
@@ -5289,8 +5081,8 @@ public final class Tempo {
         }
 
         /**
-         * Opens a child span, always timed and drawn; in a folded task begun outside the trace, which has
-         * no row to hang it from, folded.
+         * Opens a child span, as {@link Tempo#span(Name)} does; in a folded task begun outside the trace,
+         * which has no row to hang it from, folded.
          */
         public Span span(Name name) {
             Lane l = top();
@@ -5306,61 +5098,6 @@ public final class Tempo {
         /** An unnamed child span, labelled only by its phases. */
         public Span span() {
             return span(Name.EMPTY);
-        }
-
-        /**
-         * A child step: always timed into the trace's totals; drawn when the trace records
-         * steps ({@link Trace#records(int)}) while its budget lasts ({@link Options#budget}), past it folded.
-         * A folded or undrawn step writes no row: it costs two clock reads and an aggregate update. Spans
-         * opened inside it are recorded under its nearest recorded ancestor; its phases count towards the
-         * totals but are not drawn, attributes on it are ignored, flags set while it is open show on a folded
-         * aggregate if every occurrence has them, and {@link #cpu()} adds to the aggregate's CPU time.
-         */
-        public Span step(Name name) {
-            Lane l = top();
-            return l == null ? NOOP : l.openStep(name, 0);
-        }
-
-        /** Like {@link #step(Name)}, the name looked up as for {@link Tempo#span(String)}. */
-        public Span step(String name) {
-            Lane l = top();
-            return l == null ? NOOP : l.openStep(name);
-        }
-
-        /**
-         * A child tick: timed and drawn only when the trace records ticks, then like a drawn {@link #step};
-         * otherwise {@link #NOOP} at the cost of a branch. Strict mode checks the handle on every call, so a
-         * call after close, from a foreign thread or after release throws. Outside strict mode an
-         * unrecorded tick checks the handle only where that is free: through a pooled handle, and on the
-         * trace's first step or tick, which fixes its level; such a misuse is counted, and a closed or
-         * foreign handle never fixes the level.
-         */
-        public Span tick(Name name) {
-            Trace c = scope;
-            int m = c.mode;
-            if (m < Context.TICK_MODE && ((m & Context.SEEN) != 0 && !c.strict || unrecorded())) return NOOP;
-            Lane l = top();
-            return l == null ? NOOP : l.openTick(name, 0);
-        }
-
-        /** Like {@link #tick(Name)}, the name looked up as for {@link Tempo#span(String)}. */
-        public Span tick(String name) {
-            Trace c = scope;
-            int m = c.mode;
-            if (m < Context.TICK_MODE && ((m & Context.SEEN) != 0 && !c.strict || unrecorded())) return NOOP;
-            Lane l = top();
-            return l == null ? NOOP : l.openTick(name);
-        }
-
-        /**
-         * A tick's slow way, below the level of ticks, in strict mode or with the level not yet fixed:
-         * whether it is not recorded. {@link #NOOP} has no trace to record in; a
-         * closed, foreign or stale handle is misuse (strict throws), and only a live one fixes the level.
-         * A pooled handle's context is {@link Context#NONE}, whose level never fixes.
-         */
-        private boolean unrecorded() {
-            Lane l = lane;
-            return l == null || !live() || scope.sawStep() < Context.TICK_MODE;
         }
 
         /**
@@ -5477,8 +5214,7 @@ public final class Tempo {
 
         /**
          * Attaches a number to this span. Also after it closed (e.g. in the catch block right after), until
-         * its trace is released. Ignored on a folded or undrawn span, which has no row to keep it ({@link
-         * #step}).
+         * its trace is released. Ignored on a folded span, which has no row to keep it.
          */
         public Span set(Name key, long value) {
             return event(key, ATTR_LONG, value);
@@ -5509,7 +5245,7 @@ public final class Tempo {
          * totals ({@link Trace#total}). No span is drawn. Any thread, also after close; allocation-free once
          * the trace has seen the name. In a self-contained block it counts in the block's totals too: on the
          * thread recording inside the block it goes to its lane's aggregate of the name in the block,
-         * allocation-free like an undrawn step; elsewhere (e.g. after the block closed) to lane-less totals
+         * allocation-free; elsewhere (e.g. after the block closed) to lane-less totals
          * of the block. Ignored outside a trace and after release, and counted as misuse once the handle's
          * lane has retired too.
          */
@@ -5543,7 +5279,7 @@ public final class Tempo {
 
         /**
          * Marks the span failed. Also after close, until the trace is released, like {@link #set(Name,
-         * long)}; on a folded or undrawn span ({@link #step}) only while it is open.
+         * long)}; on a folded span only while it is open.
          */
         public Span fail() {
             return flag(FAILED);
@@ -5589,7 +5325,7 @@ public final class Tempo {
 
         /**
          * The span's name; null on {@link Tempo#NOOP} and once the trace is released. A span folded past
-         * the budget or an undrawn step shares its handle with the others at its depth, so after it closed
+         * the budget shares its handle with the others at its depth, so after it closed
          * this is the name of the latest of them. Any thread, best effort off the owner.
          */
         @Override
@@ -5921,8 +5657,8 @@ public final class Tempo {
         public long durationNanos() { return duration; }
 
         /**
-         * Spans of one name folded into one entry, per parent and lap: steps and ticks past the budget, and
-         * spans in a folded task, per lane; or the tasks of handoffs past the budget, from whichever threads ran
+         * Spans of one name folded into one entry, per parent and lap: spans past the budget, and spans in
+         * a folded task, per lane; or the tasks of handoffs past the budget, from whichever threads ran
          * them, which make it a {@link #handoff()} with queue waits. Its start is the first occurrence's (a
          * handoff's submit), its flags those every occurrence has; it has no attributes.
          */
@@ -5996,11 +5732,6 @@ public final class Tempo {
         /** The label of a phase ({@link Phase#label}), or {@code null}. */
         public String label() { return label; }
 
-        /** {@link #SPAN}, {@link #STEP} or {@link #TICK}: the word that opened it. */
-        public int level() {
-            return (flags & TICK_ROW) != 0 ? TICK : (flags & STEP_ROW) != 0 ? STEP : SPAN;
-        }
-
         /**
          * The thread that ran the span; for a handoff that never started, the submitting thread; null for an
          * aggregate whose occurrences ran on several threads ({@link #mixedThreads()}).
@@ -6051,11 +5782,10 @@ public final class Tempo {
      * innermost open span of the thread that made it, and its queue wait runs from then until it begins.
      * A task runs at most once and is never reused, so a straggler cannot record into another request.
      *
-     * <p>Like a {@link Span#step step}, a task is always counted: its run time and queue wait go to the
-     * totals ({@link Trace#total}) of its name. It is drawn when the trace records steps
-     * ({@link Trace#records(int)}), against the budget: a record at its submit, with its run on the thread
-     * that ran it; past the budget, an aggregate. Otherwise nothing is written at the submit, and spans
-     * opened inside the task are drawn under the span it was submitted from, on the thread that ran it.
+     * <p>Like a span, a task is always counted: its run time and queue wait go to the totals ({@link
+     * Trace#total}) of its name. It is drawn against the budget: a record at its submit, with its run on
+     * the thread that ran it; past the budget, an aggregate. At a cap nothing is written at the submit, and
+     * spans opened inside the task are drawn under the span it was submitted from, on the thread that ran it.
      *
      * <p>Begin and {@link #cancel()} race for the task, and exactly one of them wins, inside a trace or
      * not: {@code cancel()} returns {@code true} when the body will not run. So an early exit stops what

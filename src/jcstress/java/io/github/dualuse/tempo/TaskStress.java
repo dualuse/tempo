@@ -16,7 +16,7 @@ import static org.openjdk.jcstress.annotations.Expect.FORBIDDEN;
 
 /**
  * jcstress tests of the task state: begin against cancel, release and the cancel of the task's future, for
- * drawn, folded and undrawn tasks, and the interrupt of {@code Future.cancel(true)}.
+ * drawn and folded tasks, and the interrupt of {@code Future.cancel(true)}.
  */
 public final class TaskStress {
 
@@ -28,14 +28,8 @@ public final class TaskStress {
         return new Tempo.Context(new Tempo.Options().clock(clock::incrementAndGet).cpu(false));
     }
 
-    /** The submitter's root lane of {@code ctx}, open, drawing tasks. */
+    /** The submitter's root lane of {@code ctx}, open. */
     static Tempo.Lane root(Tempo.Context ctx) {
-        ctx.level(Tempo.STEP);
-        return open(ctx);
-    }
-
-    /** The submitter's root lane of {@code ctx}, open, at the level {@code ctx} has. */
-    static Tempo.Lane open(Tempo.Context ctx) {
         Tempo.Lane root = ctx.register(new Tempo.Lane(ctx, new Tempo.ThreadSlot()));
         root.openRoot(N, 0, -1); // stays open
         return root;
@@ -190,40 +184,9 @@ public final class TaskStress {
     }
 
     /**
-     * The race of {@link Cancel} for a task the trace does not draw (it records spans only, the default):
-     * nothing at the submit, its run or cancel goes to the totals. Result: the cancel won (1), the body
-     * ran (1), and the totals (see {@link #counted}): the wait always, the run only if it ran.
-     */
-    @JCStressTest
-    @Outcome(id = "1, 0, 2", expect = ACCEPTABLE, desc = "Cancelled before it began: its wait counted, no run")
-    @Outcome(id = "0, 1, 3", expect = ACCEPTABLE, desc = "Begun first: its wait and its run counted")
-    @Outcome(expect = FORBIDDEN, desc = "Both or neither won, the totals disagree with the body, or misuse")
-    @State
-    public static class UndrawnCancel {
-        final Tempo.Context ctx = context();
-        volatile int ran;
-        final Tempo.RunnableTask task = new Tempo.RunnableTask(open(ctx), N, () -> ran = 1);
-
-        @Actor
-        public void worker() {
-            task.run();
-        }
-
-        @Actor
-        public void submitter(III_Result r) {
-            r.r1 = task.cancel() ? 1 : 0;
-        }
-
-        @Arbiter
-        public void arbiter(III_Result r) {
-            r.r2 = ran;
-            r.r3 = counted(ctx);
-        }
-    }
-
-    /**
      * The race of {@link Cancel} for a task past the budget: no row at the submit, its run or cancel an
-     * occurrence of its aggregate. Result as in {@link UndrawnCancel}.
+     * occurrence of its aggregate. Result: the cancel won (1), the body ran (1), and the totals (see
+     * {@link #counted}): the wait always, the run only if it ran.
      */
     @JCStressTest
     @Outcome(id = "1, 0, 2", expect = ACCEPTABLE, desc = "Cancelled before it began: its wait counted, no run")

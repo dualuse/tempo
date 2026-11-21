@@ -38,8 +38,8 @@ All demos write their code the same way:
 - **try-with-resources first.** A block is timed by `try (Tempo.Span s = Tempo.span("load")) { ... }`.
   `Tempo.run("store", () -> ...)` and `Tempo.call("render", () -> ...)` are the compact form for a
   lambda; a throw from the body flags the span failed and is rethrown as it was.
-- **Static calls.** `Tempo.span`, `Tempo.step` and `Tempo.tick` open a span under the innermost
-  open span of the calling thread, so spans assemble themselves. No method takes a span or a
+- **Static calls.** `Tempo.span` opens a span under the innermost open span of the calling thread,
+  so spans assemble themselves. No method takes a span or a
   trace as a parameter; a helper that opens a span lands under whatever its caller has open.
 - **`Tempo.current()` is the escape hatch.** Code that was handed no span and wants to annotate
   the one it runs in asks for it explicitly: a helper puts a number on its caller's span, a task's
@@ -65,9 +65,8 @@ span anyway (to set a number on it), or `Tempo.run` fits, no annotation is neede
 ## Reading order
 
 Read them in the order of the tables below. Each grade builds on the one before: the simple
-demos run on one thread, the medium ones introduce one concept each (steps and ticks, thread
-pools, totals, headers, self-contained blocks), and the complex ones combine them
-into a service.
+demos run on one thread, the medium ones introduce one concept each (the budget, thread pools,
+totals, headers, self-contained blocks), and the complex ones combine them into a service.
 
 ### Simple: one thread, one trace
 
@@ -81,17 +80,17 @@ into a service.
 
 | Demo | What it teaches | Tempo API it introduces |
 |---|---|---|
-| `LevelsAndOptIn` | Spans for every request, steps and ticks when the client asks for them, a hot loop folded into one aggregate once the budget is spent, and totals that count every step whatever the trace drew. | `Tempo.step` / `tick`, `SPAN` / `STEP` / `TICK`, `Trace.records`, `Options.budget`, `Trace.total`, `Total.mean`, aggregates |
-| `WorkerPool` | Work submitted to thread pools: queue wait, CPU time per task, a blocking join, and the ways a task ends without running on the pool (caller-runs, rejected, cancelled through its future by an early exit). | `Tempo.executor`, `Future.cancel`, `waiting`, `Tempo.current` in a task, CPU time at `STEP` |
-| `MetricsAndTotals` | Spans that also feed a service's metrics once the trace is done, totals of steps and of pool tasks that the trace does not draw, with the tasks' queue wait, and a measurement taken elsewhere. | `Trace.forEachSpan`, `Trace.total` (`count`, `mean`, `waitSum`, `waitMax`), `Span.add`, `Trace.elapsedNanos` |
+| `BudgetAndFolding` | A small budget for every request and a larger one when the client asks for it, spans drawn first come, first served, a hot loop folded into one summary row once the budget is spent, and totals that count every span whatever the trace drew. | `Options.budget`, `Trace.total`, `Total.mean`, aggregates |
+| `WorkerPool` | Work submitted to thread pools: queue wait, CPU time per task, a blocking join, and the ways a task ends without running on the pool (caller-runs, rejected, cancelled through its future by an early exit). | `Tempo.executor`, `Future.cancel`, `waiting`, `Tempo.current` in a task, `Options.cpu` |
+| `MetricsAndTotals` | Spans that also feed a service's metrics once the trace is done, totals of spans and of pool tasks, with the tasks' queue wait, and a measurement taken elsewhere. | `Trace.forEachSpan`, `Trace.total` (`count`, `mean`, `waitSum`, `waitMax`), `Span.add`, `Trace.elapsedNanos` |
 | `ResponseHeaders` | Getting a trace out of a service: four headers under one byte limit, a link to a self-hosted viewer, reading a trace in code. | `toHeader(maxBytes)`, `toLink(base)`, `snapshot`, `x=folded.dropped` |
-| `SelfContainedBlocks` | A component that starts its own trace, run alone by a nightly job and inside a request: as a block of the request it keeps its own totals, level (`records(STEP)` while the request records spans) and settings, its tasks on a pool included, and logs the same report either way. | nested `Tempo.trace` as a block, block `total` / `records`, a shared immutable `Options` constant (sub-budget, `strict`), `printOnClose` |
+| `SelfContainedBlocks` | A component that starts its own trace, run alone by a nightly job and inside a request: as a block of the request it keeps its own totals and settings, its tasks on a pool included, and logs the same report either way. | nested `Tempo.trace` as a block, block `total`, a shared immutable `Options` constant (sub-budget, `strict`), `printOnClose` |
 
 ### Complex: a service
 
 | Demo | What it teaches | Combines |
 |---|---|---|
-| `SearchRequest` | One request through a filter and a handler with an `io` pool and a `cpu` pool: a chain of tasks request → `io-N` → `cpu-N`, a handler that reaches the request span with `Tempo.current()` to mark its phases, an early exit that cancels every task not yet begun (`Task.cancel`), a straggler still open at render. | `LevelsAndOptIn`, `WorkerPool`, `ResponseHeaders` |
+| `SearchRequest` | One request through a filter and a handler with an `io` pool and a `cpu` pool: a chain of tasks request → `io-N` → `cpu-N`, a handler that reaches the request span with `Tempo.current()` to mark its phases, an early exit that cancels every task not yet begun (`Task.cancel`), a straggler still open at render. | `BudgetAndFolding`, `WorkerPool`, `ResponseHeaders` |
 | `IngestPipeline` | An upload processed by stage workers connected by bounded queues: hand-written workers that take jobs from their own queue and begin the request's tasks with `Task.tryBegin`, backpressure, end of stream, a summary from totals. | `WorkerPool`, `MetricsAndTotals`, `ResponseHeaders` |
 | `BatchUpload` | A batch processed in parallel with nested fan-out (two hops), one corrupt item, a bounded pool that refuses work, and a deadline enforced by the workers and the request thread at once, one cancel winning per item; each item is a `Tempo.callable` task and its own future. | `WorkerPool`, `AttributesAndFailures` |
 | `PoolDiagnosis` | One pool or two? The same concurrent load under both layouts, compared by reading the traces in code (totals for the queue waits, a walk for threads and CPU), with `--diff`, `--stats` and `--pools`. | `WorkerPool`, `MetricsAndTotals`, reading a trace (`ResponseHeaders`) |

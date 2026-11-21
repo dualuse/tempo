@@ -24,7 +24,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 
 import static io.github.dualuse.tempo.Tempo.NOOP;
-import static io.github.dualuse.tempo.Tempo.STEP;
 import static io.github.dualuse.tempo.TempoTest.lines;
 import static io.github.dualuse.tempo.TempoTest.onThread;
 import static io.github.dualuse.tempo.TempoTest.tree;
@@ -44,7 +43,7 @@ class CancelTest {
 
     /** A strict trace that draws its tasks. */
     Trace traced() {
-        return Tempo.trace(SEARCH, strict()).records(STEP);
+        return Tempo.trace(SEARCH, strict());
     }
 
     @AfterEach
@@ -257,7 +256,7 @@ class CancelTest {
         try {
             for (int round = 0; round < rounds; round++) {
                 boolean traced = round % 4 != 3;
-                Trace t = traced ? Tempo.trace(SEARCH, strict().clock(Tempo.SYSTEM_CLOCK).budget(2 * tasks)).records(STEP) : null;
+                Trace t = traced ? Tempo.trace(SEARCH, strict().clock(Tempo.SYSTEM_CLOCK).budget(2 * tasks)) : null;
                 AtomicIntegerArray ran = new AtomicIntegerArray(tasks), cancelled = new AtomicIntegerArray(tasks);
                 AtomicInteger started = new AtomicInteger();
                 List<Task> pending = new ArrayList<>();

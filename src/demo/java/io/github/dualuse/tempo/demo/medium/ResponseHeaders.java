@@ -106,14 +106,14 @@ public final class ResponseHeaders {
     }
 
     static Response search(ExecutorService matcher) throws Exception {
-        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true)).records(Tempo.STEP);
+        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true));
         List<String> hits = new ArrayList<>();
         try (t) {
             // Labelled phases of the root are what Runtime and Server-Timing print.
             t.phase(DECODE).label("Decode Query");
             Demo.cpu(2_000); // parse the query
             t.phase(RERANK).label("rerank");
-            try (Tempo.Span load = Tempo.step(LOAD)) {
+            try (Tempo.Span load = Tempo.span(LOAD)) {
                 Demo.io(3); // read the candidates
                 load.set(BYTES, 48_213);
             }
@@ -190,15 +190,15 @@ public final class ResponseHeaders {
         });
 
         // The labelled phases are what Runtime and Server-Timing print: a log line can use them too.
-        List<String> steps = new ArrayList<>();
+        List<String> phases = new ArrayList<>();
         tempo.forEachTop((name, label, start, duration) -> {
-            steps.add(name + (label == null ? "" : " \"" + label + "\""));
-            Demo.say(String.format(Locale.ROOT, "  labelled phase %-22s %7.3f ms", steps.get(steps.size() - 1), ms(duration)));
+            phases.add(name + (label == null ? "" : " \"" + label + "\""));
+            Demo.say(String.format(Locale.ROOT, "  labelled phase %-22s %7.3f ms", phases.get(phases.size() - 1), ms(duration)));
         });
 
         Demo.check(matches[0] == 4 && onPool[0] == 4, "the four match tasks ran on cpu-* threads, each after its queue wait");
         Demo.check(waits[0] == 1, "join is marked as a blocking wait");
-        Demo.check(steps.equals(List.of("decode \"Decode Query\"", "rerank \"rerank\"")),
+        Demo.check(phases.equals(List.of("decode \"Decode Query\"", "rerank \"rerank\"")),
                 "the labelled phases are decode and rerank, in that order");
     }
 
@@ -207,13 +207,13 @@ public final class ResponseHeaders {
     static void ladder(ExecutorService indexer) throws Exception {
         // A large budget records all 2,000 spans as rows, so that rendering, not recording, decides what
         // to fold: the same trace can then go out whole and trimmed in a header.
-        Tempo.Trace t = Tempo.trace(UPDATE, Tempo.Options.DEFAULTS.budget(4_096).strict(true)).records(Tempo.STEP);
+        Tempo.Trace t = Tempo.trace(UPDATE, Tempo.Options.DEFAULTS.budget(4_096).strict(true));
         try (t) {
             List<Future<?>> shards = new ArrayList<>();
             for (int i = 0; i < SHARDS; i++) {
                 shards.add(indexer.submit(() -> {
                     for (int d = 0; d < DOCS_PER_SHARD; d++) {
-                        try (Tempo.Span tokenize = Tempo.step(TOKENIZE)) {   // under the shard task
+                        try (Tempo.Span tokenize = Tempo.span(TOKENIZE)) {   // under the shard task
                             Demo.cpu(5);
                             tokenize.set(TERMS, 40 + d);
                         }

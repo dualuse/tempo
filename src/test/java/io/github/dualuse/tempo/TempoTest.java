@@ -36,9 +36,6 @@ import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
-import static io.github.dualuse.tempo.Tempo.SPAN;
-import static io.github.dualuse.tempo.Tempo.STEP;
-import static io.github.dualuse.tempo.Tempo.TICK;
 import static io.github.dualuse.tempo.Tempo.NOOP;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -110,8 +107,6 @@ class TempoTest {
         spans.accept(s -> {
             if (rootThread[0] == null) rootThread[0] = s.thread();
             b.append("  ".repeat(s.depth())).append(s.name()).append(' ').append(s.startNanos()).append('+').append(s.durationNanos());
-            if (s.level() == STEP) b.append(" step");
-            if (s.level() == TICK) b.append(" tick");
             if (s.phase()) b.append(" phase");
             if (s.label() != null) b.append(" '").append(s.label()).append('\'');
             if (s.open()) b.append(" open");
@@ -232,8 +227,7 @@ class TempoTest {
             try (Span a = Tempo.span(DECODE)) {
                 clock.add(1);
                 Tempo.span(LOAD).close();
-                Tempo.step(MATCH).close(); // undrawn, but timed
-                Tempo.tick(SCORE).close(); // not recorded
+                Tempo.span(MATCH).close();
                 clock.add(1);
             }
             assertSame(t, Tempo.current());
@@ -241,7 +235,8 @@ class TempoTest {
             assertEquals(lines(
                     "search 0+2",
                     "  decode 0+2",
-                    "    load 1+0"), tree(t));
+                    "    load 1+0",
+                    "    match 1+0"), tree(t));
             assertEquals(1, t.total(MATCH).count());
             assertEquals(0, t.misuses());
         }
@@ -321,13 +316,13 @@ class TempoTest {
 
     @Test
     void stringNamesAreLookedUp() {
-        try (Trace t = Tempo.trace("GET /search", opts()).records(TICK)) {
+        try (Trace t = Tempo.trace("GET /search", opts())) {
             t.span("decode").set("bytes", 3L).set("score", 0.5).close();
             Tempo.span("load").close();
-            t.step("match").close();
-            Tempo.step("match").close();
-            t.tick("score").close();
-            Tempo.tick("score").close();
+            t.span("match").close();
+            Tempo.span("match").close();
+            t.span("score").close();
+            Tempo.span("score").close();
             Tempo.run("join", () -> clock.add(2));
             assertEquals(4, (int) Tempo.call("join", () -> 4));
             t.run("join", () -> { });
@@ -339,10 +334,10 @@ class TempoTest {
                     "GET /search 0+2",
                     "  decode 0+0 bytes=3 score=0.5",
                     "  load 0+0",
-                    "  match 0+0 step",
-                    "  match 0+0 step",
-                    "  score 0+0 tick",
-                    "  score 0+0 tick",
+                    "  match 0+0",
+                    "  match 0+0",
+                    "  score 0+0",
+                    "  score 0+0",
                     "  join 0+2",
                     "  join 2+0",
                     "  join 2+0",
@@ -392,10 +387,7 @@ class TempoTest {
     void outsideATraceEverySpanIsTheNoop() {
         Name outside = Tempo.name("outside");
         assertSame(NOOP, Tempo.span(outside));
-        assertSame(NOOP, Tempo.step(outside));
-        assertSame(NOOP, Tempo.tick(outside));
         assertSame(NOOP, Tempo.span("outside-never-interned"));
-        assertSame(NOOP, Tempo.step("outside-never-interned"));
         assertNull(Tempo.Name.find("outside-never-interned")); // not looked up, not added
         assertFalse(NOOP.recording());
         assertSame(NOOP, Tempo.current());
@@ -559,7 +551,7 @@ class TempoTest {
 
     @Test
     void rowsAreCappedPerLane() {
-        try (Trace t = Tempo.trace(SEARCH, opts())) {
+        try (Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE))) {
             Span root = t;
             for (int i = 1; i < Tempo.Lane.MAX_ROWS; i++) root.span(LOAD).close();
             assertFalse(t.span(LOAD).recording());
@@ -615,84 +607,25 @@ class TempoTest {
         }
     }
 
-    /**
-     * An unrecorded tick checks its handle in strict mode: after close and on a foreign thread it throws,
-     * whatever the trace records, and the misuse does not fix the trace's level.
-     */
-    @Test
-    void strictThrowsOnAnUnrecordedTickThroughAClosedOrForeignSpan() throws Exception {
-        try (Trace t = Tempo.trace(SEARCH, strict())) {
-            Span d = t.span(DECODE);
-            d.close();
-            AssertionError e = assertThrows(AssertionError.class, () -> d.tick(MATCH));
-            assertEquals("Tempo misuse: span used after close", e.getMessage());
-            assertThrows(AssertionError.class, () -> d.tick("match"));
-            Throwable f = onOtherThread(() -> t.tick(MATCH));
-            assertTrue(f instanceof AssertionError);
-            assertEquals("Tempo misuse: span used on a foreign thread", f.getMessage());
-            assertEquals(3, t.misuses());
-            assertSame(t, t.records(STEP)); // not fixed by the misuse
-            t.tick(MATCH).close();          // fixes it now, still unrecorded
-            assertThrows(AssertionError.class, () -> d.tick(MATCH));
-            assertEquals(4, t.misuses());
-        }
-    }
-
-    /**
-     * Outside strict mode, the trace's first tick checks its handle: through a closed span it is counted
-     * as misuse and leaves the level open; once the level is fixed, an unrecorded tick is a branch.
-     */
-    @Test
-    void anUnrecordedTickThroughAClosedSpanNeverFixesTheLevel() {
-        try (Trace t = Tempo.trace(SEARCH, opts())) {
-            Span d = t.span(DECODE);
-            d.close();
-            assertSame(NOOP, d.tick(MATCH));
-            assertSame(NOOP, d.tick("match"));
-            assertEquals(2, t.misuses());
-            assertSame(t, t.records(STEP));
-            assertEquals(STEP, t.records());
-            assertEquals(2, t.misuses());
-            assertSame(NOOP, t.tick(MATCH)); // fixes the level
-            assertEquals(2, t.misuses());
-        }
-    }
-
-    @Test
-    void strictThrowsOnRefusedWidening() {
-        try (Trace t = Tempo.trace(SEARCH, strict())) {
-            assertSame(t, t.records(STEP));
-            AssertionError e = assertThrows(AssertionError.class, () -> t.records(TICK));
-            assertEquals("Tempo misuse: records widened twice", e.getMessage());
-            assertEquals(STEP, t.records());
-        }
-        try (Trace t = Tempo.trace(SEARCH, strict())) {
-            t.tick(MATCH).close();
-            AssertionError e = assertThrows(AssertionError.class, () -> t.records(STEP));
-            assertEquals("Tempo misuse: records widened after a step or tick opened", e.getMessage());
-            assertEquals(SPAN, t.records());
-        }
-    }
-
     @Test
     void strictStaysSilentOnCorrectUse() {
-        try (Trace t = Tempo.trace(SEARCH, strict()).records(TICK)) {
-            t.run(DECODE, () -> Tempo.step(LOAD).set(BYTES, 3).close());
-            t.tick(MATCH).fail().close();
+        try (Trace t = Tempo.trace(SEARCH, strict())) {
+            t.run(DECODE, () -> Tempo.span(LOAD).set(BYTES, 3).close());
+            t.span(MATCH).fail().close();
             assertEquals(0, t.misuses());
         }
     }
 
     /**
-     * Undrawn steps, folded spans and the phases of either share one handle per depth outside strict
-     * mode; strict mode gives each its own, so a use after close never reaches the next one there.
+     * Folded spans and their phases share one handle per depth outside strict mode; strict mode gives
+     * each its own, so a use after close never reaches the next one there.
      */
     @Test
-    void strictGivesEveryUndrawnStepFoldedSpanAndRowlessPhaseAHandleOfItsOwn() {
-        try (Trace t = Tempo.trace(SEARCH, strict())) {
-            Span a = Tempo.step(LOAD);
+    void strictGivesEveryFoldedSpanAndRowlessPhaseAHandleOfItsOwn() {
+        try (Trace t = Tempo.trace(SEARCH, strict().budget(0))) {
+            Span a = Tempo.span(LOAD);
             a.close();
-            Span b = Tempo.step(DECODE);
+            Span b = Tempo.span(DECODE);
             assertNotSame(a, b);
             AssertionError e = assertThrows(AssertionError.class, a::close);
             assertEquals("Tempo misuse: span used after close", e.getMessage());
@@ -703,113 +636,12 @@ class TempoTest {
             assertThrows(AssertionError.class, () -> p.phase(LOAD));
             assertEquals(2, t.misuses());
         }
-        try (Trace t = Tempo.trace(SEARCH, strict().budget(0)).records(STEP)) {
-            Span a = Tempo.step(LOAD);
+        try (Trace t = Tempo.trace(SEARCH, opts().budget(0))) { // outside strict: shared, as documented
+            Span a = Tempo.span(LOAD);
             a.close();
-            Span b = Tempo.step(DECODE);
-            assertNotSame(a, b);
-            assertThrows(AssertionError.class, a::close);
-            b.close();
-        }
-        try (Trace t = Tempo.trace(SEARCH, opts())) { // outside strict: shared, as documented
-            Span a = Tempo.step(LOAD);
-            a.close();
-            Span b = Tempo.step(DECODE);
+            Span b = Tempo.span(DECODE);
             assertSame(a, b);
             b.close();
-        }
-    }
-
-    // ---- levels ---------------------------------------------------------------------------------------
-
-    @Test
-    void aTraceOfSpansTimesStepsWithoutDrawingThemAndSkipsTicks() {
-        try (Trace t = Tempo.trace(SEARCH, opts())) {
-            Span root = t;
-            assertEquals(SPAN, t.records());
-            Span d = root.step(LOAD);
-            assertNotSame(NOOP, d);
-            assertTrue(d.recording());
-            assertSame(d, d.set(BYTES, 1).set(SCORE, 0.5).fail().cancel().waiting()); // no row to keep them
-            clock.add(4);
-            try (Span m = d.span(MATCH)) { // under the nearest drawn span
-                clock.add(2);
-            }
-            d.close();
-            assertEquals(6, d.elapsedNanos());
-            assertSame(NOOP, root.tick(MATCH));
-            t.close();
-            assertEquals(lines("search 0+6", "  match 4+2"), tree(t));
-            Tempo.Total load = t.total(LOAD);
-            assertEquals(1, load.count());
-            assertEquals(6, load.sum());
-            assertEquals(0, t.total(SCORE).count());
-            assertEquals(0, t.misuses());
-        }
-    }
-
-    @Test
-    void stepsAndTicksFollowWhatTheTraceRecords() {
-        try (Trace t = Tempo.trace(SEARCH, opts()).records(STEP)) {
-            Span root = t;
-            root.step(LOAD).close();
-            assertSame(NOOP, root.tick(MATCH));
-            t.close();
-            assertEquals(lines("search 0+0", "  load 0+0 step"), tree(t));
-        }
-        try (Trace t = Tempo.trace(SEARCH, opts()).records(TICK)) {
-            try (Span l = t.step(LOAD)) {
-                l.tick(MATCH).close();
-            }
-            t.close();
-            assertEquals(lines("search 0+0", "  load 0+0 step", "    match 0+0 tick"), tree(t));
-        }
-    }
-
-    @Test
-    void levelsAreClamped() {
-        try (Trace t = Tempo.trace(SEARCH, opts()).records(7)) {
-            assertEquals(TICK, t.records());
-        }
-        try (Trace t = Tempo.trace(SEARCH, opts()).records(-3)) {
-            assertEquals(SPAN, t.records());
-        }
-    }
-
-    @Test
-    void recordsWidensOnceBeforeAnyStepOrTick() {
-        try (Trace t = Tempo.trace(SEARCH, opts())) {
-            t.span(LOAD).close();  // a span does not fix the level
-            t.records(SPAN);       // asking for what is there is not a widening
-            assertEquals(0, t.misuses());
-            t.records(STEP);
-            assertEquals(STEP, t.records());
-            t.records(TICK);       // a second widening is refused
-            assertEquals(STEP, t.records());
-            t.records(STEP);
-            assertEquals(1, t.misuses());
-        }
-    }
-
-    @Test
-    void recordsCannotWidenAfterAStepOrTickOpened() {
-        try (Trace t = Tempo.trace(SEARCH, opts())) {
-            t.step(LOAD).close(); // undrawn, but it fixed what the trace draws
-            t.records(STEP);
-            assertEquals(SPAN, t.records());
-            assertEquals(1, t.misuses());
-        }
-        try (Trace t = Tempo.trace(SEARCH, opts())) {
-            Tempo.tick(LOAD).close(); // not timed, and still too late after it
-            t.records(TICK);
-            assertEquals(SPAN, t.records());
-            assertEquals(1, t.misuses());
-        }
-        try (Trace t = Tempo.trace(SEARCH, opts()).records(STEP)) {
-            t.step(LOAD).close();
-            t.records(TICK);
-            assertEquals(STEP, t.records());
-            assertEquals(1, t.misuses());
         }
     }
 
@@ -840,12 +672,12 @@ class TempoTest {
 
     @Test
     void flagsAreRecorded() {
-        try (Trace t = Tempo.trace(SEARCH, opts()).records(STEP)) {
+        try (Trace t = Tempo.trace(SEARCH, opts())) {
             Span root = t;
             root.span(DECODE).fail().close();
             root.span(LOAD).fail(new IOException("gone")).close();
             root.span(MATCH).cancel().close();
-            try (Span j = root.step(JOIN).waiting()) {
+            try (Span j = root.span(JOIN).waiting()) {
                 clock.add(9);
             }
             t.close();
@@ -854,7 +686,7 @@ class TempoTest {
                     "  decode 0+0 failed",
                     "  load 0+0 failed",
                     "  match 0+0 cancelled",
-                    "  join 0+9 step waiting"), tree(t));
+                    "  join 0+9 waiting"), tree(t));
         }
     }
 
@@ -901,8 +733,7 @@ class TempoTest {
     /**
      * A handle whose trace was released sits in its thread's pool: every call through it is ignored and
      * counted as misuse in the released trace, also when another thread released it, and also for a call
-     * from another thread. An unrecorded tick is counted too, and leaves the shared context of pooled
-     * handles as it is.
+     * from another thread.
      */
     @Test
     void aHandleUsedAfterReleaseIsIgnoredAndCountedAsMisuse() throws Exception {
@@ -917,19 +748,16 @@ class TempoTest {
 
         s.set(BYTES, 1).set(SCORE, 0.5).fail().cancel().waiting().add(MATCH, 5);
         assertSame(NOOP, s.span(LOAD));
-        assertSame(NOOP, s.step(LOAD));
+        assertSame(NOOP, s.span("load"));
         assertSame(Tempo.Phase.NOOP, s.phase(RERANK));
         assertSame(s, s.done(RERANK));
-        assertSame(NOOP, s.tick(LOAD));
-        assertSame(NOOP, s.tick("load"));
-        assertEquals(0, Tempo.Context.NONE.root.mode); // never marked seen
         s.close();
-        assertEquals(13, t.misuses());
+        assertEquals(11, t.misuses());
         assertNull(onThread("other", () -> s.add(MATCH, 5)));
-        assertEquals(14, t.misuses());
+        assertEquals(12, t.misuses());
         assertEquals(0, s.elapsedNanos());
         assertFalse(s.recording());
-        assertEquals(14, t.misuses());   // reads are not misuse
+        assertEquals(12, t.misuses());   // reads are not misuse
         assertEquals("", tree(t));
     }
 
@@ -955,12 +783,12 @@ class TempoTest {
             u.close();
             for (Runnable stale : new Runnable[] {
                     () -> a.set(BYTES, 1), () -> a.set(SCORE, 0.5), b::fail, b::cancel, b::waiting,
-                    () -> a.add(MATCH, 1), () -> a.span(LOAD), () -> a.step(LOAD), () -> a.tick(LOAD),
+                    () -> a.add(MATCH, 1), () -> a.span(LOAD), () -> a.span("load"),
                     () -> a.phase(RERANK), () -> a.done(RERANK), a::close}) {
                 AssertionError e = assertThrows(AssertionError.class, stale::run);
                 assertTrue(e.getMessage().contains("released"), e.getMessage());
             }
-            assertEquals(12, t.misuses());
+            assertEquals(11, t.misuses());
             assertEquals(0, u.misuses());
             assertEquals(lines("rerank 0+0", "  decode 0+0", "    load 0+0"), tree(u));
             u.release();
@@ -1008,26 +836,26 @@ class TempoTest {
     }
 
     /**
-     * Folded and undrawn spans write no row and share one handle per depth: the next one at that depth
-     * has the same handle, while a recorded span has its own. Released, the shared ones are pooled too.
+     * Folded spans write no row and share one handle per depth: the next one at that depth has the same
+     * handle, while a recorded span has its own. Released, the shared ones are pooled too.
      */
     @Test
-    void foldedAndUndrawnSpansShareOneHandlePerDepth() throws Exception {
+    void foldedSpansShareOneHandlePerDepth() throws Exception {
         assertNull(onThread("frames", () -> {
-            Trace t = Tempo.trace(SEARCH, opts().budget(0)).records(STEP);
-            Span f = t.step(LOAD);
-            Span g = f.step(MATCH);      // depth 2: a handle of its own depth
+            Trace t = Tempo.trace(SEARCH, opts().budget(1));
+            Span r = t.span(RERANK);     // recorded: its own handle
+            r.close();
+            Span f = t.span(LOAD);
+            Span g = f.span(MATCH);      // depth 2: a handle of its own depth
             assertNotSame(f, g);
             g.close();
             f.close();
-            Span h = t.step(DECODE);     // depth 1 again: the same handle
+            Span h = t.span(DECODE);     // depth 1 again: the same handle
             assertSame(f, h);
-            assertSame(g, h.step(JOIN));
+            assertSame(g, h.span(JOIN));
             Tempo.current().close();
             h.close();
-            Span r = t.span(RERANK);     // recorded: its own handle
             assertNotSame(f, r);
-            r.close();
             t.close();
             assertEquals(lines(
                     "search 0+0",
@@ -1037,10 +865,10 @@ class TempoTest {
                     "  decode 0+0 agg*1 min=0 max=0 maxAt=0 extent=0",
                     "    join 0+0 agg*1 min=0 max=0 maxAt=0 extent=0"), tree(t));
 
-            Trace u = Tempo.trace(SEARCH, opts());   // records spans only: steps are undrawn frames
-            Span v = u.step(LOAD);
+            Trace u = Tempo.trace(SEARCH, opts().budget(0)); // folded spans share their depth's handle
+            Span v = u.span(LOAD);
             v.close();
-            assertSame(v, u.step(DECODE));
+            assertSame(v, u.span(DECODE));
             Tempo.current().close();
             u.close();
             assertEquals(1, u.total(LOAD).count());
@@ -1060,11 +888,11 @@ class TempoTest {
      */
     @Test
     void aFoldedSpanTakesFlagsOnlyWhileOpenAndNoAttributes() {
-        Trace t = Tempo.trace(SEARCH, strict().budget(0)).records(STEP);
-        Span open = t.step(LOAD);
+        Trace t = Tempo.trace(SEARCH, strict().budget(0));
+        Span open = t.span(LOAD);
         open.fail().set(BYTES, 7);       // open: the flag shows on the aggregate, the attribute is dropped
         open.close();
-        Span late = t.step(DECODE);
+        Span late = t.span(DECODE);
         late.close();
         late.fail();                     // closed: dropped
         t.close();
@@ -1485,7 +1313,7 @@ class TempoTest {
 
     @Test
     void aPhasePastTheRowCapIsDroppedButStillABoundary() {
-        try (Trace t = Tempo.trace(SEARCH, opts())) {
+        try (Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE))) {
             for (int i = 1; i < Tempo.Lane.MAX_ROWS; i++) t.span(LOAD).close();
             clock.add(1);
             Tempo.Phase p = t.phase(DECODE); // no row left: dropped
@@ -1501,26 +1329,24 @@ class TempoTest {
     }
 
     @Test
-    void phasesOfFoldedAndUndrawnSpansCountTowardsTheTotals() {
-        for (int mode = 0; mode < 2; mode++) {
-            Trace t = Tempo.trace(SEARCH, opts().budget(0)).records(mode == 0 ? SPAN : STEP); // undrawn, folded
-            try (Span step = t.step(MATCH)) {
-                Tempo.Phase p = step.phase(DECODE);
-                assertNotSame(Tempo.Phase.NOOP, p);
-                p.set(BYTES, 1).label("ignored");   // no row to keep it
-                clock.add(3);
-                step.phase(RERANK);
-                clock.add(2);
-                step.done(RERANK);
-                step.done(LOAD);                   // a named stretch of no time
-            }
-            t.close();
-            assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", t.total(DECODE).toString());
-            assertEquals(2, t.total(RERANK).sum());
-            assertEquals(1, t.total(LOAD).count());
-            assertFalse(tree(t).contains("phase"), tree(t));
-            assertEquals(0, t.misuses());
+    void phasesOfFoldedSpansCountTowardsTheTotals() {
+        Trace t = Tempo.trace(SEARCH, opts().budget(0));
+        try (Span folded = t.span(MATCH)) {
+            Tempo.Phase p = folded.phase(DECODE);
+            assertNotSame(Tempo.Phase.NOOP, p);
+            p.set(BYTES, 1).label("ignored");   // no row to keep it
+            clock.add(3);
+            folded.phase(RERANK);
+            clock.add(2);
+            folded.done(RERANK);
+            folded.done(LOAD);                 // a named stretch of no time
         }
+        t.close();
+        assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", t.total(DECODE).toString());
+        assertEquals(2, t.total(RERANK).sum());
+        assertEquals(1, t.total(LOAD).count());
+        assertFalse(tree(t).contains("phase"), tree(t));
+        assertEquals(0, t.misuses());
     }
 
     @Test
@@ -1669,7 +1495,7 @@ class TempoTest {
             inner.phase(LOAD).label("Load");
             clock.add(3_000);
             Tempo.span(LOAD).close();
-            Tempo.step(MATCH).close();
+            Tempo.span(MATCH).close();
             inner.done();
             clock.add(2_000);
             inner.close();
@@ -1683,11 +1509,13 @@ class TempoTest {
                 "  decode 10000+10000",
                 "    rerank 15000+5000",
                 "      load 15000+3000 phase 'Load'",
-                "      load 18000+0"), tree(outer));
+                "      load 18000+0",
+                "      match 18000+0"), tree(outer));
         assertEquals(lines(
                 "rerank 0+5000",
                 "  load 0+3000 phase 'Load'",
-                "  load 3000+0"), tree(inner));
+                "  load 3000+0",
+                "  match 3000+0"), tree(inner));
         String main = Thread.currentThread().getName();
         assertEquals(Map.of("name", "rerank", "start", 0L, "dur", 5L, "thread", 0L, "id", 0L, "parent", -1L),
                 ((List<?>) WireDecoder.decode(inner.toHeader()).get("spans")).get(0));
@@ -1706,12 +1534,12 @@ class TempoTest {
     @Test
     void aTraceStartedInATaskJoinsAsASubtreeOnTheWorkersThread() throws Exception {
         ExecutorService pool = worker("worker-1");
-        try (Trace t = Tempo.trace(SEARCH, opts().cpu(false)).records(STEP)) {
+        try (Trace t = Tempo.trace(SEARCH, opts().cpu(false))) {
             Task h = Tempo.task(MATCH);
             String header = pool.submit(() -> {
                 try (Span w = h.tryBegin()) {
                     clock.add(2_000);
-                    Trace sub = Tempo.trace(LOAD).records(STEP);
+                    Trace sub = Tempo.trace(LOAD);
                     Tempo.span(DECODE).close();
                     clock.add(1_000);
                     sub.close();
@@ -1765,7 +1593,7 @@ class TempoTest {
     void handoffRecordsQueueWaitAndRunOnTheWorker() throws Exception {
         ExecutorService pool = worker("worker-1");
         try {
-            Trace t = Tempo.trace(SEARCH, opts().cpu(false)).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts().cpu(false));
             Span root = t;
             clock.add(10);
             Task h = Tempo.task(MATCH).set(QUEUED, 3);
@@ -1802,7 +1630,7 @@ class TempoTest {
     void tasksMarkFailuresAndCompleteTheirFuture() throws Exception {
         ExecutorService pool = worker("worker-1");
         try {
-            Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts());
             Span root = t;
             IOException io = new IOException("gone");
             Future<Object> c = pool.submit(Tempo.callable(LOAD, () -> {
@@ -1834,7 +1662,7 @@ class TempoTest {
 
     @Test
     void inlineHandoffIsAChildOnTheSubmittingThread() {
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts());
         try (Span r = t.span(RERANK)) {
             RunnableTask h = Tempo.runnable(MATCH, () -> {
                 try (Span l = Tempo.current().span(LOAD)) {
@@ -1856,7 +1684,7 @@ class TempoTest {
 
     @Test
     void cancelledRejectedAndNeverStartedHandoffs() {
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts());
         Span root = t;
         Task a = Tempo.task(MATCH), b = Tempo.task(LOAD), c = Tempo.task(DECODE);
         clock.add(5);
@@ -1886,7 +1714,7 @@ class TempoTest {
 
     @Test
     void cancelOnAnotherThreadIsRecordedThere() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts());
         Task h = Tempo.task(MATCH);
         clock.add(6);
         assertNull(onThread("canceller", h::cancel));
@@ -1898,7 +1726,7 @@ class TempoTest {
 
     @Test
     void beginTwiceIsMisuseAndCancelAfterBeginIsNot() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts());
         Task h = Tempo.task(MATCH);
         Span s = h.tryBegin();
         assertTrue(s.recording());
@@ -1912,7 +1740,7 @@ class TempoTest {
         t.close();
         assertEquals(lines("search 0+0", "  match 0+0 handoff~0"), tree(t));
 
-        Trace u = Tempo.trace(SEARCH, strict()).records(STEP);
+        Trace u = Tempo.trace(SEARCH, strict());
         Task g = Tempo.task(MATCH);
         g.tryBegin().close();
         AssertionError e = assertThrows(AssertionError.class, g::tryBegin);
@@ -1948,7 +1776,7 @@ class TempoTest {
         assertEquals(2, ran[0]);
 
         // A task made on a thread outside the trace belongs to no trace: not misuse, nothing recorded.
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts());
         AtomicReference<Task> other = new AtomicReference<>();
         assertNull(onOtherThread(() -> other.set(Tempo.task(MATCH))));
         assertSame(NOOP, other.get().tryBegin());
@@ -1963,11 +1791,11 @@ class TempoTest {
     void handoffsChainAcrossWorkers() throws Exception {
         ExecutorService one = worker("worker-1"), two = worker("worker-2");
         try {
-            Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts());
             one.submit(Tempo.runnable(MATCH, () -> {
                 clock.add(2);
                 RunnableTask g = Tempo.runnable(LOAD, () -> {
-                    try (Span d = Tempo.current().step(DECODE)) {
+                    try (Span d = Tempo.current().span(DECODE)) {
                         clock.add(5);
                     }
                 });
@@ -1983,7 +1811,7 @@ class TempoTest {
                     "search 0+8",
                     "  match 0+8 handoff~0 @worker-1",
                     "    load 2+5 handoff~1 @worker-2",
-                    "      decode 3+5 step @worker-2"), tree(t));
+                    "      decode 3+5 @worker-2"), tree(t));
         } finally {
             one.shutdown();
             two.shutdown();
@@ -1994,7 +1822,7 @@ class TempoTest {
     void aTaskOfTheSameTraceInsideAnotherRunsInlineButIsDrawnAtItsHandoff() throws Exception {
         ExecutorService pool = worker("worker-1");
         try {
-            Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts());
             Task first = Tempo.task(MATCH);
             RunnableTask second = Tempo.runnable(LOAD, () -> clock.add(3));
             pool.submit(() -> {
@@ -2018,8 +1846,8 @@ class TempoTest {
     void interleavedTracesShareOnePoolThread() throws Exception {
         ExecutorService pool = worker("worker-1"), ra = worker("request-a"), rb = worker("request-b");
         try {
-            Trace a = ra.submit(() -> Tempo.trace(SEARCH, opts().cpu(false)).records(STEP)).get();
-            Trace b = rb.submit(() -> Tempo.trace(RERANK, opts().cpu(false)).records(STEP)).get(); // two requests alive at once
+            Trace a = ra.submit(() -> Tempo.trace(SEARCH, opts().cpu(false))).get();
+            Trace b = rb.submit(() -> Tempo.trace(RERANK, opts().cpu(false))).get(); // two requests alive at once
             for (int i = 0; i < 2; i++) {
                 int queued = i;
                 for (Trace t : List.of(a, b)) {
@@ -2065,7 +1893,7 @@ class TempoTest {
             List<Trace> traces = new ArrayList<>();
             for (int k = 0; k < 6; k++) {
                 requests.add(worker("request-" + k)); // a request thread each: a trace started inside another joins it
-                traces.add(requests.get(k).submit(() -> Tempo.trace(SEARCH, opts().cpu(false)).records(STEP)).get());
+                traces.add(requests.get(k).submit(() -> Tempo.trace(SEARCH, opts().cpu(false))).get());
             }
             for (int i = 0; i < 3; i++) {
                 for (int k = 0; k < traces.size(); k++) {
@@ -2097,13 +1925,13 @@ class TempoTest {
         Task[] hs = new Task[3];
         Trace[] ts = new Trace[2];
         assertNull(onThread("request-1", () -> {
-            ts[0] = Tempo.trace(SEARCH, opts().cpu(false)).records(STEP);
+            ts[0] = Tempo.trace(SEARCH, opts().cpu(false));
             hs[0] = Tempo.task(MATCH);
             hs[1] = Tempo.task(LOAD);
             ts[0].close();
         }));
         assertNull(onThread("request-2", () -> {
-            ts[1] = Tempo.trace(RERANK, opts().cpu(false)).records(STEP);
+            ts[1] = Tempo.trace(RERANK, opts().cpu(false));
             hs[2] = Tempo.task(MATCH);
             ts[1].close();
         }));
@@ -2147,7 +1975,7 @@ class TempoTest {
     void aPoolThreadMovesOnAfterItsTraceEnds() throws Exception {
         ExecutorService pool = worker("worker-1");
         try {
-            Trace a = Tempo.trace(SEARCH, opts()).records(STEP);
+            Trace a = Tempo.trace(SEARCH, opts());
             int[] ran = {0};
             Task early = Tempo.task(LOAD);
             RunnableTask late = Tempo.runnable(MATCH, () -> ran[0]++);
@@ -2155,7 +1983,7 @@ class TempoTest {
             a.close();
             a.release();
 
-            Trace b = Tempo.trace(RERANK, opts()).records(STEP);
+            Trace b = Tempo.trace(RERANK, opts());
             Task h = Tempo.task(DECODE);
             pool.submit(() -> {
                 h.tryBegin().close();
@@ -2209,7 +2037,7 @@ class TempoTest {
     @Test
     void renderingWhileNewLanesHandOffNeverThrows() throws Exception {
         int n = 1000;
-        Trace t = Tempo.trace(SEARCH, opts().lanes(n + 2).budget(Integer.MAX_VALUE).cpu(false)).records(STEP); // no handoff folds
+        Trace t = Tempo.trace(SEARCH, opts().lanes(n + 2).budget(Integer.MAX_VALUE).cpu(false)); // no handoff folds
         for (int i = 0; i < 8000; i++) t.set(BYTES, i); // a slow first shape widens the window
         AtomicBoolean stop = new AtomicBoolean();
         AtomicReference<Throwable> thrown = new AtomicReference<>();
@@ -2278,7 +2106,7 @@ class TempoTest {
         AtomicReference<RunnableTask> handoff = new AtomicReference<>();
         Span[] decode = {null};
         assertNull(onThread("request-2", () -> {
-            Trace b = Tempo.trace(RERANK, opts()).records(STEP);
+            Trace b = Tempo.trace(RERANK, opts());
             handoff.set(Tempo.runnable(MATCH, () -> {
                 assertNotSame(decode[0], Tempo.current());
                 Tempo.current().span(LOAD).close();
@@ -2305,7 +2133,7 @@ class TempoTest {
 
     @Test
     void aStragglerOnTheRequestThreadLeavesTheRootAlone() {
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts());
         RunnableTask h = Tempo.runnable(MATCH, () -> clock.add(3));
         clock.add(1);
         t.close();
@@ -2319,7 +2147,7 @@ class TempoTest {
 
     @Test
     void tasksPastTheLaneCapFoldTheirWaitAndCountAsDropped() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts().lanes(2).cpu(false)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts().lanes(2).cpu(false));
         Span root = t;
         Task a = Tempo.task(MATCH), b = Tempo.task(MATCH), c = Tempo.task(MATCH);
         clock.add(4);
@@ -2342,7 +2170,7 @@ class TempoTest {
     void tasksPastALanesCapAreLeftOutButNotNeverStarted() throws Exception {
         ExecutorService pool = worker("worker-1");
         try {
-            Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE).cpu(false)).records(STEP); // no handoff folds
+            Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE).cpu(false)); // no handoff folds
             int n = Tempo.Lane.MAX_EVENTS / 2 + 1; // a task takes two events (link and queue wait)
             Task[] hs = tasks(n);
             clock.add(3);
@@ -2379,7 +2207,7 @@ class TempoTest {
             for (int k = 0; k < traces; k++) {
                 long stamp = k;
                 requests.add(() -> {
-                    Trace t = Tempo.trace(SEARCH).records(STEP);
+                    Trace t = Tempo.trace(SEARCH);
                     List<Future<?>> fs = new ArrayList<>();
                     for (int i = 0; i < tasks; i++) {
                         RunnableTask h = Tempo.runnable(MATCH, () -> {
@@ -2425,22 +2253,21 @@ class TempoTest {
         }
     }
 
-    /** A trace for the allocation tests: tasks drawn, folded (budget 0) or undrawn (spans only). */
+    /** A trace for the allocation tests: tasks drawn, or folded (budget 0). */
     private Trace allocTrace(int mode) {
-        Options o = opts().budget(mode == 1 ? 0 : Integer.MAX_VALUE);
-        return mode == 2 ? Tempo.trace(SEARCH, o) : Tempo.trace(SEARCH, o).records(STEP);
+        return Tempo.trace(SEARCH, opts().budget(mode == 1 ? 0 : Integer.MAX_VALUE));
     }
 
     /**
-     * Cost promise 2: a task is the one object its submit allocates, drawn, folded past the budget or
-     * undrawn, and its run on the worker (a span inside it included) allocates nothing.
+     * Cost promise 2: a task is the one object its submit allocates, drawn or folded past the budget, and
+     * its run on the worker (a span inside it included) allocates nothing.
      */
     @Test
     void aTaskAllocatesItsOneObjectAndItsRunNothing() throws Exception {
         ExecutorService pool = worker("worker-1");
         int n = 2_000;
         try {
-            for (int mode = 0; mode < 3; mode++) {
+            for (int mode = 0; mode < 2; mode++) {
                 for (int round = 0; round < 3; round++) { // fills the chunk pool and loads every class on the path
                     Trace warm = allocTrace(mode);
                     Task[] hs = tasks(2 * n);
@@ -2463,7 +2290,6 @@ class TempoTest {
                 assertEquals(n + 1, t.total(MATCH).count());
                 assertEquals(n + 1, t.total(LOAD).count());
                 assertEquals(0, t.misuses() + t.dropped());
-                if (mode == 2) assertEquals(1 + n + 1, count(t)); // undrawn: the root and the spans inside the tasks
                 t.release();
             }
         } finally {
@@ -2480,11 +2306,16 @@ class TempoTest {
     /**
      * A thread that runs the tasks of other threads' traces: once it has a lane in each, running a task
      * allocates nothing, also with more traces interleaving than its slot remembers lanes of (four). A
-     * lane of a later trace takes the arrays of a retired one, so it costs only itself.
+     * lane of a later trace takes the arrays of a retired one, so it costs only itself, and a task's span
+     * takes its handle from the thread's pool, filled here by an earlier trace.
      */
     @Test
     void aPoolThreadRunsTasksOfInterleavedTracesWithoutAllocating() throws Exception {
         int traces = 8, rounds = 40;
+        Trace earlier = Tempo.trace(SEARCH, new Options().budget(traces * rounds));
+        for (int i = 0; i < traces * rounds; i++) earlier.span(LOAD).close();
+        earlier.close();
+        earlier.release();
         List<java.util.concurrent.ArrayBlockingQueue<RunnableTask>> queues = new ArrayList<>();
         CountDownLatch done = new CountDownLatch(1);
         List<Thread> submitters = new ArrayList<>();
@@ -2638,11 +2469,10 @@ class TempoTest {
     @Test
     void totalsAreTheSameWhateverTheTraceDraws() {
         List<String> got = new ArrayList<>();
-        for (int mode = 0; mode < 3; mode++) {
-            Options o = opts().budget(mode == 2 ? 0 : 512);
-            Trace t = Tempo.trace(SEARCH, o).records(mode == 0 ? SPAN : STEP);
+        for (int mode = 0; mode < 2; mode++) {
+            Trace t = Tempo.trace(SEARCH, opts().budget(mode == 1 ? 0 : 512)); // drawn, folded
             for (int i = 1; i <= 3; i++) {
-                try (Span s = Tempo.step(MATCH)) {
+                try (Span s = Tempo.span(MATCH)) {
                     clock.add(i);
                     Tempo.span(LOAD).close();
                 }
@@ -2651,11 +2481,10 @@ class TempoTest {
             clock.add(4);
             t.done(MATCH);
             t.add(MATCH, 10);
-            Tempo.tick(MATCH).close(); // never timed at STEP
             t.close();
             got.add(t.total(MATCH).toString() + " / " + t.total(LOAD).count());
         }
-        assertEquals(Collections.nCopies(3, "count=5 sum=20 mean=4 min=1 max=10 waitSum=0 waitMax=0 / 3"), got);
+        assertEquals(Collections.nCopies(2, "count=5 sum=20 mean=4 min=1 max=10 waitSum=0 waitMax=0 / 3"), got);
     }
 
     @Test
@@ -2724,109 +2553,6 @@ class TempoTest {
         t.close();
     }
 
-    // ---- undrawn steps ---------------------------------------------------------------------------------
-
-    @Test
-    void undrawnStepsAreTimedIntoTheTotals() {
-        Name fetch = Tempo.name("coarse-fetch"), hash = Tempo.name("coarse-hash");
-        Trace t = Tempo.trace(SEARCH, opts());
-        Span s = t;
-        assertEquals(SPAN, t.records());
-        Span f = s.step(fetch);
-        assertNotSame(NOOP, f);
-        clock.add(7);
-        assertEquals(7, f.elapsedNanos());
-        f.close();
-        clock.add(1);
-        assertEquals(7, f.elapsedNanos());
-        Span h = s.step(hash);
-        clock.add(3);
-        h.close();
-        assertSame(NOOP, s.tick(hash)); // a tick is not timed while the trace records spans only
-        t.close();
-        assertEquals(lines("search 0+11"), tree(t)); // undrawn: no rows, no aggregates
-        assertEquals("count=1 sum=7 mean=7 min=7 max=7 waitSum=0 waitMax=0", t.total(fetch).toString());
-        assertEquals(3, t.total(hash).sum());
-        assertEquals(0, t.misuses());
-        t.release();
-        assertEquals(0, f.elapsedNanos());
-    }
-
-    @Test
-    void undrawnStepsTimeThemselvesAndIgnoreTheRest() {
-        Name parse = Tempo.name("undrawn-parse");
-        Trace t = Tempo.trace(SEARCH, opts());
-        Span s = t;
-        for (long d : new long[] {2, 3, 5}) {
-            Span p = s.step(parse);
-            clock.add(d);
-            p.close();
-        }
-        Span p = s.step(parse);
-        assertSame(p, Tempo.current());
-        assertTrue(p.recording());
-        p.step(MATCH).close();             // undrawn too, timed
-        p.set(BYTES, 1).set(SCORE, 0.5).fail().cancel().waiting().cpu()
-                .phase(DECODE).set(BYTES, 2).label("x").done().done(DECODE); // phases: timed, not drawn
-        Span inner = p.span(LOAD);         // recorded, under the nearest recorded span
-        Span deeper = inner.step(parse);   // undrawn above a recorded span
-        assertSame(deeper, Tempo.current());
-        clock.add(4);
-        deeper.close();
-        inner.close();
-        clock.add(1);
-        p.close();
-        t.close();
-        assertEquals(lines(
-                "search 0+15",
-                "  load 10+4"), tree(t));
-        assertEquals("count=5 sum=19 mean=3 min=2 max=5 waitSum=0 waitMax=0", t.total(parse).toString());
-        assertEquals(1, t.total(MATCH).count());
-        assertEquals(2, t.total(DECODE).count());
-        assertEquals(0, t.misuses());
-    }
-
-    @Test
-    void aStepIsDrawnWhenTheTraceRecordsStepsAndAnUnrecordedTickIsNotTimed() {
-        Name sort = Tempo.name("drawn-sort");
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
-        Span s = t;
-        Span a = s.step(sort);
-        clock.add(2);
-        a.close();
-        Span b = s.tick(sort);
-        clock.add(3);
-        b.close();
-        t.close();
-        assertEquals(lines("search 0+5", "  drawn-sort 0+2 step"), tree(t));
-        assertEquals("count=1 sum=2 mean=2 min=2 max=2 waitSum=0 waitMax=0", t.total(sort).toString());
-    }
-
-    @Test
-    void undrawnStepsOnNoopForeignThreadsAndCaps() throws Exception {
-        Name merge = Tempo.name("undrawn-merge");
-        assertSame(NOOP, NOOP.step(merge));
-        assertSame(NOOP, NOOP.tick(merge));
-
-        Trace t = Tempo.trace(SEARCH, opts());
-        Span s = t;
-        assertNull(onOtherThread(() -> assertSame(NOOP, s.step(merge))));
-        assertEquals(1, t.misuses());
-        s.step(merge);
-        clock.add(4);
-        t.close(); // heals the open undrawn step, which still counts
-        assertEquals(2, t.misuses());
-        assertEquals(4, t.total(merge).sum());
-        assertEquals(lines("search 0+4"), tree(t));
-
-        Trace u = Tempo.trace(SEARCH, opts());
-        Span x = u;
-        for (int i = 1; i < 35; i++) x = x.span(LOAD);
-        assertSame(NOOP, x.step(merge));
-        assertEquals(1, u.dropped());
-        u.close();
-    }
-
     @Test
     void addCountsEveryThreadWithoutALock() throws Exception {
         Name n = Tempo.name("threads-added");
@@ -2878,9 +2604,7 @@ class TempoTest {
         Runnable calls = () -> {
             for (int i = 0; i < 10_000; i++) {
                 Tempo.span(outside).close();
-                Tempo.step(outside).close();
                 Tempo.span("outside-alloc").close();
-                Tempo.tick(outside).close();
             }
         };
         for (int i = 0; i < 3; i++) calls.run();
@@ -2897,9 +2621,9 @@ class TempoTest {
     }
 
     @Test
-    void cpuTimeIsMeasuredAtLaneRootsWhenDetailedAndOnRequest() throws Exception {
+    void cpuTimeIsMeasuredAtLaneRootsAndOnRequest() throws Exception {
         Clock cpu = new Clock();
-        Trace t = Tempo.trace(SEARCH, opts().cpuClock(cpu)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts().cpuClock(cpu).cpu(true));
         Span s = t;
         Span a = s.span(LOAD);
         cpu.add(5);
@@ -2930,35 +2654,31 @@ class TempoTest {
     }
 
     @Test
-    void cpuTimeFollowsTheLevelUnlessForced() {
+    void cpuTimeIsOffUnlessAskedFor() {
         Clock cpu = new Clock();
         Options[] options = {
-                opts().cpuClock(cpu),                // SPAN: never, not even on request
-                opts().cpuClock(cpu).cpu(true),      // forced on at SPAN
-                opts().cpuClock(cpu).cpu(false),     // forced off at STEP
-                opts().cpuClock(cpu),                // widened to STEP: the trace's own from then on
-                opts().cpuClock(() -> -1),           // a clock that reads -1: not measured
+                opts().cpuClock(cpu),                // off by default: not even on request
+                opts().cpuClock(cpu).cpu(true),      // on: the root, and the span that asks
+                opts().cpuClock(cpu).cpu(false),     // off
+                opts().cpuClock(() -> -1).cpu(true), // a clock that reads -1: not measured
         };
-        int[] records = {SPAN, SPAN, STEP, STEP, STEP};
         List<String> got = new ArrayList<>();
-        for (int i = 0; i < options.length; i++) {
-            Trace t = Tempo.trace(SEARCH, options[i]);
-            cpu.add(1); // before the widening: not the trace's own
-            t.records(records[i]);
+        for (Options o : options) {
+            Trace t = Tempo.trace(SEARCH, o);
+            cpu.add(1);
             Span x = t.span(LOAD).cpu();
             cpu.add(4);
             x.close();
             t.close();
             got.add(cpus(t));
         }
-        assertEquals(List.of("search=-1 load=-1", "search=5 load=4", "search=-1 load=-1",
-                "search=4 load=4", "search=-1 load=-1"), got);
+        assertEquals(List.of("search=-1 load=-1", "search=5 load=4", "search=-1 load=-1", "search=-1 load=-1"), got);
     }
 
     @Test
     void realCpuTimeIsReadFromTheThread() {
         assumeTrue(Tempo.Cpu.now() >= 0, "thread CPU time is not supported here");
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts().cpu(true));
         Span s = t.span(LOAD).cpu();
         long x = 1;
         for (int i = 0; i < 1_000_000; i++) x = x * 31 + i;
@@ -2984,14 +2704,14 @@ class TempoTest {
     }
 
     @Test
-    void undrawnStepsAndAddsAllocateNothingOnceWarm() {
+    void spansPastTheBudgetAndAddsAllocateNothingOnceWarm() {
         Name agg = Tempo.name("alloc-agg"), heard = Tempo.name("alloc-heard");
         Trace t = Tempo.trace(SEARCH, opts());
         Span s = t;
         Runnable calls = () -> {
             for (int i = 0; i < 10_000; i++) {
-                s.step(agg).close();
-                Span h = s.step(heard);
+                s.span(agg).close();
+                Span h = s.span(heard);
                 clock.add(1);
                 h.close();
                 t.add(heard, 1);
@@ -3066,13 +2786,13 @@ class TempoTest {
     void recordedSpansAllocateNothingOnceWarm() {
         int spans = 8_000;
         for (int round = 0; round < 3; round++) { // fills the chunk and handle pools, loads every class on the path
-            Trace warm = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE)).records(STEP);
+            Trace warm = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE));
             record(warm, spans + 1);
             warm.close();
             warm.release();
         }
 
-        Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE));
         record(t, 1); // creates the event table
         assertEquals(0, allocatedBy(() -> record(t, spans)), "bytes allocated by " + spans + " spans");
         t.close();
@@ -3080,24 +2800,22 @@ class TempoTest {
     }
 
     @Test
-    void unrecordedTicksAndUndrawnStepsAllocateNothing() {
-        for (int records : new int[] {SPAN, STEP}) {
-            Trace t = Tempo.trace(SEARCH, opts()).records(records);
-            Span c = t;
-            Runnable calls = () -> {
-                for (int i = 0; i < 8_000; i++) {
-                    if (records == SPAN) c.step(MATCH).close();
-                    c.tick(MATCH).close();
-                    Tempo.tick(MATCH).close();
-                    NOOP.span(LOAD).set(BYTES, i).fail().close();
-                }
-            };
-            calls.run();
-            assertEquals(0, steadyAllocatedBy(calls));
-            t.close();
-            assertEquals(0, t.misuses());
-            assertEquals(lines("search 0+0"), tree(t));
-        }
+    void spansPastTheBudgetAllocateNothing() {
+        Trace t = Tempo.trace(SEARCH, opts().budget(0));
+        Span c = t;
+        Runnable calls = () -> {
+            for (int i = 0; i < 8_000; i++) {
+                c.span(MATCH).close();
+                Tempo.span(MATCH).close();
+                NOOP.span(LOAD).set(BYTES, i).fail().close();
+            }
+        };
+        calls.run();
+        assertEquals(0, steadyAllocatedBy(calls));
+        t.close();
+        assertEquals(0, t.misuses());
+        assertEquals(1, t.snapshot().shapes[0].aggs); // one summary row of every match
+        assertEquals(0, t.total(LOAD).count());
     }
 
     @Test
@@ -3120,7 +2838,7 @@ class TempoTest {
                 s.set(BYTES, i);
                 clock.add(1);
             }
-            root.step(MATCH).close();
+            root.span(MATCH).close();
         }
     }
 }

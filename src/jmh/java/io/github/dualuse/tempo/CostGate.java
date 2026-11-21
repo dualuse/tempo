@@ -18,7 +18,7 @@ import java.util.TreeMap;
 
 /**
  * The cost gate CI runs ({@code ./gradlew jmhGate}): the gated benchmarks of {@link TempoBenchmark} in one
- * JMH run with {@code -prof gc}, checked against the four cost promises and the render ceilings. Exits
+ * JMH run with {@code -prof gc}, checked against the cost promises and the render ceilings. Exits
  * non-zero when one fails.
  *
  * <p>Allocation is {@code gc.alloc.rate.norm}. A cycling benchmark pays a fixed per-trace setup every
@@ -38,31 +38,26 @@ import java.util.TreeMap;
  * <li>0 B per recorded span in steady state. A recorded span takes a handle from its thread's pool, which
  * a released trace refills; a handle allocated per span, in one trace or in every trace, grows with the
  * cycle and shows in {@code perOp}. Gated: {@code span}, {@code spanStatic}, {@code spanNotInlined},
- * {@code run}, {@code stepDrawn}, {@code phase}, {@code done}, {@code setLong}.
- * <li>One object per task: the task is the one allocation of its submit, drawn, folded or undrawn,
- * and through {@code Tempo.executor}, where it is also the future. Gated at the size of that object
+ * {@code run}, {@code phase}, {@code done}, {@code setLong}.
+ * <li>One object per task: the task is the one allocation of its submit, drawn or folded, and through
+ * {@code Tempo.executor}, where it is also the future. Gated at the size of that object
  * (64-bit JVM, compressed oops): a {@code Task} without a body or a {@code SupplierTask}, 48 B; a
  * {@code RunnableTask} or {@code CallableTask}, which is also its future, 56 B. Gated run on the
  * submitting thread and, in the {@code across} groups, on a thread of its own, where a group op is half
  * a task. There the worker sets up its lane of each trace once: that per-trace setup is solved out of the
  * per-task figure and held to a ceiling of its own ({@code ACROSS_SETUP}, both threads together).
- * <li>An unrecorded tick costs about a branch through {@code s.tick(name)}: under half of one clock read,
- * so it reads no clock. The static {@code Tempo.tick(name)} may add the ThreadLocal read: under one
- * clock read. Both allocate nothing. An undrawn step is always timed: its time is reported, its
- * allocation gated at 0 B.
- * <li>A recorded span through the static API, {@code Tempo.span(name).close()}, costs at most 6.4 times
+ * <li value="4">A recorded span through the static API, {@code Tempo.span(name).close()}, costs at most 6.4 times
  * one clock read.
  * </ol>
  *
  * <p>Self-contained blocks (nested traces) keep the same promises with a block open: a recorded span
- * inside an open block ({@code spanInBlock}) and an undrawn step in it ({@code stepUndrawnInBlock}) allocate
- * nothing in steady state, a task in it ({@code taskInBlock} drawn, {@code taskUndrawnInBlock}) its one
- * {@code RunnableTask}, and a nested trace ({@code nestedTrace}) one object, its {@code Trace}, which is the
- * block's span handle and its scope at once: 128 B (64-bit JVM, compressed oops). The time of a span in a
- * block is reported beside {@code spanStatic}. A block called many times in one trace keeps aggregate
- * entries per call: {@code blockCallWithTask} (a call with an undrawn task) is held to its {@code Trace}
- * and task, and {@code addInBlock} (a call with an {@code add}) to its {@code Trace}, both at 100 and 500
- * calls per trace, within the table a thread keeps for its next trace. Their time is held flat in the
+ * inside an open block ({@code spanInBlock}) allocates nothing in steady state, a task in it ({@code
+ * taskInBlock}) its one {@code RunnableTask}, and a nested trace ({@code nestedTrace}) one object, its {@code
+ * Trace}, which is the block's span handle and its scope at once: 128 B (64-bit JVM, compressed oops). The
+ * time of a span in a block is reported beside {@code spanStatic}. A block called many times in one trace:
+ * {@code blockCallWithTask} (a call with a drawn task) is held to its {@code Trace} and task, and {@code
+ * addInBlock} (a call with an {@code add}, an aggregate entry per call) to its {@code Trace}, both at 100
+ * and 500 calls per trace, within the table a thread keeps for its next trace. Their time is held flat in the
  * calls per trace ({@code GROWTH}: the longer cycle's ns/op at most {@code FLAT} times the shorter's), and
  * so is a call that reads its block's total when it ends ({@code blockTotal}), whose bytes are reported.
  *
@@ -80,7 +75,7 @@ public final class CostGate {
     static final double SETUP = 1024;    // B per trace start + close + release
     static final double ACROSS_SETUP = 1024; // B per trace of the across groups: the submitter's trace and the worker's lane
     static final double ENCODE = 6 * 1024, RENDER = 24 * 1024; // B per render of the 300-span trace
-    static final double TICK = 0.5, TICK_STATIC = 1.0, SPAN_STATIC = 6.4; // times one clock read
+    static final double SPAN_STATIC = 6.4; // times one clock read
     static final double FLAT = 1.5;      // times: an operation at the longer cycle to the same at the shorter
     static final String BASELINE = "baselineNanoTime";
 
@@ -102,9 +97,8 @@ public final class CostGate {
 
     static final String P1 = "Promise 1: 0 B per recorded span, steady state",
             P2 = "Promise 2: one object per task",
-            P3 = "Promise 3: an unrecorded tick costs about a branch; an undrawn step allocates nothing",
             P4 = "Promise 4: a recorded static span costs at most 6.4 clock reads",
-            BLOCKS = "Blocks: in a block, spans, undrawn steps and adds allocate nothing, a task itself; a nested trace is one object, its cost flat in the calls",
+            BLOCKS = "Blocks: in a block, spans and adds allocate nothing, a task itself; a nested trace is one object, its cost flat in the calls",
             REST = "Allocation of the other operations, and the render ceilings";
 
     static final List<Gate> GATES = List.of(
@@ -112,7 +106,6 @@ public final class CostGate {
             new Gate(P1, "spanStatic", Unit.PER_OP, NOTHING),
             new Gate(P1, "spanNotInlined", Unit.PER_OP, NOTHING),
             new Gate(P1, "run", Unit.PER_OP, NOTHING),
-            new Gate(P1, "stepDrawn", Unit.PER_OP, NOTHING),
             new Gate(P1, "phase", Unit.PER_OP, NOTHING),
             new Gate(P1, "done", Unit.PER_OP, NOTHING),
             new Gate(P1, "setLong", Unit.PER_OP, NOTHING),
@@ -122,34 +115,19 @@ public final class CostGate {
             new Gate(P2, "taskInline", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "callableInline", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "taskFolded", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
-            new Gate(P2, "taskUndrawn", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "executorSubmit", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "executorCall", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "executorCallableTask", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "across", Unit.PER_OP, TASK / 2 + NOTHING),
             new Gate(P2, "across", Unit.SETUP_PER_TRACE, ACROSS_SETUP),
-            new Gate(P2, "acrossUndrawn", Unit.PER_OP, RUNNABLE_TASK / 2 + NOTHING),
-            new Gate(P2, "acrossUndrawn", Unit.SETUP_PER_TRACE, ACROSS_SETUP),
-
-            new Gate(P3, "tickUnrecorded", Unit.PER_OP, NOTHING),
-            new Gate(P3, "tickUnrecorded", Unit.TIMES_BASELINE, TICK),
-            new Gate(P3, "tickStatic", Unit.PER_OP, NOTHING),
-            new Gate(P3, "tickStatic", Unit.TIMES_BASELINE, TICK_STATIC),
-            new Gate(P3, "tickNoTrace", Unit.PER_OP, NOTHING),
-            new Gate(P3, "tickNoTrace", Unit.TIMES_BASELINE, TICK_STATIC),
-            new Gate(P3, "stepUndrawn", Unit.PER_OP, NOTHING),
-            new Gate(P3, "stepUndrawn", Unit.TIMES_BASELINE, -1),
 
             new Gate(P4, "spanStatic", Unit.TIMES_BASELINE, SPAN_STATIC),
             new Gate(P4, "span", Unit.TIMES_BASELINE, -1),
 
             new Gate(BLOCKS, "spanInBlock", Unit.PER_OP, NOTHING),
             new Gate(BLOCKS, "spanInBlock", Unit.TIMES_BASELINE, -1),
-            new Gate(BLOCKS, "stepUndrawnInBlock", Unit.PER_OP, NOTHING),
-            new Gate(BLOCKS, "stepUndrawnInBlock", Unit.TIMES_BASELINE, -1),
             new Gate(BLOCKS, "nestedTrace", Unit.PER_OP, NESTED + NOTHING),
             new Gate(BLOCKS, "taskInBlock", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
-            new Gate(BLOCKS, "taskUndrawnInBlock", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(BLOCKS, "blockCallWithTask", Unit.PER_OP, NESTED + RUNNABLE_TASK + NOTHING),
             new Gate(BLOCKS, "blockCallWithTask", Unit.GROWTH, FLAT),
             new Gate(BLOCKS, "addInBlock", Unit.PER_OP, NESTED + NOTHING),

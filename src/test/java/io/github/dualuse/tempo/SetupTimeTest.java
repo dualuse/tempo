@@ -14,8 +14,6 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
-import static io.github.dualuse.tempo.Tempo.SPAN;
-import static io.github.dualuse.tempo.Tempo.STEP;
 import static io.github.dualuse.tempo.Tempo.NOOP;
 import static io.github.dualuse.tempo.TempoTest.lines;
 import static io.github.dualuse.tempo.TempoTest.onThread;
@@ -70,25 +68,23 @@ class SetupTimeTest {
 
     @Test
     void theRootStartsAtZeroAndThePhasesCountFromIt() {
-        for (int level : new int[] {SPAN, STEP}) {
-            Stepping clock = new Stepping(10);
-            Trace t = Tempo.trace(SEARCH, new Options().clock(clock).cpu(false)).records(level);
-            Span s = t;
-            s.phase(DECODE).label("Decode"); // the zero point is the first read; the phase starts at 10
-            s.span(LOAD).close();            // from 20 to 30
-            s.done();                        // at 40
-            clock.add(100);
-            t.close();                       // at 150
-            assertEquals(lines(
-                    "search 0+150",
-                    "decode 10+30",
-                    "load 20+10",
-                    "top decode 10+30"), starts(t), "level " + level);
-            assertEquals(150, t.elapsedNanos());
-            assertEquals(150, t.snapshot().elapsedNanos());
-            assertEquals("0.000000150s = 0.000000030s (Decode)", t.toRuntime(9));
-            assertTrue(t.toHeader().contains(";S=00.0.0/"), t.toHeader()); // the root's wire start is 0 too
-        }
+        Stepping clock = new Stepping(10);
+        Trace t = Tempo.trace(SEARCH, new Options().clock(clock).cpu(false));
+        Span s = t;
+        s.phase(DECODE).label("Decode"); // the zero point is the first read; the phase starts at 10
+        s.span(LOAD).close();            // from 20 to 30
+        s.done();                        // at 40
+        clock.add(100);
+        t.close();                       // at 150
+        assertEquals(lines(
+                "search 0+150",
+                "decode 10+30",
+                "load 20+10",
+                "top decode 10+30"), starts(t));
+        assertEquals(150, t.elapsedNanos());
+        assertEquals(150, t.snapshot().elapsedNanos());
+        assertEquals("0.000000150s = 0.000000030s (Decode)", t.toRuntime(9));
+        assertTrue(t.toHeader().contains(";S=00.0.0/"), t.toHeader()); // the root's wire start is 0 too
     }
 
     /**
@@ -117,8 +113,8 @@ class SetupTimeTest {
 
     @Test
     void theRootStartsAtZeroWithTheSystemClock() {
-        for (int level : new int[] {SPAN, STEP}) {
-            Trace t = Tempo.trace(SEARCH, new Options()).records(level);
+        for (boolean cpu : new boolean[] {false, true}) {
+            Trace t = Tempo.trace(SEARCH, new Options().cpu(cpu));
             t.done(DECODE); // a phase named after the fact, from the root's start
             t.close();
             List<Long> starts = new ArrayList<>();
@@ -126,7 +122,7 @@ class SetupTimeTest {
             t.forEachTop((name, label, start, dur) -> starts.add(start));
             t.snapshot().forEachSpan(v -> starts.add(v.startNanos()));
             t.snapshot().forEachTop((name, label, start, dur) -> starts.add(start));
-            assertEquals(List.of(0L, 0L, 0L, 0L), starts, "level " + level);
+            assertEquals(List.of(0L, 0L, 0L, 0L), starts, "cpu " + cpu);
         }
     }
 
@@ -141,7 +137,7 @@ class SetupTimeTest {
             cold[0] = false;
             return 0;
         };
-        Trace t = Tempo.trace(SEARCH, new Options().clock(clock).cpuClock(cpu)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, new Options().clock(clock).cpuClock(cpu).cpu(true));
         t.span(LOAD).close();
         t.close();
         assertEquals(lines(
@@ -154,7 +150,7 @@ class SetupTimeTest {
     @Test
     void theRootsCpuTimeStartsRightAfterTheZeroPoint() {
         TempoTest.Clock clock = new TempoTest.Clock(), cpu = new TempoTest.Clock();
-        Trace t = Tempo.trace(SEARCH, new Options().clock(clock).cpuClock(cpu)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, new Options().clock(clock).cpuClock(cpu).cpu(true));
         cpu.add(40);
         clock.add(50);
         t.close();
@@ -175,44 +171,25 @@ class SetupTimeTest {
     }
 
     @Test
-    void theFirstCpuReadIsOnTheThreadThatStartsOrRaisesTheTrace() throws Exception {
+    void theFirstCpuReadIsOnTheThreadThatStartsTheTrace() throws Exception {
         String me = Thread.currentThread().getName();
 
-        Recording started = new Recording(); // STEP from the start: the start reads it
-        Trace a = Tempo.trace(SEARCH, new Options().cpuClock(started)).records(STEP);
+        Recording started = new Recording(); // on: the start reads it first, then each lane root
+        Trace a = Tempo.trace(SEARCH, new Options().cpuClock(started).cpu(true));
         assertEquals(List.of(me), started.threads);
         Task h = Tempo.task(MATCH);
         assertNull(onThread("worker", () -> h.tryBegin().close()));
         a.close();
         assertEquals(List.of(me, "worker", "worker", me), started.threads);
 
-        Recording raised = new Recording(); // SPAN, then raised by the handler: the raise reads it
-        Trace b = Tempo.trace(SEARCH, new Options().cpuClock(raised));
-        assertEquals(List.of(), raised.threads);
-        b.records(STEP);                // before the first task: a task counts like a step
-        assertEquals(STEP, b.records());
-        assertEquals(List.of(me), raised.threads);
-        Task later = Tempo.task(MATCH);
-        assertNull(onThread("worker", () -> later.tryBegin().close()));
-        b.close();
-        assertEquals(me, raised.threads.get(0));
-        assertEquals(List.of(me, "worker", "worker", me), raised.threads); // the root's own from the widening on
-
-        Recording off = new Recording(); // CPU off, or already measured: a raise reads nothing
-        Trace c = Tempo.trace(SEARCH, new Options().cpuClock(off).cpu(false));
-        c.records(STEP);
-        c.close();
-        Trace d = Tempo.trace(SEARCH, new Options().cpuClock(off).cpu(true));
-        d.records(STEP);
-        d.close();
-        assertEquals(List.of(me, me), off.threads); // d's root: at the start and at the close
-
-        Recording coarse = new Recording(); // SPAN throughout: never
-        Trace e = Tempo.trace(SEARCH, new Options().cpuClock(coarse));
+        Recording off = new Recording(); // off, by default or set: never
+        Trace c = Tempo.trace(SEARCH, new Options().cpuClock(off));
         Task g = Tempo.task(MATCH);
         assertNull(onThread("worker", () -> g.tryBegin().close()));
-        e.close();
-        assertEquals(List.of(), coarse.threads);
+        c.close();
+        Trace d = Tempo.trace(SEARCH, new Options().cpuClock(off).cpu(false));
+        d.close();
+        assertEquals(List.of(), off.threads);
     }
 
     @Test
@@ -224,7 +201,7 @@ class SetupTimeTest {
                 clock.add(7);
                 return cpu[0];
             };
-            Trace t = Tempo.trace(SEARCH, new Options().clock(clock).cpuClock(costly).budget(budget)).records(STEP);
+            Trace t = Tempo.trace(SEARCH, new Options().clock(clock).cpuClock(costly).cpu(true).budget(budget));
             clock.add(10);
             Task h = Tempo.task(MATCH); // submitted at 17: the root's CPU read came first
             clock.add(30);
@@ -265,7 +242,7 @@ class SetupTimeTest {
                 Trace t = trace[0];
                 return base.get() + (t == null ? 0 : 1000L * (t.ctx.lanesById().length - 1));
             };
-            Trace t = trace[0] = Tempo.trace(SEARCH, new Options().clock(clock).cpu(false).budget(budget)).records(STEP);
+            Trace t = trace[0] = Tempo.trace(SEARCH, new Options().clock(clock).cpu(false).budget(budget));
             base.addAndGet(10);
             Task h = Tempo.task(MATCH); // submitted at 10
             base.addAndGet(30);

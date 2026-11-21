@@ -21,7 +21,7 @@ import java.util.function.ToLongFunction;
  * notifies three subscribers through a pool that refuses work when it is full.
  *
  * <p>It shows {@code Tempo.executor}, which turns every submit into a task with its queue wait, a
- * blocking join marked {@code waiting()}, CPU time per pool task at {@code STEP}, and the three ways a
+ * blocking join marked {@code waiting()}, CPU time per pool task ({@code Options.cpu}), and the three ways a
  * task ends other than running on a pool thread: inline (caller-runs), rejected (recorded by the
  * executor) and cancelled by an early exit ({@code Future.cancel}, which takes back a task that has not
  * begun: it never runs).
@@ -60,10 +60,9 @@ public final class WorkerPool {
         ExecutorService matcher = Tempo.executor(work, MATCH), writer = Tempo.executor(store, STORE),
                 notifier = Tempo.executor(notify, NOTIFY);
 
-        // STEP (see LevelsAndOptIn): tasks and the load steps are drawn, and every task begun on a pool
-        // thread (a lane root) samples its thread's CPU time, so the response shows CPU next to wall
-        // time per task.
-        Tempo.Trace t = Tempo.trace(REQUEST, Tempo.Options.DEFAULTS.strict(true)).records(Tempo.STEP);
+        // cpu(true): every task begun on a pool thread (a lane root) samples its thread's CPU time, so the
+        // response shows CPU next to wall time per task.
+        Tempo.Trace t = Tempo.trace(REQUEST, Tempo.Options.DEFAULTS.strict(true).cpu(true));
         Outcome o;
         try (t) {
             o = match(matcher, writer, notifier);
@@ -139,14 +138,14 @@ public final class WorkerPool {
 
     /**
      * One shard, on a pool thread. Inside a task, Tempo.current() is the task's span: the explicit way to
-     * put a number on it from code that was handed no span. The load step nests under it.
+     * put a number on it from code that was handed no span. The load span nests under it.
      */
     static boolean matchShard(int shard) {
         Tempo.current().set(SHARD, shard);
         if (shard % 2 == 0) {
             Demo.cpu(TimeUnit.MILLISECONDS.toMicros(TASK_MS));          // in memory: compute only
         } else {
-            try (Tempo.Span load = Tempo.step(LOAD)) {
+            try (Tempo.Span load = Tempo.span(LOAD)) {
                 Demo.io(LOAD_MS);                                       // cold: blocks, off CPU
             }
             Demo.cpu(TimeUnit.MILLISECONDS.toMicros(TASK_MS - LOAD_MS));

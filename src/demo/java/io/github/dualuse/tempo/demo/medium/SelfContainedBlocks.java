@@ -17,11 +17,10 @@ import java.util.concurrent.Future;
  * <p>It shows a nested trace as a self-contained block. Top-level, the renderer's {@code Tempo.trace} is
  * a trace like any other. Inside the request it joins the request's trace as a subtree, and still works
  * for the renderer exactly as if it were top-level: its {@code total(name)} counts its own subtree only,
- * its tasks on the pool included; its {@code records(STEP)} draws the steps of its own subtree while the request
- * records spans only; its {@code Options} (a sub-budget, strict mode) hold inside it and in its tasks; and
- * {@code printOnClose} logs its own runtime line. The request's totals still count everything, and its
- * header shows the block's steps where they ran. The renderer's settings are one shared, immutable
- * {@code Options} constant.
+ * its tasks on the pool included; its {@code Options} (a sub-budget, strict mode) hold inside it and in
+ * its tasks; and {@code printOnClose} logs its own runtime line. The request's totals still count
+ * everything, and its header shows the block's spans where they ran. The renderer's settings are one
+ * shared, immutable {@code Options} constant.
  *
  * <pre>
  * ./gradlew -q demo -Pdemo=SelfContainedBlocks                 the story, then the request's headers
@@ -31,9 +30,8 @@ import java.util.concurrent.Future;
  * Look for: the two {@code render} lines report the same counts, one from the nightly job and one from
  * inside the request; the request's {@code decode} total counts the request's own decode of the gallery
  * index besides the renderer's; in the lanes, the {@code render} span under {@code GET /gallery} holds
- * its {@code decode} steps (drawn, as the renderer asked) and its {@code scale} tasks on the {@code
- * scale-*} threads, while the request's own {@code check} steps after it are not drawn. Or open the
- * printed {@code Tempo-Link} in a browser.
+ * its {@code decode} spans and its {@code scale} tasks on the {@code scale-*} threads, followed by the
+ * request's own {@code check} spans. Or open the printed {@code Tempo-Link} in a browser.
  */
 public final class SelfContainedBlocks {
     private SelfContainedBlocks() {
@@ -47,7 +45,7 @@ public final class SelfContainedBlocks {
 
     /**
      * The renderer's own settings, configured once and shared by every run: Options are immutable, so no
-     * caller can change them for the others. At most 16 steps and tasks drawn per run, strict in tests.
+     * caller can change them for the others. At most 16 spans and tasks drawn per run, strict in tests.
      */
     static final Tempo.Options RENDERER = Tempo.Options.DEFAULTS.budget(16).strict(true);
 
@@ -67,7 +65,7 @@ public final class SelfContainedBlocks {
         Rendered inside;
         try (t) {
             try (Tempo.Span s = Tempo.span(INDEX)) {
-                try (Tempo.Span d = Tempo.step(DECODE)) { // the request's own decode, not the renderer's
+                try (Tempo.Span d = Tempo.span(DECODE)) { // the request's own decode, not the renderer's
                     d.set("entries", 120);
                     Demo.cpu(200);
                 }
@@ -75,7 +73,7 @@ public final class SelfContainedBlocks {
             }
             inside = Renderer.render(scale, PICTURES, log);
             for (int i = 0; i < PICTURES; i++) {
-                try (Tempo.Span c = Tempo.step(CHECK)) {  // the request records spans only: not drawn
+                try (Tempo.Span c = Tempo.span(CHECK)) {
                     c.set("picture", i);
                     Demo.cpu(50);
                 }
@@ -85,14 +83,14 @@ public final class SelfContainedBlocks {
 
         Demo.check(inside.decodes == alone.decodes && inside.scales == alone.scales,
                 "inside the request the renderer reports what it reports alone: its own totals");
-        Demo.check(inside.records == Tempo.STEP && t.records() == Tempo.SPAN,
-                "the renderer's records(STEP) widened its own subtree; the request still records spans only");
         Demo.check(t.total(DECODE).count() == PICTURES + 1, "the request's totals count its own decode and the renderer's");
         Demo.check(t.total(SCALE).count() == PICTURES && t.total(CHECK).count() == PICTURES,
-                "the request counts the renderer's tasks and its own undrawn checks");
-        Demo.check(Demo.count(t, DECODE) == PICTURES, "the request's tree draws the renderer's decode steps, and not its own");
-        Demo.check(Demo.count(t, SCALE) == PICTURES && Demo.count(t, CHECK) == 0,
-                "the renderer's tasks are drawn where they ran; the request's steps are not");
+                "the request counts the renderer's tasks and its own checks");
+        int render = Demo.id(t, RENDER);
+        Demo.check(Demo.count(t, v -> v.name() == DECODE && v.parent() == render) == PICTURES && Demo.count(t, DECODE) == PICTURES + 1,
+                "the request's tree draws the renderer's decodes under render, and its own outside it");
+        Demo.check(Demo.count(t, SCALE) == PICTURES && Demo.count(t, CHECK) == PICTURES,
+                "the renderer's tasks are drawn where they ran, and the request's checks after it");
         String caller = Thread.currentThread().getName();
         Demo.check(Demo.count(t, v -> v.name() == SCALE && !caller.equals(v.thread())) == PICTURES,
                 "the scale tasks ran on the pool");
@@ -103,8 +101,8 @@ public final class SelfContainedBlocks {
         for (String line : log) Demo.say("  " + line);
         Demo.say("alone:  " + alone);
         Demo.say("inside: " + inside);
-        Demo.say("GET /gallery counted " + t.total(DECODE).count() + " decodes and drew " + Demo.count(t, DECODE)
-                + " of them (the renderer's), and " + t.total(CHECK).count() + " checks, drawing none.");
+        Demo.say("GET /gallery counted " + t.total(DECODE).count() + " decodes, " + PICTURES + " of them the renderer's, and "
+                + t.total(CHECK).count() + " checks.");
         Demo.respond(t);
         t.release();
     }
@@ -112,18 +110,15 @@ public final class SelfContainedBlocks {
     /** What one run of the renderer reports about itself, read from its own trace. */
     static final class Rendered {
         final long decodes, scales;
-        final int records;
 
-        Rendered(long decodes, long scales, int records) {
+        Rendered(long decodes, long scales) {
             this.decodes = decodes;
             this.scales = scales;
-            this.records = records;
         }
 
         @Override
         public String toString() {
-            return decodes + " decodes, " + scales + " scale tasks, records "
-                    + (records == Tempo.STEP ? "steps" : records == Tempo.TICK ? "ticks" : "spans");
+            return decodes + " decodes, " + scales + " scale tasks";
         }
     }
 
@@ -134,13 +129,13 @@ public final class SelfContainedBlocks {
      */
     static final class Renderer {
         static Rendered render(ExecutorService scale, int pictures, List<String> log) throws Exception {
-            Tempo.Trace in = Tempo.trace(RENDER, RENDERER).records(Tempo.STEP);
+            Tempo.Trace in = Tempo.trace(RENDER, RENDERER);
             in.printOnClose(log::add, "render");
             List<Future<?>> scaled = new ArrayList<>();
             try (in) {
                 in.phase(READ).label("Read");
                 for (int i = 0; i < pictures; i++) {
-                    try (Tempo.Span d = Tempo.step(DECODE)) { // drawn: the renderer records steps
+                    try (Tempo.Span d = Tempo.span(DECODE)) {
                         d.set("picture", i);
                         Demo.cpu(100);
                     }
@@ -151,7 +146,7 @@ public final class SelfContainedBlocks {
                 in.phase(WRITE).label("Write");
                 Tempo.run(STORE, () -> Demo.io(1));
             }
-            Rendered r = new Rendered(in.total(DECODE).count(), in.total(SCALE).count(), in.records());
+            Rendered r = new Rendered(in.total(DECODE).count(), in.total(SCALE).count());
             in.release(); // returns the buffers when the renderer ran alone; inside a request it does nothing
             return r;
         }

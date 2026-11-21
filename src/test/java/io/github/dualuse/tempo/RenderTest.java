@@ -16,7 +16,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.SplittableRandom;
 
-import static io.github.dualuse.tempo.Tempo.STEP;
 import static io.github.dualuse.tempo.Tempo.NOOP;
 import static io.github.dualuse.tempo.TempoTest.onOtherThread;
 import static org.junit.jupiter.api.Assertions.*;
@@ -114,7 +113,7 @@ class RenderTest {
     void phasesWithoutALabelDoNotChangeTheRuntimeText() throws Exception {
         Trace plain = threePhases(Tempo.trace(SEARCH, opts()));
 
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts());
         Span s = t;
         s.phase(ROUTING);                                   // a phase without a label
         clock.add(3_000);
@@ -124,7 +123,7 @@ class RenderTest {
             clock.add(1_234_567);
         }
         s.phase(RERANK).label("Rerank & Filter = v2(a:b)");
-        try (Span d = s.step(SCORE)) {
+        try (Span d = s.span(SCORE)) {
             clock.add(100);
         }
         Tempo.task(LOAD).tryBegin().close();                    // inline task

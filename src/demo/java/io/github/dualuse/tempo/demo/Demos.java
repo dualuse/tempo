@@ -41,7 +41,7 @@ public final class Demos {
             new Entry("simple", "StopwatchSteps", "phases, times measured elsewhere, an unnamed span, Runtime/Server-Timing"),
             new Entry("simple", "AttributesAndFailures", "numbers on spans, failed and cancelled work, Tempo.current() in a helper"),
 
-            new Entry("medium", "LevelsAndOptIn", "spans always, steps and ticks on request, a hot loop folded, totals"),
+            new Entry("medium", "BudgetAndFolding", "a budget per request, a hot loop folded into one summary row, totals"),
             new Entry("medium", "WorkerPool", "Tempo.executor: queue wait, CPU time, caller-runs, rejection, Future.cancel"),
             new Entry("medium", "MetricsAndTotals", "metrics from a finished trace: its spans, totals, queue wait of undrawn tasks"),
             new Entry("medium", "ResponseHeaders", "headers under a byte limit, Tempo-Link, reading a trace"),

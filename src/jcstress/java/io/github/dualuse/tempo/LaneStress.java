@@ -13,8 +13,8 @@ import static org.openjdk.jcstress.annotations.Expect.ACCEPTABLE_INTERESTING;
 import static org.openjdk.jcstress.annotations.Expect.FORBIDDEN;
 
 /**
- * jcstress tests of the lane state (IDLE, ACTIVE, RETIRED), the commit protocol, the pooled arrays of a
- * retired lane, and the widening of what a trace records; {@link TaskStress} has the task state.
+ * jcstress tests of the lane state (IDLE, ACTIVE, RETIRED), the commit protocol and the pooled arrays of a
+ * retired lane; {@link TaskStress} has the task state.
  */
 public final class LaneStress {
 
@@ -127,62 +127,6 @@ public final class LaneStress {
         @Arbiter
         public void arbiter(II_Result r) {
             r.r2 = first.retired() && (late == null || late.retired()) ? 1 : 0;
-        }
-    }
-
-    /**
-     * {@code records(STEP)} races a step opened on another thread. The step reads the level in the same
-     * atomic step that fixes it: either the widening came first and the step is drawn, or the step came
-     * first and the widening is refused. Result: widened (1), the step drawn (1).
-     */
-    @JCStressTest
-    @Outcome(id = {"1, 1", "0, 0"}, expect = ACCEPTABLE, desc = "Widened before a drawn step, or refused after an undrawn one")
-    @Outcome(expect = FORBIDDEN, desc = "Widened after an undrawn step, or refused before a drawn one")
-    @State
-    public static class WidenStep {
-        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().cpu(false));
-        final Tempo.Lane lane = lane(ctx);
-
-        {
-            lane.openRoot(N, 0, -1);
-        }
-
-        @Actor
-        public void widen(II_Result r) {
-            synchronized (ctx) {
-                r.r1 = ctx.widen(Tempo.STEP) ? 1 : 0;
-            }
-        }
-
-        @Actor
-        public void step(II_Result r) {
-            r.r2 = lane.openStep(N, 0).row != Tempo.Lane.FRAME ? 1 : 0;
-        }
-    }
-
-    /** {@link WidenStep} for a tick, which is recorded only at {@code TICK}. Result: widened (1), the tick recorded (1). */
-    @JCStressTest
-    @Outcome(id = {"1, 1", "0, 0"}, expect = ACCEPTABLE, desc = "Widened before a recorded tick, or refused after an unrecorded one")
-    @Outcome(expect = FORBIDDEN, desc = "Widened after an unrecorded tick, or refused before a recorded one")
-    @State
-    public static class WidenTick {
-        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().cpu(false));
-        final Tempo.Lane lane = lane(ctx);
-
-        {
-            lane.openRoot(N, 0, -1);
-        }
-
-        @Actor
-        public void widen(II_Result r) {
-            synchronized (ctx) {
-                r.r1 = ctx.widen(Tempo.TICK) ? 1 : 0;
-            }
-        }
-
-        @Actor
-        public void tick(II_Result r) {
-            r.r2 = lane.openTick(N, 0) != Tempo.NOOP ? 1 : 0;
         }
     }
 

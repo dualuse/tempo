@@ -26,15 +26,14 @@ import java.util.function.Predicate;
  * good hits and takes back the work that has not started; one load, from cold storage, is still
  * running when the response goes out.
  *
- * <p>It shows the whole lifecycle in a service: a filter that starts every trace {@code SPAN}, times
- * the routing before the handler and widens the trace to {@code STEP} once on an opt-in ({@code
- * tempo=1}); a handler that reaches the request's span with {@code Tempo.current()} to mark its phases;
- * tasks from the request thread and from a pool thread (the chain request → {@code io-N} → {@code
+ * <p>It shows the whole lifecycle in a service: a filter that starts every trace, with CPU time per task
+ * on an opt-in ({@code tempo=1}), and times the routing before the handler; a handler that reaches the
+ * request's span with {@code Tempo.current()} to mark its phases; tasks from the request thread and from a pool thread (the chain request → {@code io-N} → {@code
  * cpu-N}, with a queue wait on each hop), through {@code Tempo.executor} and as {@code Tempo.runnable}
  * task objects; blocking waits; a hot loop that spends the budget and folds; an early exit that takes
  * back every task that has not begun ({@code Task.cancel()} either wins, and the task never runs, or
  * loses to a task already running); a straggler; and the four response headers. It puts together what
- * {@code WorkerPool}, {@code LevelsAndOptIn} and {@code ResponseHeaders} show one at a time.
+ * {@code WorkerPool}, {@code BudgetAndFolding} and {@code ResponseHeaders} show one at a time.
  *
  * <pre>
  * ./gradlew -q demo -Pdemo=SearchRequest                   the story and the response
@@ -110,21 +109,20 @@ public final class SearchRequest {
     // ------------------------------------------------------------------ the filter and the handler
 
     /**
-     * In front of every handler: starts the trace, times the routing, reads the opt-in, renders the
+     * In front of every handler: reads the opt-in, starts the trace, times the routing, renders the
      * headers at the end.
      */
     Response filter(String query) throws Exception {
-        // SPAN, before anyone has read the request: cheap enough for every request in production.
-        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true).headerBytes(TEMPO_BYTES));
+        // The options hold for the whole trace, so the opt-in is read first. With CPU time on, every task
+        // begun on a pool thread measures its CPU time; the first CPU read in a JVM sets that clock up (it
+        // takes milliseconds), and the trace does it as it starts, on the request thread: in the first such
+        // request of a JVM it shows in the root's own time, never as a task's queue wait.
+        boolean detail = query.contains("tempo=1");
+        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true).headerBytes(TEMPO_BYTES).cpu(detail));
         Response r;
         try (t) {
             t.phase(ROUTING).label("Routing"); // the time before the handler
             Demo.cpu(1_000); // authenticate, match the route
-            // The opt-in gate: once, and before the first step or task, or records refuses (strict:
-            // throws). At STEP every task measures its CPU time; the first CPU read in a JVM sets that
-            // clock up (it takes milliseconds), and records() does it here, on the request thread: in the
-            // first such request of a JVM it shows in the routing phase, never as a task's queue wait.
-            if (query.contains("tempo=1")) t.records(Tempo.STEP);
             r = handle(query);
         }
         // One snapshot for all four headers, so they agree. The tasks still running go on recording into
@@ -222,10 +220,10 @@ public final class SearchRequest {
         rerank.submit(MATCH, cpu, () -> match(rerank, id));
     }
 
-    /** On {@code cpu-N}: a hot loop of one step per feature. Past the budget, they fold. */
+    /** On {@code cpu-N}: a hot loop of one span per feature. Past the budget, they fold. */
     void match(Rerank rerank, int id) {
         for (int f = 0; f < FEATURES; f++) {
-            try (Tempo.Span s = Tempo.step(SCORE)) {
+            try (Tempo.Span s = Tempo.span(SCORE)) {
                 Demo.cpu(SCORE_MICROS);
             }
         }
@@ -326,7 +324,6 @@ public final class SearchRequest {
 
     static void check(Response r, String requestThread) {
         List<Row> rows = Row.all(r.snapshot);
-        Demo.check(r.trace.records() == Tempo.STEP, "the opt-in widened the trace to STEP");
         Demo.check(r.hits.size() == WANTED, "the request found " + WANTED + " good hits and stopped");
 
         Demo.check(count(rows, v -> v.depth == 0 && requestThread.equals(v.thread)) == 1, "the root runs on " + requestThread);
@@ -336,7 +333,7 @@ public final class SearchRequest {
         Demo.check(count(rows, v -> v.name == AWAIT && v.waiting && requestThread.equals(v.thread)) == 3,
                 "the request thread blocked three times, each wait flagged w");
 
-        // The chain. The first match task comes before any score step, so the budget still has room for it
+        // The chain. The first match task comes before any score span, so the budget still has room for it
         // to be a row of its own.
         Demo.check(count(rows, v -> v.name == MATCH && v.task && !v.aggregate && v.ran()
                         && v.thread.startsWith("cpu-") && v.parent.name == LOAD && v.parent.thread.startsWith("io-")
@@ -360,7 +357,7 @@ public final class SearchRequest {
         Demo.check(count(rows, v -> v.misuse || v.healed) == 0, "no misuse, nothing healed");
 
         // The budget, 512 by default, is spent before the exit, whatever the timing: four matches have
-        // ended, and 2 + 48 tasks + 4 x (1 task + 128 score steps) is more than 512.
+        // ended, and 2 + 48 tasks + 4 x (1 task + 128 score spans) is more than 512.
         Demo.check(count(rows, v -> v.name == SCORE && v.aggregate) > 0, "past the budget, score spans folded into aggregates");
         Demo.check(Demo.folded(r.tempoTiming) > 0, "the header counts the folded spans in x=");
         int total = Demo.bytes(r.runtime) + Demo.bytes(r.serverTiming) + Demo.bytes(r.tempoTiming)
@@ -373,7 +370,7 @@ public final class SearchRequest {
         String x = Demo.field(r.tempoTiming, "x");
         long dropped = x == null ? 0 : Long.parseLong(x.substring(x.indexOf('.') + 1), 36);
         Demo.check(kept.containsAll(List.of("describe", "lookup", "rerank")),
-                "within " + TEMPO_BYTES + " bytes, the value keeps the request's own steps");
+                "within " + TEMPO_BYTES + " bytes, the value keeps the request's own phases");
         Demo.check(kept.containsAll(List.of("load", "match")) || dropped > 0,
                 "spans the ladder left out are counted as dropped in x=");
 
@@ -389,9 +386,9 @@ public final class SearchRequest {
         Demo.check(inOrder(r.runtime, "(Routing)", "(Decode)", "(Describe)", "(Index Lookup)", "(Rerank)"),
                 "Runtime lists the labels in order: " + r.runtime);
         Demo.check(inOrder(r.serverTiming, "routing;", "decode;", "describe;", "lookup;", "rerank;", "total;"),
-                "Server-Timing lists the steps in order, then the total");
+                "Server-Timing lists the phases in order, then the total");
 
-        // CPU time is measured for each lane root at STEP, so each task shows what kind of work it is.
+        // With CPU time on, it is measured for each lane root, so each task shows what kind of work it is.
         long[] load = cpuAndWall(rows, LOAD), match = cpuAndWall(rows, MATCH);
         Demo.check(load[0] >= 0 && load[0] * 2 < load[1], "loads are mostly off CPU: they wait for I/O");
         Demo.check(match[0] > 0, "matches have their CPU time measured");

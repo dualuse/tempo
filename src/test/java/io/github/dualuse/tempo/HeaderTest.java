@@ -24,7 +24,6 @@ import java.util.TreeMap;
 
 import static io.github.dualuse.tempo.Tempo.Header.MAX_DEPTH;
 import static io.github.dualuse.tempo.Tempo.NOOP;
-import static io.github.dualuse.tempo.Tempo.STEP;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -150,7 +149,7 @@ class HeaderTest {
      */
     @Test
     void inlineHandoffIsAPlainChildWhateverItsWait() {
-        Trace t = Tempo.trace(SEARCH, opts().cpu(false)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts().cpu(false));
         Span root = t;
         clock.add(1000);
         Task now = Tempo.task(LOAD);
@@ -177,7 +176,7 @@ class HeaderTest {
     /** Rejected or cancelled on the submitting thread before it began, a task keeps its wait, even of 0 ns. */
     @Test
     void taskRejectedOnTheSubmittingThreadKeepsItsWait() {
-        Trace t = Tempo.trace(SEARCH, opts().cpu(false)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts().cpu(false));
         clock.add(1000);
         Tempo.task(LOAD).reject();
         Task h = Tempo.task(MATCH);
@@ -191,7 +190,7 @@ class HeaderTest {
     /** A task cancelled before it began nominally sits on its parent's thread, whichever thread cancelled it. */
     @Test
     void taskCancelledBeforeItBeganSitsOnItsParentsThread() throws InterruptedException {
-        Trace t = Tempo.trace(SEARCH, opts().cpu(false)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts().cpu(false));
         clock.add(1000);
         Task h = Tempo.task(LOAD);
         clock.add(4000);
@@ -209,7 +208,7 @@ class HeaderTest {
      */
     @Test
     void recordsDeeperThan35FoldIntoTheirDepth35Ancestor() throws InterruptedException {
-        Trace t = Tempo.trace(SEARCH, opts().cpu(false)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts().cpu(false));
         Span s = t;
         for (int d = 1; d < 34; d++) s = s.span(LOAD);
         Task h = Tempo.task(MATCH); // depth 34
@@ -239,7 +238,7 @@ class HeaderTest {
     @Test
     void overTheLimitTheLadderFoldsFirst() {
         try (GoldenTest.Script s = new GoldenTest.Script(1794567890123L, "http-1", "worker")) {
-            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(false)).records(STEP));
+            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(false)));
             Span root = s.on(0, 0, () -> t.set(BYTES, 7));
             Span d = s.on(0, 1000, () -> root.span(DECODE).set(SCORE, 0.5));
             for (int i = 0; i < 40; i++) {
@@ -268,16 +267,15 @@ class HeaderTest {
     /** An aggregate nested in another one is left out: its spans count as dropped and no longer as folded. */
     @Test
     void aggregateNestedInAnAggregateCountsAsDroppedOnly() {
-        Trace t = Tempo.trace(SEARCH, opts().budget(0)).records(Tempo.STEP);
+        Trace t = Tempo.trace(SEARCH, opts().budget(0));
         Span root = t;
         for (int i = 0; i < 3; i++) {
             clock.add(1000);
-            try (Span b = root.step(LOAD)) {
+            try (Span b = root.span(LOAD)) {
                 for (int j = 0; j < 2; j++) {
                     clock.add(1000);
-                    b.step(MATCH).close();
+                    b.span(MATCH).close();
                 }
-                b.tick(MATCH).close(); // not recorded below TICK: neither folded nor dropped
             }
         }
         clock.add(1000);
@@ -291,7 +289,7 @@ class HeaderTest {
     /** At ladder step 4 an aggregate at depth 2 is left out with the spans: folded drops to 0. */
     @Test
     void aggregateLeftOutAtTheLastLadderStepCountsAsDroppedOnly() {
-        Trace t = Tempo.trace(SEARCH, opts().budget(0).cpu(false).headerBytes(256)).records(Tempo.STEP);
+        Trace t = Tempo.trace(SEARCH, opts().budget(41).cpu(false).headerBytes(256)); // decode and the 40 loads
         Span root = t;
         clock.add(1000);
         try (Span d = root.span(DECODE)) {
@@ -301,7 +299,7 @@ class HeaderTest {
             }
             for (int i = 0; i < 10; i++) {
                 clock.add(1000);
-                d.step(SCORE).close();
+                d.span(SCORE).close();
             }
         }
         clock.add(1000);
@@ -314,28 +312,10 @@ class HeaderTest {
         assertEquals(51L, fallback.get("dropped"));
     }
 
-    /** Steps a trace does not draw are no aggregate on the wire: neither folded nor dropped. */
-    @Test
-    void undrawnStepsCountAsNeitherFoldedNorDropped() {
-        Name undrawn = Tempo.name("undrawn-on-the-wire");
-        Trace t = Tempo.trace(SEARCH, opts());
-        for (int i = 0; i < 10; i++) {
-            clock.add(1000);
-            t.step(undrawn).close();
-        }
-        clock.add(1000);
-        t.close();
-        assertEquals(0, t.snapshot().folded());
-        String h = t.toHeader();
-        assertFalse(h.contains(";x="), h);
-        assertTrue(h.endsWith(";N=search;S=00.0.b;e=1"), h);
-        assertEquals(10, t.total(undrawn).count());
-    }
-
     /** A folded task still open at the render is in no aggregate yet, but folded all the same. */
     @Test
     void anOpenFoldedTaskCountsAsFolded() {
-        Trace t = Tempo.trace(SEARCH, opts().budget(0).cpu(false)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts().budget(0).cpu(false));
         Task h = Tempo.task(LOAD);
         clock.add(1000);
         Span x = h.tryBegin(); // caller-runs, past the budget
@@ -448,9 +428,8 @@ class HeaderTest {
     /** {@link #randomSnapshot(SplittableRandom, int, Set)}; without {@code phases}, no phases and no unnamed spans. */
     static Snapshot randomSnapshot(SplittableRandom rnd, int round, Set<Long> inline, boolean phases) {
         try (GoldenTest.Script s = new GoldenTest.Script(1794567890123L + round, "http-1", "cpu 1", "cpu-2", "io_1")) {
-            int records = rnd.nextInt(3);
             Options o = s.options().budget(rnd.nextInt(10)).cpu(rnd.nextBoolean());
-            Trace t = s.at(0, () -> Tempo.trace(SEARCH, o).records(records));
+            Trace t = s.at(0, () -> Tempo.trace(SEARCH, o));
             List<List<Span>> stacks = new ArrayList<>();
             for (int i = 0; i < 4; i++) stacks.add(new ArrayList<>());
             stacks.get(0).add(t);
@@ -489,8 +468,8 @@ class HeaderTest {
                 Span opened = s.at(k, () -> {
                     switch (op) {
                         case 0: return h.span(n);
-                        case 1: return h.step(n).cpu();
-                        case 2: return h.tick(n);
+                        case 1: return h.span(n).cpu();
+                        case 2: return h.span(n);
                         case 3:
                             if (k == 0 && i == 0) return null;
                             h.close();

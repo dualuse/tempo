@@ -25,7 +25,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
-import static io.github.dualuse.tempo.Tempo.STEP;
 import static io.github.dualuse.tempo.Tempo.NOOP;
 import static io.github.dualuse.tempo.TempoTest.lines;
 import static io.github.dualuse.tempo.TempoTest.onThread;
@@ -53,12 +52,12 @@ class LifetimeTest {
 
     @Test
     void aSnapshotStaysCompleteAfterReleaseAndTheReuseOfItsChunks() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts().budget(1)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts().budget(1));
         Span s = t.set(BYTES, 7);
         s.phase(DECODE).label("Decode #1");
-        s.step(LOAD).close();
+        s.span(LOAD).close();
         clock.add(2);
-        s.step(LOAD).close(); // folds
+        s.span(LOAD).close(); // folds
         s.done();
         Task h = Tempo.task(MATCH).set(SCORE, 3);
         clock.add(1);
@@ -68,7 +67,7 @@ class LifetimeTest {
                 clock.add(4);
             }
         }));
-        Span open = s.span(LOAD);
+        Span open = Tempo.trace(LOAD); // a block, drawn whatever the budget
         Snapshot early = t.snapshot(); // the open span is clamped to this instant
         clock.add(5);
         open.close();
@@ -77,7 +76,7 @@ class LifetimeTest {
         String expected = lines(
                 "search 0+12 bytes=7",
                 "  decode 0+2 phase 'Decode #1'",
-                "  load 0+0 step",
+                "  load 0+0",
                 "  load 2+0 agg*1 min=0 max=0 maxAt=0 extent=0",
                 "  match 2+4 agg*1 min=4 max=4 maxAt=0 extent=5 handoff~1/1 @worker-1", // folded: past the budget too
                 "  load 7+5");
@@ -85,7 +84,7 @@ class LifetimeTest {
         assertEquals(lines(
                 "search 0+7 open bytes=7",
                 "  decode 0+2 phase 'Decode #1'",
-                "  load 0+0 step",
+                "  load 0+0",
                 "  load 2+0 agg*1 min=0 max=0 maxAt=0 extent=0",
                 "  match 2+4 agg*1 min=4 max=4 maxAt=0 extent=5 handoff~1/1 @worker-1",
                 "  load 7+0 open"), tree(early));
@@ -96,7 +95,7 @@ class LifetimeTest {
         assertEquals(0, t.total(LOAD).count());
         assertEquals(0, t.elapsedNanos());
 
-        Trace other = Tempo.trace(MATCH, opts()).records(STEP); // takes the released chunks and overwrites them
+        Trace other = Tempo.trace(MATCH, opts()); // takes the released chunks and overwrites them
         for (int i = 0; i < 3_000; i++) other.span(DECODE).set(SCORE, -1).close();
         other.close();
         assertEquals(expected, tree(snap));
@@ -108,8 +107,8 @@ class LifetimeTest {
 
     @Test
     void releaseReturnsEveryChunkAndKeepsOnlyLaneShells() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE)).records(STEP);
-        for (int i = 0; i < 2_000; i++) t.step(LOAD).set(BYTES, i).close();
+        Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE));
+        for (int i = 0; i < 2_000; i++) t.span(LOAD).set(BYTES, i).close();
         Task h = Tempo.task(MATCH);
         assertNull(onThread("worker-1", () -> {
             try (Span w = h.tryBegin()) {
@@ -138,11 +137,11 @@ class LifetimeTest {
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
             for (int k = 0; k < 1_000; k++) {
-                Trace t = Tempo.trace(SEARCH, new Options()).records(STEP);
+                Trace t = Tempo.trace(SEARCH, new Options());
                 List<Future<?>> fs = new ArrayList<>();
                 for (int i = 0; i < 8; i++) {
                     fs.add(pool.submit(Tempo.runnable(MATCH, () -> {
-                        for (int j = 0; j < 4; j++) Tempo.current().step(LOAD).set(BYTES, j).close();
+                        for (int j = 0; j < 4; j++) Tempo.current().span(LOAD).set(BYTES, j).close();
                     })));
                 }
                 for (Future<?> f : fs) f.get();
@@ -254,7 +253,7 @@ class LifetimeTest {
         try {
             for (int k = 0; k < traces && failed.get() == null; k++) {
                 long stamp = k;
-                Trace t = Tempo.trace(SEARCH, new Options().budget(64)).records(STEP);
+                Trace t = Tempo.trace(SEARCH, new Options().budget(64));
                 t.set(STAMP, stamp);
                 recent.set(k % recent.length(), t);
                 List<Future<?>> fs = new ArrayList<>();
@@ -263,7 +262,7 @@ class LifetimeTest {
                     fs.add(pool.submit(() -> {
                         Span w = h.tryBegin();
                         w.set(STAMP, stamp);
-                        for (int j = 0; j < spans; j++) w.step(LOAD).set(STAMP, stamp).close();
+                        for (int j = 0; j < spans; j++) w.span(LOAD).set(STAMP, stamp).close();
                         w.close();
                         w.set(STAMP, stamp); // a late annotation of a task that may be released by now
                     }));
@@ -392,7 +391,7 @@ class LifetimeTest {
     void aCopyWithAWriteBetweenItsStateReadsIsLive() throws Exception {
         ExecutorService pool = TempoTest.worker("worker-1");
         try {
-            Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts());
             Task a = Tempo.task(MATCH), b = Tempo.task(MATCH), c = Tempo.task(MATCH);
             pool.submit(() -> a.tryBegin().close()).get();
             Tempo.Lane l = t.ctx.lanesById()[1];

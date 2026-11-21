@@ -14,11 +14,10 @@ import static org.openjdk.jcstress.annotations.Expect.ACCEPTABLE;
 import static org.openjdk.jcstress.annotations.Expect.FORBIDDEN;
 
 /**
- * jcstress tests of the scope state of self-contained blocks (nested traces): the level a block fixes
- * against widenings of the block and of the trace, its sub-budget taken from the trace's by lanes on two
- * threads and given back, the scope a task carries to the thread where it runs (undrawn, drawn and
- * folded), a late task against the reuse of its submitter's table by another trace, and a block's totals
- * read while its task still records.
+ * jcstress tests of the scope state of self-contained blocks (nested traces): a block's sub-budget taken
+ * from the trace's by lanes on two threads and given back, the scope a task carries to the thread where it
+ * runs (drawn and folded), a late task against the reuse of its submitter's table by another trace, and a
+ * block's totals read while its task still records.
  */
 public final class BlockStress {
 
@@ -36,70 +35,9 @@ public final class BlockStress {
         return ctx.register(new Tempo.Lane(ctx, new Tempo.ThreadSlot()));
     }
 
-    /** A trace whose clock moves on every read, without CPU time, drawing its tasks, with {@code budget}. */
-    static Tempo.Context drawing(int budget) {
-        Tempo.Context ctx = new Tempo.Context(new Tempo.Options().clock(new AtomicLong()::incrementAndGet).cpu(false).budget(budget));
-        ctx.level(Tempo.STEP);
-        return ctx;
-    }
-
-    /**
-     * The block's own widening races the first step in it: either the widening came first and the step is
-     * drawn, or the step came first and the widening is refused. Either way the step fixed the trace's
-     * level too. Result: widened (1), the step drawn (1), the trace's level fixed (1).
-     */
-    @JCStressTest
-    @Outcome(id = {"1, 1, 1", "0, 0, 1"}, expect = ACCEPTABLE, desc = "Widened before a drawn step, or refused after an undrawn one")
-    @Outcome(expect = FORBIDDEN, desc = "Widened after an undrawn step, refused before a drawn one, or the trace left unfixed")
-    @State
-    public static class WidenBlock {
-        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().cpu(false));
-        final Tempo.Lane lane = lane(ctx);
-        final Tempo.Trace block = block(ctx, lane, new Tempo.Options());
-
-        @Actor
-        public void widen(III_Result r) {
-            synchronized (ctx) {
-                r.r1 = block.widen(Tempo.STEP) ? 1 : 0;
-            }
-        }
-
-        @Actor
-        public void step(III_Result r) {
-            r.r2 = lane.openStep(N, 0).row != Tempo.Lane.FRAME ? 1 : 0;
-        }
-
-        @Arbiter
-        public void arbiter(III_Result r) {
-            r.r3 = (ctx.root.mode & Tempo.Context.SEEN) != 0 ? 1 : 0;
-        }
-    }
-
-    /**
-     * The trace's widening races the first step in a block that asked for nothing: the step fixes the
-     * trace's level before its block's, so either the trace widened first and the block draws at its
-     * level, or the step came first and the trace's widening is refused. Result: widened (1), drawn (1).
-     */
-    @JCStressTest
-    @Outcome(id = {"1, 1", "0, 0"}, expect = ACCEPTABLE, desc = "Widened before a drawn step, or refused after an undrawn one")
-    @Outcome(expect = FORBIDDEN, desc = "The trace widened after an undrawn step in its block, or was refused before a drawn one")
-    @State
-    public static class WidenTrace {
-        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().cpu(false));
-        final Tempo.Lane lane = lane(ctx);
-        final Tempo.Trace block = block(ctx, lane, new Tempo.Options());
-
-        @Actor
-        public void widen(II_Result r) {
-            synchronized (ctx) {
-                r.r1 = ctx.root.widen(Tempo.STEP) ? 1 : 0;
-            }
-        }
-
-        @Actor
-        public void step(II_Result r) {
-            r.r2 = lane.openStep(N, 0).row != Tempo.Lane.FRAME ? 1 : 0;
-        }
+    /** A trace whose clock moves on every read, without CPU time, with {@code budget}. */
+    static Tempo.Context context(int budget) {
+        return new Tempo.Context(new Tempo.Options().clock(new AtomicLong()::incrementAndGet).cpu(false).budget(budget));
     }
 
     /**
@@ -138,15 +76,16 @@ public final class BlockStress {
 
     /**
      * Two workers run, each on its own thread, a task submitted in the block and one submitted after it
-     * closed: each task carries its scope to the lane it runs in, so the block counts its own task only
-     * and the trace both. Result: the block's count, the trace's count.
+     * closed: each task carries its scope to the lane it runs in, and its run is linked to its record in
+     * the block, so the block counts its own task only, wherever it ran, and the trace both. Result: the
+     * block's count, the trace's count.
      */
     @JCStressTest
     @Outcome(id = "1, 2", expect = ACCEPTABLE, desc = "The block counts its task, the trace both")
     @Outcome(expect = FORBIDDEN, desc = "A task counted in the wrong scope, or lost")
     @State
     public static class TaskScope {
-        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().clock(new AtomicLong()::incrementAndGet).cpu(false));
+        final Tempo.Context ctx = context(512);
         final Tempo.Lane lane = lane(ctx);
         final Tempo.Trace block = block(ctx, lane, new Tempo.Options());
         final Tempo.RunnableTask inside = new Tempo.RunnableTask(lane, N, () -> { });
@@ -209,44 +148,6 @@ public final class BlockStress {
     }
 
     /**
-     * {@link TaskScope} for drawn tasks, whose scope travels in the task's own link field and whose run is
-     * linked to its record in the block: the block counts its task, wherever it ran, and the trace both.
-     * Result: the block's count, the trace's count.
-     */
-    @JCStressTest
-    @Outcome(id = "1, 2", expect = ACCEPTABLE, desc = "The block counts its task, the trace both")
-    @Outcome(expect = FORBIDDEN, desc = "A task counted in the wrong scope, or lost")
-    @State
-    public static class DrawnTaskScope {
-        final Tempo.Context ctx = drawing(512);
-        final Tempo.Lane lane = lane(ctx);
-        final Tempo.Trace block = block(ctx, lane, new Tempo.Options());
-        final Tempo.RunnableTask inside = new Tempo.RunnableTask(lane, N, () -> { });
-        final Tempo.RunnableTask after;
-
-        {
-            lane.close(block.depth);
-            after = new Tempo.RunnableTask(lane, N, () -> { });
-        }
-
-        @Actor
-        public void first() {
-            inside.run();
-        }
-
-        @Actor
-        public void second() {
-            after.run();
-        }
-
-        @Arbiter
-        public void arbiter(II_Result r) {
-            r.r1 = (int) ctx.total(N.id, block).count();
-            r.r2 = (int) ctx.total(N.id).count(); // the root, still open, is not counted
-        }
-    }
-
-    /**
      * A folded task of the block, whose scope is its TASKS entry's, runs on a worker while the submitter
      * keeps submitting folded tasks in the block, so the table grows under the worker's read. The task
      * still runs in the block. Result: the block's count, the trace's count of tasks that ran.
@@ -262,7 +163,7 @@ public final class BlockStress {
             for (int i = 0; i < MORE.length; i++) MORE[i] = Tempo.name("stress-more-" + i); // one entry each: the table grows
         }
 
-        final Tempo.Context ctx = drawing(0);
+        final Tempo.Context ctx = context(0);
         final Tempo.Lane lane = lane(ctx);
         final Tempo.Trace block = block(ctx, lane, new Tempo.Options());
         final Tempo.RunnableTask first = new Tempo.RunnableTask(lane, N, () -> { });
@@ -297,7 +198,7 @@ public final class BlockStress {
     @State
     public static class LateTaskScope {
         final Tempo.ThreadSlot slot = new Tempo.ThreadSlot();
-        final Tempo.Context first = drawing(0), second = drawing(0);
+        final Tempo.Context first = context(0), second = context(0);
         final Tempo.Lane sub = first.register(new Tempo.Lane(first, slot));
         final Tempo.RunnableTask late;
 
@@ -346,7 +247,7 @@ public final class BlockStress {
     @State
     public static class TotalWhileRecording {
         static final Tempo.Name S = Tempo.name("stress-span");
-        final Tempo.Context ctx = drawing(512);
+        final Tempo.Context ctx = context(512);
         final Tempo.Lane lane = lane(ctx);
         final Tempo.Trace block = block(ctx, lane, new Tempo.Options());
         final Tempo.RunnableTask task = new Tempo.RunnableTask(lane, N, () -> Tempo.span(S).close());

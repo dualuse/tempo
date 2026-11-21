@@ -19,22 +19,22 @@ import java.util.function.LongConsumer;
  *
  * <p>It shows the ways to get durations out of a finished trace: its spans ({@code t.forEachSpan}:
  * each {@code persist} span is one sample of a histogram), totals per name ({@code t.total(name)}: the
- * {@code dedupe} steps and the {@code shard} tasks are counted, with the tasks' queue wait, while the
- * trace records spans only and draws neither), a measurement taken elsewhere ({@code s.add} from a
- * client library's callback), rendered as an extra {@code Server-Timing} entry, and the wall time of a
- * background job's own trace ({@code t.elapsedNanos()}).
+ * {@code dedupe} tries and the {@code shard} tasks, with the tasks' queue wait, counted alike whether
+ * drawn or folded past the budget), a measurement taken elsewhere ({@code s.add} from a client library's
+ * callback), rendered as an extra {@code Server-Timing} entry, and the wall time of a background job's
+ * own trace ({@code t.elapsedNanos()}).
  *
  * <pre>
  * ./gradlew -q demo -Pdemo=MetricsAndTotals                 the story, the headers, the body
  * ./gradlew -q demo -Pdemo=MetricsAndTotals | tools/tempo   the last request's trace as lanes
  * </pre>
  *
- * Look for: the trace has rows only for {@code parse}, {@code index} (flag {@code ^w}) and the two
- * {@code persist} spans, all on {@code main}, nothing on a {@code shard-*} thread. The dedupe tries
- * and the shard tasks are not drawn; their totals are the {@code dedupe} and {@code shards} fields of
- * the body. The cache calls are not in the trace at all, only in {@code t.total(..)}: the service adds
- * them to {@code Server-Timing} itself. The histograms count every persist of all three requests and
- * the one compaction. Or open the printed {@code Tempo-Link} in a browser.
+ * Look for: the trace has rows for {@code parse}, each dedupe try with its window, {@code index} (flag
+ * {@code ^w}) with a {@code shard} task under it per shard, each on a {@code shard-*} thread, and the
+ * two {@code persist} spans. The totals of the dedupe tries and the shard tasks are the {@code dedupe}
+ * and {@code shards} fields of the body. The cache calls are not in the trace at all, only in {@code
+ * t.total(..)}: the service adds them to {@code Server-Timing} itself. The histograms count every persist
+ * of all three requests and the one compaction. Or open the printed {@code Tempo-Link} in a browser.
  */
 public final class MetricsAndTotals {
     private MetricsAndTotals() {
@@ -46,7 +46,7 @@ public final class MetricsAndTotals {
     static final Tempo.Name POST = Tempo.name("POST /records"), PARSE = Tempo.name("parse"),
             INDEX = Tempo.name("index"), SHARD = Tempo.name("shard"), CACHE = Tempo.name("cache"),
             BYTES = Tempo.name("bytes"), WINDOW = Tempo.name("window"),
-            // Opened as a step: each try is timed into t.total(DEDUPE) whatever the trace draws.
+            // Each try is timed into t.total(DEDUPE), drawn or folded.
             DEDUPE = Tempo.name("dedupe"),
             PERSIST = Tempo.name("persist"), COMPACT = Tempo.name("compact");
 
@@ -109,19 +109,18 @@ public final class MetricsAndTotals {
         try (t) {
             Tempo.run(PARSE, () -> Demo.cpu(200));
 
-            // Dedupe restarts with a wider window until it can decide. While the trace records spans
-            // only, a step writes no row: each try is timed into t.total(DEDUPE), and its attribute is
-            // ignored. Recording steps, the same code records each try as a row with its window.
+            // Dedupe restarts with a wider window until it can decide: each try is a row with its window
+            // while the budget lasts, and timed into t.total(DEDUPE) either way.
             for (int window = 8; ; window *= 2) {
                 tries++;
-                try (Tempo.Span d = Tempo.step(DEDUPE)) {
+                try (Tempo.Span d = Tempo.span(DEDUPE)) {
                     d.set(WINDOW, window);
                     if (decided(record, window)) break;
                 }
             }
 
-            // Shard tasks, like steps, are counted whatever the trace draws: t.total(SHARD) has their run
-            // time and their queue wait. While the trace records spans only, they write no rows.
+            // Shard tasks, like spans, are counted whatever the trace draws: t.total(SHARD) has their run
+            // time and their queue wait.
             try (Tempo.Span index = Tempo.span(INDEX).waiting()) {
                 List<Future<?>> tasks = new ArrayList<>();
                 for (int shard = 0; shard < SHARDS; shard++) {
@@ -154,8 +153,7 @@ public final class MetricsAndTotals {
         for (long nanos : persists) PERSIST_SECONDS.record(nanos / 1e9);
 
         Tempo.Total dedupe = t.total(DEDUPE);
-        Demo.check(t.records() == Tempo.SPAN, "the trace records spans only");
-        Demo.check(Demo.count(t, v -> v.name() == DEDUPE) == 0, "dedupe tries are not drawn");
+        Demo.check(Demo.count(t, v -> v.name() == DEDUPE && Demo.attribute(v, WINDOW) > 0) == tries, "each dedupe try is a row with its window");
         Demo.check(dedupe.count() == tries && tries == record + 1, "t.total(dedupe) counts every try: " + tries);
         Demo.check(Demo.count(t, PERSIST) == 2 && t.total(PERSIST).count() == 2, "two persist spans");
         Demo.check(persists.size() == 2 && persists.stream().mapToLong(Long::longValue).sum() == t.total(PERSIST).sum(),
@@ -163,15 +161,14 @@ public final class MetricsAndTotals {
         Tempo.Total shard = t.total(SHARD);
         Demo.check(shard.count() == SHARDS && shard.sum() > 0 && shard.waitMax() <= shard.waitSum(),
                 "t.total(shard) counts every shard task with its run time and queue wait");
-        Demo.check(Demo.count(t, SHARD) == 0, "the shard tasks are not drawn: the trace records spans only");
+        int indexId = Demo.id(t, INDEX);
+        Demo.check(Demo.count(t, v -> v.name() == SHARD && v.parent() == indexId && v.thread().startsWith("shard-")) == SHARDS,
+                "each shard task is drawn under index, on a thread of the shard pool");
         Demo.check(t.total(CACHE).count() == SHARDS, "index.add took each cache call the client measured");
-        String caller = Thread.currentThread().getName();
-        Demo.check(Demo.count(t, v -> !caller.equals(v.thread())) == 0,
-                "every row is on the request's thread: the shard tasks write none");
         Demo.check(Demo.count(t, v -> v.name() == INDEX && v.waiting()) == 1, "index is a blocking wait");
         String header = t.toHeader();
-        Demo.check(!header.contains("shard") && !header.contains("cache"),
-                "what is only counted is not in Tempo-Timing; t.total(..) reads it");
+        Demo.check(header.contains("shard") && !header.contains("cache"),
+                "a measurement taken elsewhere is not in Tempo-Timing; t.total(cache) reads it");
         return new Handled(record, t, persists);
     }
 

@@ -20,11 +20,10 @@ import java.util.concurrent.LinkedBlockingQueue;
  * <p>It shows hand-written stage workers, threads of the service that take jobs from a queue of their
  * own: the request puts a job with a bare task ({@code Tempo.task}) on each worker's queue, and the
  * worker begins it with {@code tryBegin()}, which ends the queue wait and joins the request's trace, so
- * each worker records one lane. It also shows per-frame steps that run past the trace's budget and fold
+ * each worker records one lane. It also shows per-frame spans that run past the trace's budget and fold
  * into one aggregate per stage lane, end of stream with poison pills, a summary for the response body
  * built from {@code t.total(name)} (count, sum, mean and slowest), a header kept to its byte limit by
- * folding, and backpressure as {@code waiting()} steps that show where the
- * pipeline is throttled. The header's aggregates carry count, sum, min and max. It builds on {@code
+ * folding, and backpressure as {@code waiting()} spans that show where the pipeline is throttled. The header's aggregates carry count, sum, min and max. It builds on {@code
  * WorkerPool} and {@code MetricsAndTotals}.
  *
  * <pre>
@@ -51,8 +50,8 @@ public final class IngestPipeline {
             DECODER = Tempo.name("decoder"), DESCRIBER = Tempo.name("describer"), WRITER = Tempo.name("writer"),
             FRAMES = Tempo.name("frames"), BYTES = Tempo.name("bytes");
 
-    // Per-frame work and the blocked puts, as steps: t.total(name) counts them whatever the trace draws, so
-    // the summary in the body stays complete when a request records spans only and these write no rows.
+    // Per-frame work and the blocked puts: t.total(name) counts them whatever the trace draws, so the
+    // summary in the body stays complete past the budget, where these write no rows.
     static final Tempo.Name DECODE = Tempo.name("decode"), DESCRIBE = Tempo.name("describe"),
             STORE = Tempo.name("store"), FLUSH = Tempo.name("flush"),
             BACKPRESSURE = Tempo.name("backpressure");
@@ -62,7 +61,7 @@ public final class IngestPipeline {
     static final int READ_MS = 1, DECODE_US = 1_500, DESCRIBE_US = 4_000, STORE_US = 100, FLUSH_MS = 3;
 
     /**
-     * Steps drawn one by one; the rest fold. 120 frames make over 480 of them, so the budget
+     * Spans and tasks drawn one by one; the rest fold. 120 frames make over 480 spans, so the budget
      * keeps the trace bounded however long the stream is. It still records more than a
      * header of {@link #HEADER_BYTES} can hold, so the header folds further.
      */
@@ -178,7 +177,7 @@ public final class IngestPipeline {
 
     static void upload(List<Worker> decoders, Worker describer, Worker writer) throws Exception {
         Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.budget(BUDGET)
-                .headerBytes(HEADER_BYTES).strict(true)).records(Tempo.STEP);
+                .headerBytes(HEADER_BYTES).strict(true));
         try (t) {
             t.set(FRAMES, FRAME_COUNT);
             BlockingQueue<Frame> toDecode = new ArrayBlockingQueue<>(QUEUE), toDescribe = new ArrayBlockingQueue<>(QUEUE),
@@ -194,7 +193,7 @@ public final class IngestPipeline {
                 long bytes = 0;
                 for (int i = 0; i < FRAME_COUNT; i++) {
                     Frame f = new Frame(40_000 + i % 7 * 1_000);
-                    try (Tempo.Span c = Tempo.step(READ)) {
+                    try (Tempo.Span c = Tempo.span(READ)) {
                         Demo.io(READ_MS); // the next chunk of the request body
                         c.set(BYTES, f.bytes);
                     }
@@ -245,12 +244,12 @@ public final class IngestPipeline {
     }
 
     /**
-     * Hands a frame to the next stage; a put that has to wait for room is backpressure, a step under
+     * Hands a frame to the next stage; a put that has to wait for room is backpressure, a span under
      * whatever span the caller has open (receive on the request thread, the stage's span on a worker).
      */
     static void put(BlockingQueue<Frame> next, Frame f) throws InterruptedException {
         if (next.offer(f)) return;
-        try (Tempo.Span b = Tempo.step(BACKPRESSURE).waiting()) {
+        try (Tempo.Span b = Tempo.span(BACKPRESSURE).waiting()) {
             next.put(f);
         }
     }
@@ -258,7 +257,7 @@ public final class IngestPipeline {
     static int decode(BlockingQueue<Frame> in, BlockingQueue<Frame> out) throws InterruptedException {
         int n = 0;
         for (Frame f; (f = in.take()) != END; n++) {
-            try (Tempo.Span d = Tempo.step(DECODE)) {
+            try (Tempo.Span d = Tempo.span(DECODE)) {
                 Demo.cpu(DECODE_US);
             }
             put(out, f);
@@ -275,7 +274,7 @@ public final class IngestPipeline {
                 ends++;
                 continue;
             }
-            try (Tempo.Span d = Tempo.step(DESCRIBE)) {
+            try (Tempo.Span d = Tempo.span(DESCRIBE)) {
                 Demo.cpu(DESCRIBE_US);
             }
             put(out, f);
@@ -289,7 +288,7 @@ public final class IngestPipeline {
         List<Frame> batch = new ArrayList<>(BATCH);
         int n = 0;
         for (Frame f; (f = in.take()) != END; n++) {
-            try (Tempo.Span s = Tempo.step(STORE)) {
+            try (Tempo.Span s = Tempo.span(STORE)) {
                 Demo.cpu(STORE_US); // serialize the frame into the batch
             }
             batch.add(f);
@@ -300,7 +299,7 @@ public final class IngestPipeline {
     }
 
     static void flush(List<Frame> batch) {
-        try (Tempo.Span w = Tempo.step(FLUSH)) {
+        try (Tempo.Span w = Tempo.span(FLUSH)) {
             Demo.io(FLUSH_MS); // one write for the whole batch
             w.set(FRAMES, batch.size());
         }

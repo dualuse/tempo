@@ -28,7 +28,6 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
-import static io.github.dualuse.tempo.Tempo.STEP;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -232,7 +231,7 @@ class GoldenTest {
     @Test
     void handoff() {
         try (Script s = new Script("handoff")) {
-            Trace t = s.cpu(-1).on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(true)).records(STEP));
+            Trace t = s.cpu(-1).on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(true)));
             Span root = t;
             Span describe = s.cpu(0).on(0, 50, () -> root.span(DESCRIBE).cpu());
             Task infer1 = s.on(0, 100, () -> Tempo.task(INFER)), infer2 = s.on(0, 140, () -> Tempo.task(INFER));
@@ -269,7 +268,7 @@ class GoldenTest {
     @Test
     void handoffNotRun() {
         try (Script s = new Script("handoff-not-run")) {
-            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(true)).records(STEP));
+            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(true)));
             Span rerank = s.on(0, 1000, () -> t.span(RERANK));
             Task a = s.on(0, 1010, () -> Tempo.task(LOAD)), b = s.on(0, 1020, () -> Tempo.task(LOAD)),
                     c = s.on(0, 1030, () -> Tempo.task(LOAD)), d = s.on(0, 1040, () -> Tempo.task(LOAD));
@@ -300,7 +299,7 @@ class GoldenTest {
                 + "S=00.0.6y0:9=512:8=1/11.a.rs/12.ua.rs@1~0/13.uk.rs@2~0/14.uk.2s/15.2s.2s/16.2s.2s/17.2s.2s/18.2s.2s;e=9";
         Name snake = Tempo.name("snake_case");
         try (Script s = new Script("names")) {
-            Trace t = s.on(0, 0, () -> Tempo.trace(GET_SEARCH, s.options().cpu(false)).records(STEP));
+            Trace t = s.on(0, 0, () -> Tempo.trace(GET_SEARCH, s.options().cpu(false)));
             Span root = t;
             s.run(0, 0, () -> root.set(Tempo.name("bytes read"), 512).set(snake, 1));
             Span grosse = s.on(0, 10, () -> root.span(Tempo.name("Größe")));
@@ -333,7 +332,7 @@ class GoldenTest {
                 + "S=00.0.12kw/11.a.334/12.35m.ffk@1~0/23.1e.ccg@2~2s/34.6y.p0@3~0/23.1e.bko/35.2s.1jk@0~0/16.fic.jag"
                 + "/24.2s.7ps@3~0/27.7sk.asw;e=a";
         try (Script s = new Script("threads")) {
-            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(false)).records(STEP));
+            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(false)));
             Span root = t;
             Span decode = s.on(0, 10, () -> root.span(DECODE));
             s.run(0, 4010, decode::close);
@@ -379,7 +378,7 @@ class GoldenTest {
                 apply = Tempo.name("apply"), check = Tempo.name("check"), seal = Tempo.name("seal"),
                 rows = Tempo.name("rows");
         try (Script s = new Script("phases")) {
-            Trace t = s.on(0, 0, () -> Tempo.trace(batch, s.options().cpu(false)).records(STEP));
+            Trace t = s.on(0, 0, () -> Tempo.trace(batch, s.options().cpu(false)));
             Span root = t;
             s.run(0, 100, () -> root.phase(parse).set(rows, 1200));
             Span r = s.on(0, 150, () -> root.span(read));
@@ -464,7 +463,7 @@ class GoldenTest {
                 + "S=00.0.1b2g^o/11.u.1jk^f/12.1li.99c/23.1e.93s^w/14.9c4.0^m/11.0.0^fm/15.0.1040^o/26.2s.zzk@1~1o^o"
                 + "/27.2s.zyg^ow;e=9";
         try (Script s = new Script("failed-open")) {
-            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(false)).records(STEP));
+            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(false)));
             Span root = t;
             Span decode = s.on(0, 30, () -> root.span(DECODE).fail());
             s.run(0, 2030, decode::close);
@@ -487,7 +486,7 @@ class GoldenTest {
     /**
      * Closest: a render has one instant, 75050, at which every open span ends; and CPU time is measured
      * when a span ends, so the open spans have none. The 48 folded and 3 dropped spans are detail spans
-     * past the budget (spent on the four handoffs) still open in two of the tasks: an aggregate is written
+     * past the budget (spent on {@code rerank} and the four handoffs) still open in two of the tasks: an aggregate is written
      * once an occurrence has ended.
      */
     @Test
@@ -495,20 +494,20 @@ class GoldenTest {
         String closest = "v1;w=mwevdy39;x=1c.3;l=1.2.3;T=http-4:cpu-1:cpu-2:io-1;N=search:rerank:match:load;"
                 + "S=00.0.1lvc/11.2s.1l3k/22.2s.1lps@1~1e^o/22.2s.1i1u@2~3mk^o/23.2s.2bc@3~5/23.2e4.1j7i@3~0^o;e=6";
         try (Script s = new Script("live-and-folded")) {
-            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().budget(4)).records(STEP)); // the four handoffs
+            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().budget(5))); // rerank and the four handoffs
             Span rerank = s.on(0, 100, () -> t.span(RERANK));
             Task m1 = s.on(0, 200, () -> Tempo.task(MATCH)), m2 = s.on(0, 300, () -> Tempo.task(MATCH)),
                     l1 = s.on(0, 400, () -> Tempo.task(LOAD)), l2 = s.on(0, 3500, () -> Tempo.task(LOAD));
             Span w1 = s.on(1, 250, m1::begin);
             s.run(1, 300, () -> {
                 Span x = w1;
-                for (int i = 0; i < 34; i++) x = x.step(SCORE);    // folded, all still open
-                for (int i = 0; i < 3; i++) assertSame(Tempo.NOOP, x.step(SCORE)); // dropped at depth 35
+                for (int i = 0; i < 34; i++) x = x.span(SCORE);    // folded, all still open
+                for (int i = 0; i < 3; i++) assertSame(Tempo.NOOP, x.span(SCORE)); // dropped at depth 35
             });
             Span w2 = s.on(2, 5000, m2::begin);
             s.run(2, 5100, () -> {
                 Span x = w2;
-                for (int i = 0; i < 14; i++) x = x.step(SCORE);
+                for (int i = 0; i < 14; i++) x = x.span(SCORE);
             });
             Span w3 = s.on(3, 405, l1::begin);
             s.run(3, 3405, w3::close);
@@ -527,7 +526,9 @@ class GoldenTest {
      * starts when the first ends on {@code io-1}; the {@code score} aggregate has no attribute, which a
      * folded span ignores; and the {@code match} of count 1 is left out, as a second aggregate of the
      * same name under {@code rerank} cannot be recorded (one per parent, lap and name), so {@code cpu-1}
-     * and {@code cpu-2} are in no record and leave the thread table.
+     * and {@code cpu-2} are in no record and leave the thread table. The budget of three goes to {@code
+     * rerank} and the first two loads, first come, first served; {@code encode}, opened once it is spent,
+     * is a self-contained block, whose row is drawn whatever the budget.
      */
     @Test
     void aggregates() {
@@ -535,7 +536,7 @@ class GoldenTest {
                 + "/22.2s.1jk@1~a/22.1e.2bc@1~1ig/22.3cu.1i0g@1~6y0.jg*334+14.p0.3h0.1xg0.vmw"
                 + "/23.2s.37qo@_~n5c.1xg*3674+14.1jk.6y0.2klc.5eg^f/24.2s.m8+b4.1.9.3uw0.3u48/15.42zo.668;e=8";
         try (Script s = new Script("aggregates")) {
-            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().budget(2).cpu(true)).records(STEP));
+            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().budget(3).cpu(true)));
             Span rerank = s.on(0, 500, () -> t.span(RERANK));
             Task a = s.on(0, 600, () -> Tempo.task(LOAD)), b = s.on(0, 650, () -> Tempo.task(LOAD));
             Span la = s.on(3, 610, a::begin);
@@ -571,11 +572,11 @@ class GoldenTest {
             score.add(new long[] {185198, 2});
             s.cpu(-1);
             for (long[] o : score) {
-                Span x = s.on(0, o[0], () -> rerank.step(SCORE));
+                Span x = s.on(0, o[0], () -> rerank.span(SCORE));
                 s.run(0, o[0] + o[1], x::close);
             }
             s.run(0, 190500, rerank::close);
-            Span encode = s.on(0, 191000, () -> t.span(ENCODE));
+            Trace encode = s.on(0, 191000, () -> Tempo.trace(ENCODE));
             s.run(0, 199000, encode::close);
             s.run(0, 200000, t::close);
             assertHeader("aggregates", closest, s.render(200000, t));
@@ -585,14 +586,16 @@ class GoldenTest {
     /**
      * The worked example of FORMAT.md, byte for byte. {@code fingerprint} is a child of the root submitted
      * while {@code describe} runs: a thread submits under its innermost open span, so the script ends
-     * {@code describe} first and then submits at the earlier time on the fake clock. With a budget of five
-     * the handoffs past {@code match2} fold: 36 {@code load} tasks one after another on {@code io-1}, and
-     * 36 {@code match} tasks spread over {@code cpu-1} and {@code cpu-2}.
+     * {@code describe} first and then submits at the earlier time on the fake clock. With a budget of nine
+     * (four spans and five handoffs, first come, first served) the handoffs past {@code match2} fold: 36
+     * {@code load} tasks one after another on {@code io-1}, and 36 {@code match} tasks spread over {@code
+     * cpu-1} and {@code cpu-2}. {@code encode}, opened once the budget is spent, is a self-contained block,
+     * whose row is drawn whatever the budget.
      */
     @Test
     void searchExample() {
         try (Script s = new Script("search-example")) {
-            Trace t = s.cpu(-1).on(0, 0, () -> Tempo.trace(GET_SEARCH, s.options().cpu(true).budget(5)).records(STEP));
+            Trace t = s.cpu(-1).on(0, 0, () -> Tempo.trace(GET_SEARCH, s.options().cpu(true).budget(9)));
             Span root = t;
             Span decode = s.on(0, 120, () -> root.span(DECODE));
             s.run(0, 8420, decode::close);
@@ -639,7 +642,7 @@ class GoldenTest {
                 s.cpu(thread == 2 && k == 0 ? dur - 700 : dur).run(thread, begin + dur, m::close);
             }
             s.cpu(-1).run(0, 182050, rerank::close);
-            Span encode = s.on(0, 182100, () -> root.span(ENCODE));
+            Trace encode = s.on(0, 182100, () -> Tempo.trace(ENCODE));
             s.run(0, 184100, encode::close);
             s.run(0, 184200, t::close);
             assertHeader("search-example", golden("search-example"), s.render(184200, t));

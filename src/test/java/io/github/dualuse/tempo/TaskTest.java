@@ -33,7 +33,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.github.dualuse.tempo.Tempo.NOOP;
-import static io.github.dualuse.tempo.Tempo.STEP;
 import static io.github.dualuse.tempo.TempoTest.lines;
 import static io.github.dualuse.tempo.TempoTest.onThread;
 import static io.github.dualuse.tempo.TempoTest.tree;
@@ -60,15 +59,18 @@ class TaskTest {
     // ---- tasks a trace of spans does not draw -----------------------------------------------------
 
     /**
-     * A trace that records spans only draws no task, but counts each one's run time and queue wait, and draws the spans opened inside it under the span it was submitted from, on the
-     * thread that ran it.
+     * A task submitted at the row cap is undrawn: nothing is written at the submit, but its run time and
+     * queue wait are counted, and the spans opened inside it are drawn under the span it was submitted
+     * from, on the thread that ran it.
      */
     @Test
-    void anUndrawnTaskIsCountedAndItsSpansHangFromItsSubmitter() throws Exception {
+    void anUndrawnTaskAtTheRowCapIsCountedAndItsSpansHangFromItsSubmitter() throws Exception {
         ExecutorService pool = worker("worker-1");
         try {
             Trace t = Tempo.trace(SEARCH, opts());
             try (Span r = Tempo.span(RERANK)) {
+                for (int i = 2; i < Tempo.Lane.MAX_ROWS; i++) r.phase(DECODE); // the root, rerank and these fill the lane
+                r.done();
                 clock.add(10);
                 RunnableTask a = Tempo.runnable(MATCH, () -> {
                     clock.add(5);
@@ -89,85 +91,17 @@ class TaskTest {
             assertEquals(lines(
                     "search 0+69",
                     "  rerank 0+69",
-                    "    load 45+20 @worker-1 bytes=7"), tree(t));
+                    "    load 45+20 @worker-1 bytes=7"), tree(t).lines().filter(l -> !l.contains(" phase"))
+                    .map(l -> l + "\n").collect(java.util.stream.Collectors.joining()));
             assertEquals("count=1 sum=25 mean=25 min=25 max=25 waitSum=34 waitMax=30", t.total(MATCH).toString());
             assertEquals(t.total(MATCH).toString(), t.snapshot().total(MATCH).toString());
-            assertEquals(0, t.misuses() + t.dropped() + t.folded());
-            String header = t.toHeader();
-            WireDecoder.decode(header); // a valid value, the load on thread 1 under the rerank on thread 0
-            assertTrue(header.contains(":worker-1;N=search:rerank:load:bytes;S=00.0.0/11.0.0/22.0.0@1:3=7;"), header);
+            assertEquals(2, t.dropped()); // the two submits, at the cap
+            assertEquals(0, t.misuses() + t.folded());
+            WireDecoder.decode(t.toHeader()); // a valid value
             t.release();
         } finally {
             pool.shutdown();
         }
-    }
-
-    /** Run on the submitting thread, an undrawn task's spans are children of the innermost span there. */
-    @Test
-    void anUndrawnTaskRunInlineHangsItsSpansUnderTheInnermostSpan() {
-        Trace t = Tempo.trace(SEARCH, opts());
-        try (Span r = Tempo.span(RERANK)) {
-            RunnableTask a = Tempo.runnable(MATCH, () -> {
-                Tempo.span(LOAD).close();
-                clock.add(3);
-            });
-            clock.add(2);
-            a.run();
-            assertSame(r, Tempo.current());
-        }
-        t.close();
-        assertEquals(lines("search 0+5", "  rerank 0+5", "    load 2+0"), tree(t));
-        assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=2 waitMax=2", t.total(MATCH).toString());
-    }
-
-    /** A task submitted inside an undrawn task on a worker keeps the drawn span its submitter's spans hang from. */
-    @Test
-    void aTaskSubmittedInsideAnUndrawnTaskHangsFromTheSameSpan() throws Exception {
-        ExecutorService one = worker("worker-1"), two = worker("worker-2");
-        try {
-            Trace t = Tempo.trace(SEARCH, opts());
-            try (Span r = Tempo.span(RERANK)) {
-                one.submit(Tempo.runnable(MATCH, () -> {
-                    clock.add(1);
-                    try (Span d = Tempo.span(DECODE)) {
-                        clock.add(1);
-                        try {
-                            two.submit(Tempo.runnable(LOAD, () -> {
-                                Tempo.span(BYTES).close();
-                                clock.add(2);
-                            })).get();
-                        } catch (Exception e) {
-                            throw new AssertionError(e);
-                        }
-                    }
-                    Tempo.span(LOAD).close(); // after the decode: a sibling of it under rerank
-                })).get();
-            }
-            t.close();
-            assertEquals(lines(
-                    "search 0+4",
-                    "  rerank 0+4",
-                    "    decode 1+3 @worker-1",
-                    "      bytes 2+0 @worker-2",
-                    "    load 4+0 @worker-1"), tree(t));
-            assertEquals(2, t.total(LOAD).count()); // the task and the span
-            assertEquals(0, t.misuses());
-        } finally {
-            one.shutdown();
-            two.shutdown();
-        }
-    }
-
-    /** A task is a step: submitting one fixes what the trace records, like opening a step. */
-    @Test
-    void aTaskFixesWhatTheTraceRecords() {
-        Trace t = Tempo.trace(SEARCH, opts());
-        Tempo.task(MATCH).cancel();
-        t.records(STEP);
-        assertEquals(Tempo.SPAN, t.records());
-        assertEquals(1, t.misuses());
-        t.close();
-        assertEquals(lines("search 0+0"), tree(t));
     }
 
     /** Outside a trace a task records nothing: its body runs, and a bodiless task begins as the no-op. */
@@ -184,7 +118,7 @@ class TaskTest {
 
     @Test
     void aRunnableTaskThrowsOnAndCompletesItsFuture() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts());
         IllegalStateException boom = new IllegalStateException("boom");
         RunnableTask r = Tempo.runnable(MATCH, () -> {
             clock.add(2);
@@ -222,7 +156,7 @@ class TaskTest {
 
     @Test
     void aTaskWithABodyIsNotBegunByHand() {
-        Trace t = Tempo.trace(SEARCH, opts().strict(true)).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts().strict(true));
         RunnableTask r = Tempo.runnable(MATCH, () -> { });
         assertEquals("Tempo misuse: tryBegin on a task with a body", assertThrows(AssertionError.class, r::tryBegin).getMessage());
         assertTrue(r.cancel());
@@ -266,7 +200,7 @@ class TaskTest {
         ExecutorService pool = worker("worker-1");
         ExecutorService match = Tempo.executor(pool, "match");
         try {
-            Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts());
             Future<?> a = match.submit(() -> clock.add(1));
             assertNull(a.get());
             Future<Integer> b = match.submit(() -> {
@@ -310,7 +244,7 @@ class TaskTest {
         ExecutorService pool = worker("worker-1");
         ExecutorService match = Tempo.executor(pool, MATCH);
         try {
-            Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts());
             RunnableTask load = Tempo.runnable(LOAD, () -> clock.add(1));
             CallableTask<Integer> decode = Tempo.callable(DECODE, () -> 2);
             assertSame(load, match.submit(load));
@@ -332,7 +266,7 @@ class TaskTest {
         ExecutorService pool = worker("worker-1");
         ExecutorService match = Tempo.executor(pool, MATCH);
         try {
-            Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts());
             RunnableTask load = Tempo.runnable(LOAD, () -> clock.add(1));
             Future<String> f = match.submit(load, "done");
             assertSame(load, f);
@@ -356,7 +290,7 @@ class TaskTest {
         ExecutorService pool = worker("worker-1");
         ExecutorService match = Tempo.executor(pool, MATCH);
         try {
-            Trace t = Tempo.trace(SEARCH, opts().cpu(false)).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts().cpu(false));
             String first = match.invokeAny(List.of(() -> "a", () -> "b"));
             assertTrue(first.equals("a") || first.equals("b"));
             List<CallableTask<Integer>> own = List.of(Tempo.callable(LOAD, () -> 1), Tempo.callable(LOAD, () -> 2));
@@ -387,7 +321,7 @@ class TaskTest {
         ExecutorService pool = worker("worker-1");
         ExecutorService match = Tempo.executor(pool, MATCH);
         try {
-            Trace t = Tempo.trace(SEARCH, opts().cpu(false)).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts().cpu(false));
             IllegalStateException boom = new IllegalStateException("boom");
             List<Callable<Integer>> three = List.of(() -> 1, () -> {
                 throw boom;
@@ -444,7 +378,7 @@ class TaskTest {
                 }
             });
             assertTrue(busy.await(10, TimeUnit.SECONDS));
-            Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts());
             AtomicInteger ran = new AtomicInteger();
             CallableTask<Integer> own = Tempo.callable(LOAD, ran::incrementAndGet);
             Callable<Integer> plain = ran::incrementAndGet;
@@ -481,7 +415,7 @@ class TaskTest {
                 }
             });
             assertTrue(busy.await(10, TimeUnit.SECONDS));
-            Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts());
             AtomicInteger ran = new AtomicInteger();
             CallableTask<Integer> late = Tempo.callable(LOAD, ran::incrementAndGet);
             Callable<Integer> plain = ran::incrementAndGet;
@@ -522,7 +456,7 @@ class TaskTest {
                 }
             });
             assertTrue(busy.await(10, TimeUnit.SECONDS));
-            Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts());
             Callable<Integer> one = () -> 1, two = () -> 2;
             for (Future<Integer> f : match.invokeAll(List.of(one, two), 0, TimeUnit.NANOSECONDS))
                 assertTrue(f.isCancelled());
@@ -543,7 +477,7 @@ class TaskTest {
 
     @Test
     void timingsHaveANameAndAStart() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts());
+        Trace t = Tempo.trace(SEARCH, opts().budget(2)); // the load and the match
         clock.add(5);
         Span s = Tempo.span(LOAD);
         clock.add(2);
@@ -558,13 +492,13 @@ class TaskTest {
         assertEquals(7, k.startNanos());
         assertEquals(3, k.waitNanos());
         assertEquals(3, k.elapsedNanos()); // a task's own time is its queue wait
-        Span step = Tempo.step(DECODE);     // undrawn: kept while open
+        Span folded = Tempo.span(DECODE);   // past the budget: kept while open
         clock.add(1);
-        assertEquals(DECODE, step.name());
-        assertEquals(10, step.startNanos());
-        step.close();
-        assertEquals(1, step.elapsedNanos());
-        assertEquals(0, step.startNanos());
+        assertEquals(DECODE, folded.name());
+        assertEquals(10, folded.startNanos());
+        folded.close();
+        assertEquals(1, folded.elapsedNanos());
+        assertEquals(0, folded.startNanos());
         s.close();
         assertEquals(SEARCH, t.name());
         assertEquals(0, t.startNanos());
@@ -584,7 +518,7 @@ class TaskTest {
         ExecutorService dead = Executors.newSingleThreadExecutor();
         dead.shutdown();
         ExecutorService match = Tempo.executor(dead, MATCH);
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts());
         AtomicInteger ran = new AtomicInteger();
         clock.add(2);
         assertThrows(RejectedExecutionException.class, () -> match.submit(ran::incrementAndGet));
@@ -622,7 +556,7 @@ class TaskTest {
                 }
             });
             assertTrue(busy.await(10, TimeUnit.SECONDS));
-            Trace t = Tempo.trace(SEARCH, opts().cpu(false)).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts().cpu(false));
             CompletionService<Integer> cs = new ExecutorCompletionService<>(match);
             cs.submit(() -> {
                 clock.add(3);
@@ -684,7 +618,7 @@ class TaskTest {
             }
         };
         ExecutorService match = Tempo.executor(refusing, MATCH);
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts());
         AtomicInteger ran = new AtomicInteger();
         assertThrows(RejectedExecutionException.class, () -> match.submit(ran::incrementAndGet));
         assertThrows(RejectedExecutionException.class, () -> match.invokeAny(List.of(ran::incrementAndGet)));
@@ -712,7 +646,7 @@ class TaskTest {
             ExecutorService pool = worker("worker-1");
             ExecutorService match = Tempo.executor(pool, MATCH);
             try {
-                Trace t = traced ? Tempo.trace(SEARCH, opts()).records(STEP) : null;
+                Trace t = traced ? Tempo.trace(SEARCH, opts()) : null;
                 CountDownLatch busy = new CountDownLatch(1), finish = new CountDownLatch(1);
                 AtomicInteger ran = new AtomicInteger();
                 Future<?> running = match.submit(() -> {
@@ -754,7 +688,7 @@ class TaskTest {
         ExecutorService pool = worker("worker-1");
         ExecutorService match = Tempo.executor(pool, MATCH);
         try {
-            Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+            Trace t = Tempo.trace(SEARCH, opts());
             CountDownLatch busy = new CountDownLatch(1);
             AtomicBoolean interrupted = new AtomicBoolean();
             Future<Integer> f = match.submit(() -> {
@@ -823,7 +757,7 @@ class TaskTest {
     /** A null pool throws, in strict mode or not: the one exception to healing misuse. A null body is misuse, healed. */
     @Test
     void aNullPoolThrowsAndANullBodyIsMisuseAndHealed() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+        Trace t = Tempo.trace(SEARCH, opts());
         assertThrows(NullPointerException.class, () -> Tempo.executor(null, MATCH));
         assertThrows(NullPointerException.class, () -> Tempo.executor(null, "match"));
         assertEquals(0, t.misuses());
