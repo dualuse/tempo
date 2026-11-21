@@ -3479,11 +3479,6 @@ public final class Tempo {
         static final char[] DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz".toCharArray();
         static final char[] HEX = "0123456789ABCDEF".toCharArray(); // upper case, as percent-encoding has it
 
-        /** Whether a value is short enough. */
-        interface Fit {
-            boolean fits(CharSequence value);
-        }
-
         private final Snapshot snap;
         private final int[] nameIndex; // by name id: wire index + 1; -1 for an attribute key not numbered yet
         private final int[] laneIndex; // by lane id: wire thread index + 1, 0 for a lane no record uses
@@ -3511,7 +3506,7 @@ public final class Tempo {
         static String of(Snapshot s, int maxBytes) {
             StringBuilder b = borrow(maxBytes);
             try {
-                return value(s, b, v -> v.length() <= maxBytes, maxBytes >= MIN_BYTES);
+                return value(s, b, maxBytes);
             } finally {
                 giveBack(b);
             }
@@ -3529,13 +3524,13 @@ public final class Tempo {
             if (b.capacity() <= KEEP) SLOT.get().text = b;
         }
 
-        /** The whole value if {@code fit} takes it; else, with {@code ladder}, the first step it takes; else the fallback. */
-        private static String value(Snapshot s, StringBuilder b, Fit fit, boolean ladder) {
+        /** The whole value if it fits; else, from {@link #MIN_BYTES}, the first step of the ladder that fits; else the fallback. */
+        private static String value(Snapshot s, StringBuilder b, int maxBytes) {
             Header h = new Header(s);
             if (!h.write(b)) return "";
-            if (fit.fits(b)) return b.toString();
-            if (ladder) {
-                String v = new Ladder(b.toString()).run(fit, b);
+            if (b.length() <= maxBytes) return b.toString();
+            if (maxBytes >= MIN_BYTES) {
+                String v = new Ladder(b.toString()).run(maxBytes, b);
                 if (v != null) return v;
             }
             b.setLength(0);
@@ -3872,8 +3867,9 @@ public final class Tempo {
      * <li>drop depth 2: the root and its children remain.</li>
      * </ol>
      * The tables shrink to what the remaining records use. A record left out counts as dropped, an
-     * aggregate by its count, which then no longer counts as folded. It reads only values its own encoder
-     * wrote, so it checks nothing.
+     * aggregate by its count, which then no longer counts as folded. A step with too many records left to
+     * fit is not written, so a large value is written only near its last steps. It reads only values its
+     * own encoder wrote, so it checks nothing.
      */
     static final class Ladder {
         private static final int F = 1, P = 64; // failed, phase
@@ -3890,7 +3886,10 @@ public final class Tempo {
         private final long[] start, dur, wait, waitMax, cpu, count, min, max, extent, maxAt;
         private int[] attrKey = new int[16], valueFrom = new int[16], valueTo = new int[16];
         private final boolean[] removed;
-        private boolean attributes = true;
+        private final int[] kept; // the records not removed as of the last compact(), in order: keptCount of them
+        private int keptCount, alive; // alive: the records not removed
+        private boolean attributes = true, prune = true;
+        private List<String> tried; // tests: every value written
         private final int[] nameNew, nameOrder, threadNew, threadAt = new int[Header.MAX_DEPTH + 1];
         private final long[] cur = new long[Header.MAX_DEPTH + 2];
 
@@ -3987,6 +3986,16 @@ public final class Tempo {
                 }
                 attrTo[i] = attrs;
             }
+            kept = new int[n];
+            for (int i = 0; i < n; i++) kept[i] = i;
+            keptCount = alive = n;
+        }
+
+        /** Tests: writes every step, also those too long to fit, and adds each value written to {@code tried} (if not null). */
+        Ladder unpruned(List<String> tried) {
+            prune = false;
+            this.tried = tried;
+            return this;
         }
 
         private boolean at(char c) {
@@ -4002,20 +4011,27 @@ public final class Tempo {
             return v;
         }
 
-        /** The first step whose value {@code fit} takes, written into {@code b}; null if none does. */
-        String run(Header.Fit fit, StringBuilder b) {
-            for (int[] g : groups()) if (fold(g) && fits(fit, b)) return b.toString();
-            for (int d; (d = deepest()) >= 3; ) if (drop(d) && fits(fit, b)) return b.toString();
+        /** The first step whose value is at most {@code maxBytes} long, written into {@code b}; null if none is. */
+        String run(int maxBytes, StringBuilder b) {
+            for (int[] g : groups()) if (fold(g) && fits(maxBytes, b)) return b.toString();
+            for (int d; (d = deepest()) >= 3; ) if (drop(d) && fits(maxBytes, b)) return b.toString();
             if (attrs > 0) {
                 attributes = false;
-                if (fits(fit, b)) return b.toString();
+                if (fits(maxBytes, b)) return b.toString();
             }
-            return drop(2) && fits(fit, b) ? b.toString() : null;
+            return drop(2) && fits(maxBytes, b) ? b.toString() : null;
         }
 
-        private boolean fits(Header.Fit fit, StringBuilder b) {
+        /**
+         * Whether the step fits, written into {@code b} unless it cannot: a record takes at least 6 bytes and
+         * a '/' before the next, the fields around the records at least 15, so a value of {@code alive}
+         * records is longer than {@code 7 * alive + 13} and is not written.
+         */
+        private boolean fits(int maxBytes, StringBuilder b) {
+            if (prune && 7L * alive + 13 > maxBytes) return false;
             write(b);
-            return fit.fits(b);
+            if (tried != null) tried.add(b.toString());
+            return b.length() <= maxBytes;
         }
 
         private boolean waits(int r) {
@@ -4090,7 +4106,10 @@ public final class Tempo {
                 fl &= flags[r];
                 if (!agg) folded++;
                 for (int i = r + 1; i < n && depth[i] > depth[r]; i++) if (!removed[i]) remove(i);
-                if (r != t) removed[r] = true;
+                if (r != t) {
+                    removed[r] = true;
+                    alive--;
+                }
             }
             count[t] = c;
             dur[t] = sum;
@@ -4112,20 +4131,30 @@ public final class Tempo {
         /** Leaves record {@code i} out: dropped, an aggregate by its count, which is no longer folded. */
         private void remove(int i) {
             removed[i] = true;
+            alive--;
             dropped += count[i] > 0 ? count[i] : 1;
             if (count[i] > 0) folded = Math.max(0, folded - count[i]);
         }
 
+        /** Leaves the records removed since the last call out of {@code kept}. */
+        private void compact() {
+            int m = 0;
+            for (int k = 0; k < keptCount; k++) if (!removed[kept[k]]) kept[m++] = kept[k];
+            keptCount = m;
+        }
+
         private int deepest() {
+            compact();
             int d = 0;
-            for (int i = 0; i < n; i++) if (!removed[i]) d = Math.max(d, depth[i]);
+            for (int k = 0; k < keptCount; k++) d = Math.max(d, depth[kept[k]]);
             return d;
         }
 
         /** Leaves out the records at depth {@code d}, which have no children; whether there were any. */
         private boolean drop(int d) {
             boolean any = false;
-            for (int i = 0; i < n; i++) {
+            for (int k = 0; k < keptCount; k++) {
+                int i = kept[k];
                 if (removed[i] || depth[i] != d) continue;
                 remove(i);
                 any = true;
@@ -4135,16 +4164,18 @@ public final class Tempo {
 
         /** Writes the remaining records in canonical form, the tables reduced to what they use. */
         private void write(StringBuilder b) {
+            compact();
             Arrays.fill(nameNew, -1);
             Arrays.fill(threadNew, -1);
             int nNames = 0, records = 0;
-            for (int i = 0; i < n; i++) {
-                if (removed[i]) continue;
+            for (int k = 0; k < keptCount; k++) {
+                int i = kept[k];
                 if (nameNew[name[i]] < 0) nameOrder[nameNew[name[i]] = nNames++] = name[i];
                 if (thread[i] >= 0) threadNew[thread[i]] = 0;
             }
-            for (int i = 0; i < n && attributes; i++) {
-                for (int a = attrFrom[i]; a < attrTo[i] && !removed[i]; a++) {
+            for (int k = 0; k < keptCount && attributes; k++) {
+                int i = kept[k];
+                for (int a = attrFrom[i]; a < attrTo[i]; a++) {
                     if (nameNew[attrKey[a]] < 0) nameOrder[nameNew[attrKey[a]] = nNames++] = attrKey[a];
                 }
             }
@@ -4170,8 +4201,8 @@ public final class Tempo {
             b.append(";N=");
             for (int k = 0; k < nNames; k++) (k > 0 ? b.append(':') : b).append(names[nameOrder[k]]);
             b.append(";S=");
-            for (int i = 0; i < n; i++) {
-                if (removed[i]) continue;
+            for (int k = 0; k < keptCount; k++) {
+                int i = kept[k];
                 int d = depth[i];
                 if (records++ > 0) b.append('/');
                 long delta = start[i] - (d == 0 ? 0 : cur[d]);

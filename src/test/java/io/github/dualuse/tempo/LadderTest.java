@@ -18,6 +18,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.SplittableRandom;
+import java.util.concurrent.FutureTask;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -112,8 +113,70 @@ class LadderTest {
     /** Every value the ladder tries for {@code snap}, in order. */
     static List<String> steps(Snapshot snap) {
         List<String> tried = new ArrayList<>();
-        new Tempo.Ladder(snap.toHeader(Integer.MAX_VALUE)).run(v -> !tried.add(v.toString()), new StringBuilder());
+        new Tempo.Ladder(snap.toHeader(Integer.MAX_VALUE)).unpruned(tried).run(-1, new StringBuilder());
         return tried;
+    }
+
+    /**
+     * The ladder does not write a step with too many records left to fit; that changes nothing. For random
+     * recordings, small ones and wide ones of hundreds of records, and limits from 256 bytes, it takes the
+     * same step (or none) as when it writes every step.
+     */
+    @Test
+    void skippingStepsThatCannotFitChangesNothing() throws Exception {
+        SplittableRandom rnd = new SplittableRandom(20261121);
+        int wide = 0;
+        for (int round = 0; round < 80; round++) {
+            Snapshot snap = round % 2 == 0 ? HeaderTest.randomSnapshot(rnd, round, new HashSet<>()) : wideSnapshot(rnd);
+            String full = snap.toHeader(Integer.MAX_VALUE);
+            if (full.chars().filter(c -> c == '/').count() >= 300) wide++;
+            for (int limit : rnd.ints(24, 256, Math.max(257, full.length())).toArray()) {
+                String pruned = new Tempo.Ladder(full).run(limit, new StringBuilder());
+                String every = new Tempo.Ladder(full).unpruned(null).run(limit, new StringBuilder());
+                assertEquals(every, pruned, () -> limit + ": " + full);
+                if (pruned != null && limit < full.length()) assertEquals(pruned, snap.toHeader(limit));
+            }
+        }
+        assertTrue(wide >= 30, "wide recordings: " + wide);
+    }
+
+    /**
+     * A recording of a few hundred to a few thousand nested spans of few names, some with attributes, on a
+     * thread of its own, so that no test thread keeps the lane's arrays.
+     */
+    static Snapshot wideSnapshot(SplittableRandom rnd) throws Exception {
+        FutureTask<Snapshot> f = new FutureTask<>(() -> recordWide(rnd));
+        new Thread(f, "wide").start();
+        return f.get();
+    }
+
+    private static Snapshot recordWide(SplittableRandom rnd) {
+        Name[] names = {PARSE, LAYOUT, MEASURE, FLOW, LINE, GLYPH, TILE};
+        TempoTest.Clock clock = new TempoTest.Clock();
+        Trace t = Tempo.trace(RENDER, new Tempo.Options().clock(clock).headerBytes(1 << 20));
+        List<Span> stack = new ArrayList<>();
+        stack.add(t);
+        for (int i = 0, steps = rnd.nextInt(600, 3000); i < steps; i++) {
+            clock.add(rnd.nextInt(4) == 0 ? 0 : rnd.nextInt(1, 3000));
+            Span top = stack.get(stack.size() - 1);
+            int op = rnd.nextInt(10);
+            if (op < 4 && stack.size() < 9) {
+                stack.add(top.span(names[rnd.nextInt(names.length)]));
+            } else if (op < 8 && stack.size() > 1) {
+                stack.remove(stack.size() - 1);
+                (rnd.nextInt(8) == 0 ? top.fail() : top).close();
+            } else if (op == 8) {
+                top.set(rnd.nextBoolean() ? BYTES : CHARS, rnd.nextInt(100_000));
+            } else {
+                top.span(names[rnd.nextInt(names.length)]).close();
+            }
+        }
+        for (int i = stack.size() - 1; i > 0; i--) stack.get(i).close();
+        clock.add(10);
+        t.close();
+        Snapshot snap = t.snapshot();
+        t.release();
+        return snap;
     }
 
     static final String BASE = Tempo.Link.DEFAULT_LINK_BASE;
