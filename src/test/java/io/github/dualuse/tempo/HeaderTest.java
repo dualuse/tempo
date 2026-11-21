@@ -398,8 +398,8 @@ class HeaderTest {
     static final long[] LONGS = {0, -1, 42, 9007199254740991L, Long.MAX_VALUE, Long.MIN_VALUE};
 
     /**
-     * Random recordings on four threads (spans, detail and deep spans over a small budget, phases, laps,
-     * times given by hand, unnamed spans, attributes, flags, CPU, handoffs begun elsewhere, inline,
+     * Random recordings on four threads (spans, detail and deep spans over a small budget, phases,
+     * unnamed spans, attributes, flags, CPU, handoffs begun elsewhere, inline,
      * cancelled or never) on a clock moving in
      * odd nanoseconds, rendered closed or while open: the decoder reads back exactly what the
      * {@link SpanView}s say, in microseconds; every limit of 256 bytes or more is kept; and every cut
@@ -436,8 +436,8 @@ class HeaderTest {
     }
 
     /**
-     * A random recording on four threads (spans, detail and deep spans over a small budget, phases, laps,
-     * times given by hand, unnamed spans, attributes, flags, CPU, handoffs begun elsewhere, inline,
+     * A random recording on four threads (spans, detail and deep spans over a small budget, phases,
+     * unnamed spans, attributes, flags, CPU, handoffs begun elsewhere, inline,
      * cancelled or never) on a clock moving in odd nanoseconds, taken closed or while open, then closed and
      * released. {@code inline} receives the handoffs ({@code lane << 32 | row}) begun as caller-runs.
      */
@@ -517,13 +517,10 @@ class HeaderTest {
                             return null;
                         case 7:
                             if (!phases) return null;
-                            switch (rnd.nextInt(7)) {
+                            switch (rnd.nextInt(3)) {
                                 case 0: h.done(); break;
                                 case 1: h.done(n); break; // names the time since the last boundary, or a mismatch
-                                case 2: h.lap(s.clock.t - rnd.nextInt(3000)); break;   // may lie before the last boundary
-                                case 3: h.start(s.clock.t - rnd.nextInt(20000)); break; // may lie before the parent
-                                case 4: h.stop(s.clock.t - rnd.nextInt(2000)); break;
-                                default: return h.span();                            // unnamed
+                                default: return h.span(); // unnamed
                             }
                             return null;
                         default:

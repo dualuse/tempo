@@ -1537,15 +1537,12 @@ public final class Tempo {
         private Trace[] outer;
         private int[] outerAt;
 
-        // Phases and hand timing of the open span at depth d, valid while bit d of timed is set: opening a
-        // span at d clears the bit, and its first phase, lap, start or stop sets the state up (the arrays
-        // come with the lane's first). times, at d * 4: MARK the last boundary, the span's start before the
-        // first one; FIRST the first boundary, while BOUNDS > 0; START the open phase's start; STOP the end
-        // that stop() gave. phaseAt, at d * 4: ROW the open phase's row (NO_PHASE: none open; ROWLESS: one
-        // without a row, of a folded or undrawn span or past the row cap), NAME its name, BOUNDS the
-        // boundaries so far, MODE: MANUAL timed by hand (a phase starts at the last boundary), STOPPED.
-        static final int NO_PHASE = -1, ROWLESS = -2, MARK = 0, FIRST = 1, START = 2, STOP = 3,
-                ROW = 0, NAME = 1, BOUNDS = 2, MODE = 3, MANUAL = 1, STOPPED = 2;
+        // Phases of the open span at depth d, valid while bit d of timed is set: opening a span at d clears
+        // the bit, and its first phase or done sets the state up (the arrays come with the lane's first).
+        // times, at d * 2: MARK the last boundary, the span's start before the first one; START the open
+        // phase's start. phaseAt, at d * 2: ROW the open phase's row (NO_PHASE: none open; ROWLESS: one
+        // without a row, of a folded or undrawn span or past the row cap), NAME its name.
+        static final int NO_PHASE = -1, ROWLESS = -2, MARK = 0, START = 1, ROW = 0, NAME = 1;
         long timed;
         private long[] times;
         private int[] phaseAt;
@@ -1940,7 +1937,6 @@ public final class Tempo {
 
         /** A span; {@code null} is misuse, recorded as {@code ?}. */
         Span openSpan(Name n, int flags) {
-            if (timed != 0 && underStop()) flags |= afterStop();
             if (n == null) {
                 n = scope.unnamed();
                 flags |= MISUSE;
@@ -1956,7 +1952,6 @@ public final class Tempo {
         /** A step: drawn when the trace records steps, against the budget; else an undrawn frame. */
         Span openStep(Name n, int flags) {
             int mode = scope.sawStep();
-            if (timed != 0 && underStop()) flags |= afterStop();
             if (n == null) {
                 n = scope.unnamed();
                 flags |= MISUSE;
@@ -1973,7 +1968,6 @@ public final class Tempo {
         Span openTick(Name n, int flags) {
             Trace sc = scope;
             if (sc.mode < Context.TICK_MODE && sc.sawStep() < Context.TICK_MODE) return NOOP;
-            if (timed != 0 && underStop()) flags |= afterStop();
             if (n == null) {
                 n = sc.unnamed();
                 flags |= MISUSE;
@@ -2363,23 +2357,12 @@ public final class Tempo {
         }
 
         /**
-         * Ends the row at depth {@code k} at {@code now}, or where {@link #stop} put its end: its open phase
-         * first, then flags and events, duration last (the commit protocol).
+         * Ends the row at depth {@code k} at {@code now}: its open phase first, then flags and events,
+         * duration last (the commit protocol).
          */
         private boolean end(int k, long now, boolean heal) {
             Span h = handles[k];
-            if ((timed >>> k & 1) != 0) {
-                if ((phaseAt[k << 2 | MODE] & STOPPED) != 0) {
-                    now = times[k << 2 | STOP];
-                    // a child open at the stop or opened after it (misuse, counted then) ends inside the span
-                    long last = h.row == FRAME ? Long.MIN_VALUE : lastChild(h.row);
-                    if (last > now) {
-                        now = last;
-                        flagRow(k);
-                    }
-                }
-                if (phaseAt[k << 2 | ROW] != NO_PHASE) endPhase(k, now, 0);
-            }
+            if ((timed >>> k & 1) != 0 && phaseAt[k << 1 | ROW] != NO_PHASE) endPhase(k, now, 0);
             if (h.row == FRAME) {
                 long start = h.time, dur = Math.max(0, now - start), cpu = cpuSince(k);
                 if (h.agg >= 0) aggs.add(h.agg, start - h.wait, dur, h.wait, cpu, h.flags, h.folded);
@@ -2411,23 +2394,21 @@ public final class Tempo {
             }
         }
 
-        // ---- phases and hand timing (owner thread, the span at depth d is open) ----
+        // ---- phases (owner thread, the span at depth d is open) ----
         //
         // A phase is a section of its span's timeline, a row under the span that is never on the stack: the
         // span's children stay its children and may cross phase boundaries. The boundaries of a span only
-        // move forward: its start, then each phase start and end, lap and named stretch, up to its stop.
+        // move forward: its start, then each phase start and end and named stretch.
 
         /** Sets up the phase state of the span at depth {@code d}, unless it has one already. */
         private void timing(int d) {
             if ((timed >>> d & 1) != 0) return;
             if (times == null) {
-                times = new long[4 * MAX_DEPTH];
-                phaseAt = new int[4 * MAX_DEPTH];
+                times = new long[2 * MAX_DEPTH];
+                phaseAt = new int[2 * MAX_DEPTH];
             }
-            times[d << 2 | MARK] = startAt(d);
-            phaseAt[d << 2 | BOUNDS] = 0;
-            phaseAt[d << 2 | ROW] = NO_PHASE;
-            phaseAt[d << 2 | MODE] = 0;
+            times[d << 1 | MARK] = startAt(d);
+            phaseAt[d << 1 | ROW] = NO_PHASE;
             timed |= 1L << d;
         }
 
@@ -2437,48 +2418,30 @@ public final class Tempo {
             return h.row == FRAME ? h.time : rows[h.row >>> CHUNK_BITS].start[h.row & MASK];
         }
 
-        /** Whether the span at depth {@code d} was stopped; misuse {@code what} if so, for a call that must come before. */
-        private boolean stoppedAlready(int d, String what) {
-            if ((phaseAt[d << 2 | MODE] & STOPPED) == 0) return false;
-            scopeOf(d).misuse(what);
-            return true;
-        }
-
-        /** A boundary of the span at depth {@code d} at {@code at}. */
-        private void boundary(int d, long at) {
-            if (phaseAt[d << 2 | BOUNDS]++ == 0) times[d << 2 | FIRST] = at;
-            times[d << 2 | MARK] = at;
-        }
-
-        /**
-         * Starts phase {@code n} of the span at depth {@code d}, ending the open one at the same instant: now,
-         * or for a span timed by hand with none open, its last boundary.
-         */
+        /** Starts phase {@code n} of the span at depth {@code d} now, ending the open one at the same instant. */
         Phase phase(int d, Name n, int flags) {
             timing(d);
-            if (stoppedAlready(d, "phase() after stop")) return Phase.NOOP;
-            boolean open = phaseAt[d << 2 | ROW] != NO_PHASE;
-            long at = open || (phaseAt[d << 2 | MODE] & MANUAL) == 0 ? ctx.now() : times[d << 2 | MARK];
-            if (open) endPhase(d, at, 0);
+            long at = ctx.now();
+            if (phaseAt[d << 1 | ROW] != NO_PHASE) endPhase(d, at, 0);
             Phase p = startPhase(d, n, flags, at);
             publish();
             return p;
         }
 
         private Phase startPhase(int d, Name n, int flags, long at) {
-            boundary(d, at);
-            phaseAt[d << 2 | NAME] = n.id;
-            times[d << 2 | START] = at;
+            times[d << 1 | MARK] = at;
+            phaseAt[d << 1 | NAME] = n.id;
+            times[d << 1 | START] = at;
             Span h = handles[d];
             int r = h.row == FRAME ? -1 : row(n, flags | PHASE, h.row);
             if (r < 0) {
-                phaseAt[d << 2 | ROW] = ROWLESS;
+                phaseAt[d << 1 | ROW] = ROWLESS;
                 return rowless(d);
             }
             Rows c = rows[r >>> CHUNK_BITS];
             c.start[r & MASK] = at;
             DUR.setOpaque(c.dur, r & MASK, OPEN);
-            phaseAt[d << 2 | ROW] = r;
+            phaseAt[d << 1 | ROW] = r;
             return issuePhase(d, r);
         }
 
@@ -2489,16 +2452,16 @@ public final class Tempo {
          * like a span there.
          */
         private void endPhase(int d, long at, int flags) {
-            int r = phaseAt[d << 2 | ROW];
-            long dur = Math.max(0, at - times[d << 2 | START]);
-            phaseAt[d << 2 | ROW] = NO_PHASE;
-            boundary(d, at);
+            int r = phaseAt[d << 1 | ROW];
+            long dur = Math.max(0, at - times[d << 1 | START]);
+            phaseAt[d << 1 | ROW] = NO_PHASE;
+            times[d << 1 | MARK] = at;
             if (r >= 0) {
                 Rows c = rows[r >>> CHUNK_BITS];
                 c.flags[r & MASK] |= flags;
                 DUR.setOpaque(c.dur, r & MASK, dur);
             } else if (handles[d].row == FRAME) {
-                hidden(d, phaseAt[d << 2 | NAME], times[d << 2 | START], dur);
+                hidden(d, phaseAt[d << 1 | NAME], times[d << 1 | START], dur);
             }
         }
 
@@ -2537,172 +2500,23 @@ public final class Tempo {
         void done(int d, Name n, int flags) {
             if (n == null && (timed >>> d & 1) == 0) return; // nothing open, nothing to name
             timing(d);
-            if (stoppedAlready(d, "done() after stop")) return;
             long now = ctx.now();
-            if (phaseAt[d << 2 | ROW] != NO_PHASE) {
-                boolean mismatch = n != null && (flags & MISUSE) == 0 && n.id != phaseAt[d << 2 | NAME];
+            if (phaseAt[d << 1 | ROW] != NO_PHASE) {
+                boolean mismatch = n != null && (flags & MISUSE) == 0 && n.id != phaseAt[d << 1 | NAME];
                 if (mismatch) {
                     Trace sc = scopeOf(d);
-                    sc.misuse(sc.misuseThrows() ? "done(" + n + ") while phase " + Name.byId(phaseAt[d << 2 | NAME]) + " is open" : null);
+                    sc.misuse(sc.misuseThrows() ? "done(" + n + ") while phase " + Name.byId(phaseAt[d << 1 | NAME]) + " is open" : null);
                 }
                 endPhase(d, now, mismatch ? MISUSE : 0);
             } else if (n != null) {
-                long from = times[d << 2 | MARK], dur = Math.max(0, now - from);
-                boundary(d, from); // a no-op but for the count and the first boundary: times[MARK] holds from
-                boundary(d, now);
+                long from = times[d << 1 | MARK], dur = Math.max(0, now - from);
+                times[d << 1 | MARK] = now;
                 Span h = handles[d];
                 int r = h.row == FRAME ? -1 : row(n, flags | PHASE | RETRO, h.row);
                 if (r >= 0) closed(r, from, dur);
                 else if (h.row == FRAME) hidden(d, n.id, from, dur);
             }
             publish();
-        }
-
-        /** Ends the open phase of the span at depth {@code d} at clock reading {@code t}: a boundary there. */
-        void lap(int d, long t) {
-            timing(d);
-            if (stoppedAlready(d, "lap(nanos) after stop")) return;
-            long now = ctx.now(), want = relative(t), at = clamp(want, times[d << 2 | MARK], now);
-            phaseAt[d << 2 | MODE] |= MANUAL;
-            boolean clamped = at != want;
-            if (phaseAt[d << 2 | ROW] != NO_PHASE) endPhase(d, at, clamped ? MISUSE : 0);
-            else boundary(d, at);
-            if (clamped) flagRow(d);
-            publish();
-            if (clamped) scopeOf(d).misuse("lap(nanos) before the last boundary or after now");
-        }
-
-        /**
-         * Moves the start of the span at depth {@code d} to clock reading {@code t}, within its parent's window
-         * (from the parent's start to now), before its first boundary and its children; while that boundary
-         * is the start of its open first phase, the phase moves with it. The trace's root (its zero point)
-         * and a task (where its queue wait ends) keep their start.
-         */
-        void start(int d, long t) {
-            timing(d);
-            if (stoppedAlready(d, "start(nanos) after stop")) return;
-            Span h = handles[d];
-            long now = ctx.now(), want = relative(t), lo, hi = now;
-            boolean task = h.row != FRAME ? (rows[h.row >>> CHUNK_BITS].flags[h.row & MASK] & TASK) != 0
-                    : h.agg >= 0 && aggs.keys[h.agg * Aggs.KEY + Aggs.KIND] == Aggs.RAN;
-            if (task || d == 0) lo = hi = startAt(d);
-            else lo = d > 0 ? startAt(d - 1) : Long.MIN_VALUE;
-            int b = phaseAt[d << 2 | BOUNDS];
-            boolean fresh = b == 0 || b == 1 && phaseAt[d << 2 | ROW] != NO_PHASE;
-            if (!fresh) hi = Math.min(hi, times[d << 2 | FIRST]);
-            if (h.row != FRAME) hi = Math.min(hi, firstChild(d, h.row));
-            long at = lo <= hi ? clamp(want, lo, hi) : startAt(d); // no room (a folded parent moved by hand): it stays
-            if (h.row == FRAME) h.time = at;
-            else rows[h.row >>> CHUNK_BITS].start[h.row & MASK] = at;
-            if (b == 0) {
-                times[d << 2 | MARK] = at;
-            } else if (fresh) {
-                times[d << 2 | START] = times[d << 2 | FIRST] = times[d << 2 | MARK] = at;
-                int r = phaseAt[d << 2 | ROW];
-                if (r >= 0) rows[r >>> CHUNK_BITS].start[r & MASK] = at;
-            }
-            phaseAt[d << 2 | MODE] |= MANUAL;
-            boolean clamped = at != want;
-            if (clamped) flagRow(d);
-            publish();
-            if (clamped) scopeOf(d).misuse("start(nanos) outside the parent's time window");
-        }
-
-        /**
-         * Ends the span at depth {@code d} at clock reading {@code t}, its open phase with it; it stays on the
-         * stack until it closes. Within its last boundary, the end of its last child, and now. A child still
-         * open ends no earlier than now: the stop is now, and misuse.
-         */
-        void stop(int d, long t) {
-            timing(d);
-            if (stoppedAlready(d, "stop(nanos) after stop")) return;
-            int r = handles[d].row;
-            boolean open = depth - 1 > d;
-            long now = ctx.now(), want = relative(t), lo = open ? now : times[d << 2 | MARK];
-            if (r != FRAME && !open) lo = Math.max(lo, lastChild(r));
-            long at = clamp(want, lo, now);
-            boolean clamped = open || at != want;
-            if (phaseAt[d << 2 | ROW] != NO_PHASE) endPhase(d, at, clamped ? MISUSE : 0);
-            else boundary(d, at);
-            times[d << 2 | STOP] = at;
-            phaseAt[d << 2 | MODE] |= STOPPED | MANUAL;
-            if (clamped) flagRow(d);
-            publish();
-            if (open) scopeOf(d).misuse("stop(nanos) while a child span is open");
-            else if (clamped) scopeOf(d).misuse("stop(nanos) before the last boundary or a child's end, or after now");
-        }
-
-        /**
-         * The latest end of what ended under row {@code r}: its child rows (not its phases, nor the records
-         * of tasks submitted from it, which run elsewhere) and the folded spans anchored at it. {@link
-         * Long#MIN_VALUE} for none.
-         */
-        private long lastChild(int r) {
-            long max = Long.MIN_VALUE;
-            for (int x = r + 1; x < rowCount; x++) {
-                Rows c = rows[x >>> CHUNK_BITS];
-                int i = x & MASK;
-                long dur = c.dur[i];
-                if (c.parent[i] == r && (c.flags[i] & (PHASE | HANDOFF)) == 0 && dur != OPEN) max = Math.max(max, c.start[i] + dur);
-            }
-            Aggs a = aggs;
-            for (int e = 0, n = a == null ? 0 : a.size(); e < n; e++) {
-                int k = e * Aggs.KEY, b = e * Aggs.CELLS;
-                if (a.keys[k] == r && a.keys[k + Aggs.KIND] == Aggs.SPANS && a.cells[b + Aggs.COUNT] > 0) {
-                    max = Math.max(max, a.cells[b + Aggs.LAST]);
-                }
-            }
-            return max;
-        }
-
-        /** Whether the innermost open span was stopped by hand ({@link #stop}): a child opened now is misuse. */
-        private boolean underStop() {
-            int d = depth - 1;
-            return (timed >>> d & 1) != 0 && (phaseAt[d << 2 | MODE] & STOPPED) != 0;
-        }
-
-        /** Counts a child opened under a stopped span (strict mode throws first); its row is flagged. */
-        private int afterStop() {
-            scope.misuse("span opened under a span stopped by hand");
-            return MISUSE;
-        }
-
-        /**
-         * The earliest start of what is drawn under row {@code r}, open at depth {@code d}, its phases aside:
-         * child rows, which come after it, folded spans open above it, and the aggregates anchored at it
-         * (a folded handoff by its submit).
-         */
-        private long firstChild(int d, int r) {
-            long min = Long.MAX_VALUE;
-            for (int x = r + 1; x < rowCount; x++) {
-                Rows c = rows[x >>> CHUNK_BITS];
-                int i = x & MASK;
-                if (c.parent[i] == r && (c.flags[i] & PHASE) == 0) min = Math.min(min, c.start[i]);
-            }
-            for (int k = d + 1; k < depth; k++) if (handles[k].row == FRAME) min = Math.min(min, handles[k].time);
-            Aggs a = aggs;
-            for (int e = 0, n = a == null ? 0 : a.size(); e < n; e++) {
-                int k = e * Aggs.KEY, b = e * Aggs.CELLS;
-                if (a.keys[k] != r || a.keys[k + Aggs.KIND] > Aggs.TASKS) continue;
-                min = Math.min(min, Math.min(a.cells[b + Aggs.FIRST], a.cells[b + Aggs.SUBMIT_FIRST]));
-            }
-            return min;
-        }
-
-        /** A clock reading as a time of this lane's trace; past the range of a long, the nearest end of it. */
-        private long relative(long t) {
-            long e = ctx.epoch, r = t - e;
-            return ((t ^ e) & (t ^ r)) < 0 ? t < e ? Long.MIN_VALUE : Long.MAX_VALUE : r;
-        }
-
-        private static long clamp(long t, long lo, long hi) {
-            return t < lo ? lo : t > hi ? Math.max(lo, hi) : t;
-        }
-
-        /** Flags the row of the span at depth {@code d} as misused, if it has one. */
-        private void flagRow(int d) {
-            int r = handles[d].row;
-            if (r != FRAME) rows[r >>> CHUNK_BITS].flags[r & MASK] |= MISUSE;
         }
 
         /** A handle of its own for phase row {@code r} of the span at depth {@code d}: pooled, or new in strict mode. */
@@ -3442,7 +3256,7 @@ public final class Tempo {
 
         /**
          * Child lists in start order. Rows are mostly added in that order; one that starts before siblings
-         * added earlier (a phase named after the fact, a span started by hand) goes before them, a phase
+         * added earlier (a phase named after the fact) goes before them, a phase
          * named after the fact also before those that started with it. Aggregates join their parent's list
          * in start order.
          */
@@ -6003,9 +5817,7 @@ public final class Tempo {
         /**
          * Starts a phase of this span: a labelled section of its timeline, not a parent of anything. It ends
          * the open phase at the same instant, so two phases in a row share one clock read; otherwise it
-         * starts now, and the time since the last boundary stays unphased. On a span timed by hand ({@link
-         * #start}, {@link #lap(long)}, {@link #stop}) with no phase open, it starts at the last boundary.
-         * The span's children stay its children and may cross phase boundaries. A phase counts towards the
+         * starts now, and the time since the last boundary stays unphased. The span's children stay its children and may cross phase boundaries. A phase counts towards the
          * totals of its name, also on a folded or undrawn span, which draws none.
          */
         public Phase phase(Name name) {
@@ -6066,42 +5878,6 @@ public final class Tempo {
         /** Like {@link #done(String)}. */
         public Span lap(String name) {
             return done(name);
-        }
-
-        /**
-         * Ends the open phase at {@code nanos}, a reading of the trace's clock ({@code System.nanoTime()}
-         * or {@link Options#clock}): a boundary there, also with no phase open. It must lie between the last
-         * boundary and now; outside it is clamped, the span flagged and the misuse counted (strict mode
-         * throws). Returns this span.
-         */
-        public Span lap(long nanos) {
-            if (live()) lane.lap(depth, nanos);
-            return this;
-        }
-
-        /**
-         * Starts this span at {@code nanos}, a reading of the trace's clock, instead of when it opened: for
-         * work timed elsewhere, as in {@code parent.span("x").phase("a").start(t0).lap(t1).phase("b")
-         * .stop(t2).close()}. While the span's only boundary is the start of its open first phase, that phase
-         * starts there too. The time must lie within the parent's window (from the parent's start to now)
-         * and before the span's first boundary; outside it is clamped, the span flagged and the misuse
-         * counted (strict mode throws). A trace's root, which starts at the trace's zero point, and a task,
-         * which starts where its queue wait ends, do not move. Returns this span.
-         */
-        public Span start(long nanos) {
-            if (live()) lane.start(depth, nanos);
-            return this;
-        }
-
-        /**
-         * Ends this span at {@code nanos}, a reading of the trace's clock, and its open phase with it. The
-         * span stays the thread's innermost until {@link #close()}, which then keeps this end. The time must
-         * lie between the last boundary and now; outside it is clamped, the span flagged and the misuse
-         * counted (strict mode throws). Phases, laps and a second stop after it are misuse. Returns this span.
-         */
-        public Span stop(long nanos) {
-            if (live()) lane.stop(depth, nanos);
-            return this;
         }
 
         /**
@@ -6249,8 +6025,7 @@ public final class Tempo {
         }
 
         /**
-         * The span's start, in nanoseconds from the trace's start: where it opened, or {@link #start(long)}
-         * put it. 0 on {@link Tempo#NOOP}, outside a trace, once released, and on a folded or undrawn span
+         * The span's start, in nanoseconds from the trace's start: where it opened. 0 on {@link Tempo#NOOP}, outside a trace, once released, and on a folded or undrawn span
          * once it closed. Any thread, best effort off the owner.
          */
         @Override
@@ -6304,9 +6079,9 @@ public final class Tempo {
     /**
      * A labelled section of a span's timeline, from {@link Span#phase}: it ends at the span's next phase,
      * at {@link #done()} or {@link #lap()}, or when the span ends. It opens nothing; {@link #phase}, {@link
-     * #done()}, {@link #lap()} and the hand-timing calls on it continue its span's sequence, and {@link
-     * #done()} returns the span. {@link #set}, {@link #fail()} and {@link #label} apply to the phase itself,
-     * also after it ended, until the trace is released.
+     * #done()} and {@link #lap()} on it continue its span's sequence, and {@link #done()} returns the span.
+     * {@link #set}, {@link #fail()} and {@link #label} apply to the phase itself, also after it ended, until
+     * the trace is released.
      *
      * <p>Like a span's, a recorded phase's handle is its own for the whole trace and pooled by the thread
      * once the trace is released; a call through it then is ignored and counted as misuse ({@link
@@ -6482,22 +6257,6 @@ public final class Tempo {
             return span().done(name);
         }
 
-        /** Ends the span's open phase at {@code nanos}: {@link Span#lap(long)}. Returns the span. */
-        public Span lap(long nanos) {
-            return span().lap(nanos);
-        }
-
-        /** Starts the span at {@code nanos}, this phase with it while it is the first: {@link Span#start(long)}. Returns this phase. */
-        public Phase start(long nanos) {
-            span().start(nanos);
-            return this;
-        }
-
-        /** Ends the span, and this phase if open, at {@code nanos}: {@link Span#stop(long)}. Returns the span. */
-        public Span stop(long nanos) {
-            return span().stop(nanos);
-        }
-
         /**
          * Running time while open, the duration once ended; 0 for a phase without a row and after release.
          * Any thread, best effort off the owner.
@@ -6644,8 +6403,7 @@ public final class Tempo {
         public boolean healed() { return (flags & HEALED) != 0; }
 
         /**
-         * Recorded through a misused call, e.g. with a null name, a {@code done} that names another phase,
-         * or a time given by hand outside its window.
+         * Recorded through a misused call, e.g. with a null name or a {@code done} that names another phase.
          */
         public boolean misuse() { return (flags & MISUSE) != 0; }
 

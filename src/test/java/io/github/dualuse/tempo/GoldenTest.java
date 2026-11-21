@@ -372,8 +372,9 @@ class GoldenTest {
     /**
      * Phases on the wire, records with {@code ^p}: label-first phases of the root, one with an attribute,
      * and a child that crosses their boundary; phases of a task on a pool thread; an unnamed span labelled
-     * only by its phases (the empty name), one of them failed; a phase named after the fact; a span timed
-     * by hand; and a phase that a {@code done} naming another one ended ({@code ^mp}).
+     * only by its phases (the empty name), one of them failed; a phase named after the fact; a span with two
+     * phases between two other phases of the root; and a phase that a {@code done} naming another one ended
+     * ({@code ^mp}).
      */
     @Test
     void phases() {
@@ -401,8 +402,10 @@ class GoldenTest {
             s.run(0, 2400, u::close);
             s.run(1, 2600, w::close);
             s.run(0, 2700, () -> root.done(verify));                    // from the last boundary, 1800
-            s.run(0, 2800, () -> root.span(replay).phase(fetch).start(s.base + 2_750_000).lap(s.base + 2_780_000)
-                    .phase(apply).stop(s.base + 2_790_000).close());
+            Span rp = s.on(0, 2750, () -> root.span(replay));
+            s.run(0, 2750, () -> rp.phase(fetch));
+            s.run(0, 2780, () -> rp.phase(apply));
+            s.run(0, 2790, rp::close);
             s.run(0, 2850, () -> root.phase(check));
             s.run(0, 2900, () -> root.done(seal));                      // another phase is open: misuse
             s.run(0, 3000, t::close);

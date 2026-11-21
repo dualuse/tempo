@@ -16,7 +16,8 @@ import java.util.Locale;
  * before it runs, {@code done(name)} names the time since the last boundary after it ran. A label
  * ({@code phase(name).label("Text")}) picks a step for the {@code Runtime} and {@code Server-Timing}
  * headers. Spans opened during a step stay children of the job. A checksum library that times itself
- * hands over its {@code System.nanoTime()} readings, and a span is timed by hand from them. The archive
+ * hands over its {@code System.nanoTime()} readings, and {@code add} puts what they measured into the
+ * job's totals. The archive
  * step is an unnamed span ({@code Tempo.span()}), labelled only by its phases. {@code printOnClose}
  * writes the old log line, {@code forEachTop} reads the picked steps back.
  *
@@ -29,8 +30,8 @@ import java.util.Locale;
  * Look for: the log line {@code import: <total>s = ...s (fetch) + ...s (Parse Rows) + ...s (store)};
  * {@code validate} on the job's bar but not in {@code Runtime} or {@code Server-Timing}, because it has
  * no label; {@code download}, {@code unpack} and the {@code write} spans as children of the job, under
- * its phases; {@code checksum} with its phases {@code read} and {@code hash}, timed from the library's
- * readings; an unnamed bar with the phases {@code compress} and {@code copy}; and {@code rows=1200} on
+ * its phases; {@code checksum}, whose {@code read} and {@code hash} times from the library's readings are
+ * in the totals only; an unnamed bar with the phases {@code compress} and {@code copy}; and {@code rows=1200} on
  * {@code store}. Or open the printed {@code Tempo-Link} in a browser.
  */
 public final class StopwatchSteps {
@@ -70,12 +71,12 @@ public final class StopwatchSteps {
             Demo.cpu(1_000);
             t.done(VALIDATE);
 
-            // The checksum library times itself and reports System.nanoTime() readings. A span timed by hand
-            // takes them as they are: it starts at the first, its phase read ends at the second, and its
-            // phase hash ends with the span at the third.
-            checksum.verify();
-            Tempo.span(CHECKSUM).phase(READ).start(checksum.started).lap(checksum.read)
-                    .phase(HASH).stop(checksum.hashed).close();
+            // The checksum library times itself and reports System.nanoTime() readings. Its span is timed as
+            // any other; what the library measured goes into the job's totals with add, drawn nowhere.
+            try (Tempo.Span c = Tempo.span(CHECKSUM)) {
+                checksum.verify();
+                c.add(READ, checksum.read - checksum.started).add(HASH, checksum.hashed - checksum.read);
+            }
 
             Tempo.Phase store = t.phase(STORE).label("store");
             long stored = 0;
@@ -112,8 +113,8 @@ public final class StopwatchSteps {
             ordered[0] &= startNanos > lastStart[0];
             lastStart[0] = startNanos;
         });
-        Demo.say(String.format(Locale.ROOT, "checksum, timed by hand from the library's readings: read %.3f ms, hash %.3f ms",
-                (checksum.read - checksum.started) / 1e6, (checksum.hashed - checksum.read) / 1e6));
+        Demo.say(String.format(Locale.ROOT, "checksum, as the library measured it (t.total): read %.3f ms, hash %.3f ms",
+                t.total(READ).sum() / 1e6, t.total(HASH).sum() / 1e6));
 
         Demo.respond(t);
 
@@ -143,21 +144,20 @@ public final class StopwatchSteps {
                 "set put rows=1200 on the store phase");
 
         int check = Demo.id(t, CHECKSUM);
-        Demo.check(Demo.count(t, v -> v.id() == check && !v.misuse()
-                        && v.durationNanos() == checksum.hashed - checksum.started) == 1,
-                "checksum lasts exactly from the library's first reading to its last, with nothing clamped");
-        Demo.check(Demo.count(t, v -> v.parent() == check && v.phase() && v.name() == READ
-                        && v.durationNanos() == checksum.read - checksum.started) == 1
-                        && Demo.count(t, v -> v.parent() == check && v.phase() && v.name() == HASH
-                        && v.durationNanos() == checksum.hashed - checksum.read) == 1,
-                "its phases read and hash split it at the library's middle reading");
+        Demo.check(Demo.count(t, v -> v.id() == check && v.parent() == 0
+                        && v.durationNanos() >= checksum.hashed - checksum.started) == 1,
+                "checksum is a child of the job and lasts at least as long as the library measured");
+        Demo.check(Demo.count(t, v -> v.name() == READ || v.name() == HASH) == 0
+                        && t.total(READ).count() == 1 && t.total(READ).sum() == checksum.read - checksum.started
+                        && t.total(HASH).count() == 1 && t.total(HASH).sum() == checksum.hashed - checksum.read,
+                "the library's read and hash times are in the totals, as it measured them, and drawn nowhere");
 
         int archive = Demo.id(t, UNNAMED);
         Demo.check(archive > 0 && Demo.count(t, v -> v.parent() == archive && v.phase()) == 2
                         && Demo.count(t, v -> v.parent() == archive && (v.name() == COMPRESS || v.name() == COPY)) == 2,
                 "the unnamed span has the empty name and two phases, compress and copy, to label it");
-        Demo.check(t.total(COMPRESS).count() == 1 && t.total(HASH).sum() == checksum.hashed - checksum.read,
-                "phases count towards the totals of their names, the hand-timed ones too");
+        Demo.check(t.total(COMPRESS).count() == 1 && t.total(STORE).count() == 1,
+                "phases count towards the totals of their names");
 
         t.release();
     }

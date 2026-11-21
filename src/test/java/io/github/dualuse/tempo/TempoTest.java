@@ -1450,19 +1450,16 @@ class TempoTest {
                 assertSame(Tempo.Phase.NOOP, s.phase(LOAD));
                 s.done();
                 s.done(LOAD);
-                s.lap(5L);
-                s.start(1L);
-                s.stop(2L);
                 p.set(BYTES, 1).fail().label("x");
             }));
-            assertEquals(9, t.misuses());
+            assertEquals(6, t.misuses());
             assertSame(Tempo.Phase.NOOP, NOOP.phase(DECODE));
             assertSame(NOOP, NOOP.phase(DECODE).set(BYTES, 1).fail().label("x").phase(LOAD).done());
-            assertSame(NOOP, NOOP.done(LOAD).lap(3L).start(1L).stop(2L).done().lap());
+            assertSame(NOOP, NOOP.done(LOAD).done().lap());
             assertEquals(0, Tempo.Phase.NOOP.elapsedNanos());
             t.close();
             assertEquals(lines("search 0+0", "  decode 0+0 phase"), tree(t));
-            assertEquals(9, t.misuses());
+            assertEquals(6, t.misuses());
         }
     }
 
@@ -1534,7 +1531,7 @@ class TempoTest {
             s.phase(RERANK).set(BYTES, 1).label("Rerank");
             s.span(LOAD).close();
             s.done(RERANK).phase(MATCH).fail();
-            s.lap(clock.t);
+            s.lap();
             s.done(JOIN);
             assertEquals(0, t.misuses());
         }
@@ -1563,196 +1560,7 @@ class TempoTest {
             root.span(LOAD).close();
             clock.add(1);
             root.done(DECODE).done(RERANK);
-            root.lap(clock.t);
         }
-    }
-
-    // ---- timing by hand --------------------------------------------------------------------------------
-
-    @Test
-    void aSpanTimedByHand() {
-        Trace t = Tempo.trace(SEARCH, strict());
-        long zero = clock.t;
-        clock.add(100);
-        t.span(LOAD).phase(DECODE).start(zero + 20).lap(zero + 50).phase(RERANK).stop(zero + 90).close();
-        clock.add(10);
-        t.close();
-        assertEquals(lines(
-                "search 0+110",
-                "  load 20+70",
-                "    decode 20+30 phase",
-                "    rerank 50+40 phase"), tree(t));
-        assertEquals(70, t.total(LOAD).sum());
-        assertEquals(30, t.total(DECODE).sum());
-        assertEquals(40, t.total(RERANK).sum());
-        assertEquals(0, t.misuses());
-    }
-
-    @Test
-    void aSpanStartedByHandBeforeItsSiblingsComesFirst() {
-        Trace t = Tempo.trace(SEARCH, strict());
-        long zero = clock.t;
-        clock.add(10);
-        t.span(MATCH).close();
-        clock.add(10);
-        Span l = t.span(LOAD).start(zero + 5); // within the root's window, before match
-        l.lap(zero + 8);                       // a boundary without a phase
-        l.phase(DECODE);                       // timed by hand: starts at that boundary
-        l.done();
-        l.close();
-        t.close();
-        assertEquals(lines(
-                "search 0+20",
-                "  load 5+15",
-                "    decode 8+12 phase",
-                "  match 10+0"), tree(t));
-        assertEquals(0, t.misuses());
-    }
-
-    @Test
-    void timesOutsideTheWindowAreClampedFlaggedAndCounted() {
-        Trace t = Tempo.trace(SEARCH, opts());
-        long zero = clock.t;
-        clock.add(100);
-        Span p = t.span(LOAD);
-        clock.add(50);
-        Span x = p.span(MATCH);
-        x.start(zero + 10);              // before its parent: at the parent's start
-        x.lap(zero + 90);                // before the last boundary: there
-        x.phase(DECODE);                 // timed by hand: starts at that boundary
-        x.stop(zero + 500);              // after now: now
-        assertEquals(3, t.misuses());
-        assertSame(Tempo.Phase.NOOP, x.phase(RERANK)); // after stop
-        x.lap(zero + 150);
-        x.stop(zero + 150);
-        x.start(zero + 100);
-        assertEquals(7, t.misuses());
-        clock.add(5);
-        x.close();                       // keeps the stopped end
-        p.close();
-        t.start(zero + 1);               // the root starts at the trace's zero point
-        assertEquals(8, t.misuses());
-        clock.add(5);
-        t.close();
-        assertEquals(lines(
-                "search 0+160 misuse",
-                "  load 100+55",
-                "    match 100+50 misuse",
-                "      decode 100+50 phase misuse"), tree(t));
-        assertEquals(50, t.total(MATCH).sum());
-    }
-
-    @Test
-    void aStopByHandStaysAfterTheChildren() {
-        Trace t = Tempo.trace(SEARCH, opts());
-        long zero = clock.t;
-        Span p = t.span(LOAD);
-        clock.add(10);
-        Span x = p.span(MATCH);
-        x.run(DECODE, () -> clock.add(10));
-        x.close();                       // match 10+10
-        Span m = p.span(JOIN);
-        clock.add(10);
-        m.close();                       // join 20+10
-        clock.add(5);
-        p.stop(zero + 15);               // before join's end: at it
-        assertEquals(1, t.misuses());
-        p.close();
-        Span q = t.span(RERANK);
-        clock.add(5);
-        Span open = q.span(MATCH);
-        clock.add(5);
-        q.stop(zero + 38);               // a child is open: now, and misuse
-        assertEquals(2, t.misuses());
-        clock.add(5);
-        open.close();                    // ends after the stop: the span ends with it
-        q.close();
-        Span r = t.span(SCORE);
-        clock.add(5);
-        r.stop(zero + 50);
-        clock.add(5);
-        r.span(DECODE).close();          // opened after the stop: misuse, flagged, inside the span
-        assertEquals(3, t.misuses());
-        clock.add(5);
-        r.close();
-        t.close();
-        assertEquals(lines(
-                "search 0+65",
-                "  load 0+30 misuse",
-                "    match 10+10",
-                "      decode 10+10",
-                "    join 20+10",
-                "  rerank 35+15 misuse",
-                "    match 40+10",
-                "  score 50+10 misuse",
-                "    decode 60+0 misuse"), tree(t));
-    }
-
-    @Test
-    void strictThrowsOnAStopBeforeAChildEndsAndOnAChildAfterAStop() {
-        Trace t = Tempo.trace(SEARCH, strict());
-        long zero = clock.t;
-        Span p = t.span(LOAD);
-        clock.add(10);
-        p.span(MATCH).close();
-        clock.add(10);
-        Span j = p.span(JOIN);
-        AssertionError e = assertThrows(AssertionError.class, () -> p.stop(zero + 20));
-        assertEquals("Tempo misuse: stop(nanos) while a child span is open", e.getMessage());
-        j.close();
-        p.close();
-        Span q = t.span(RERANK);
-        q.stop(clock.t);
-        e = assertThrows(AssertionError.class, () -> Tempo.span(DECODE));
-        assertEquals("Tempo misuse: span opened under a span stopped by hand", e.getMessage());
-        assertSame(q, Tempo.current());  // nothing opened
-        q.close();
-        t.close();
-        assertEquals(2, t.misuses());
-    }
-
-    @Test
-    void aStartByHandStaysBeforeTheChildrenAndTheFirstBoundary() {
-        Trace t = Tempo.trace(SEARCH, opts());
-        long zero = clock.t;
-        Span x = t.span(LOAD);
-        clock.add(10);
-        x.span(MATCH).close();
-        clock.add(10);
-        x.start(zero + 15);              // after its child: at the child's start
-        assertEquals(1, t.misuses());
-        Span y = x.span(JOIN);
-        clock.add(5);
-        y.phase(DECODE);                 // its first boundary, at 25
-        clock.add(5);
-        y.done();
-        y.start(zero + 28);              // after the first boundary: there
-        assertEquals(2, t.misuses());
-        y.close();
-        x.close();
-        t.close();
-        assertEquals(lines(
-                "search 0+30",
-                "  load 10+20 misuse",
-                "    match 10+0",
-                "    join 25+5 misuse",
-                "      decode 25+5 phase"), tree(t));
-    }
-
-    @Test
-    void strictThrowsOnATimeOutsideTheWindow() {
-        Trace t = Tempo.trace(SEARCH, strict());
-        long zero = clock.t;
-        clock.add(10);
-        Span x = t.span(LOAD);
-        AssertionError e = assertThrows(AssertionError.class, () -> x.start(zero - 1));
-        assertEquals("Tempo misuse: start(nanos) outside the parent's time window", e.getMessage());
-        assertThrows(AssertionError.class, () -> x.lap(zero + 50));
-        assertThrows(AssertionError.class, () -> x.stop(zero + 5));
-        assertThrows(AssertionError.class, () -> x.stop(zero + 10));
-        x.close();
-        t.close();
-        assertEquals(4, t.misuses());
     }
 
     // ---- run / call -----------------------------------------------------------------------------------

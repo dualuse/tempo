@@ -38,7 +38,7 @@ public final class Demos {
 
     static final List<Entry> ALL = Arrays.asList(
             new Entry("simple", "FirstTrace", "a trace, spans opened with static calls, and the four response headers"),
-            new Entry("simple", "StopwatchSteps", "phases, a span timed by hand, an unnamed span, Runtime/Server-Timing"),
+            new Entry("simple", "StopwatchSteps", "phases, times measured elsewhere, an unnamed span, Runtime/Server-Timing"),
             new Entry("simple", "AttributesAndFailures", "numbers on spans, failed and cancelled work, Tempo.current() in a helper"),
 
             new Entry("medium", "LevelsAndOptIn", "spans always, steps and ticks on request, a hot loop folded, totals"),

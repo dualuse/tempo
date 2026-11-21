@@ -218,26 +218,14 @@ main                    |-------------------- boot --------------------|
 - `label("Decode Input")` is the text the `Runtime` and `Server-Timing` headers print. They list
   the labelled phases of the trace's root, as in the quick start.
 
-Phases count towards the totals of their name, also on a step the trace does not draw. The viewers report a phase's own start and duration only: no self time, no children.
+Phases count towards the totals of their name, also on a step the trace does not draw. The
+viewers report a phase's own start and duration only: no self time, no children.
 
-### Timing by hand
+### Time measured elsewhere
 
-Time measured elsewhere goes into a trace in two ways. `s.add(name, nanos)` adds one
-occurrence of `name` lasting `nanos` to the trace's totals; no span is drawn. Any thread may call it, also after `s` closed.
-
-A span can also be timed from clock readings taken elsewhere (`System.nanoTime()`, or the
-clock of `Options.clock`), with `start(t)`, `lap(t)` and `stop(t)` on the span or its phase:
-
-```java
-Tempo.span("upload").phase("connect").start(t0).lap(t1).phase("send").stop(t2).close();
-```
-
-Each time must lie in its window: from the parent's start to now, laps in order, the stop not
-before the last boundary nor before the end of a child. A time outside is clamped into it, the
-span is flagged, and the misuse is counted (strict mode throws). A span timed by hand stays the
-thread's innermost open span until `close()`. A child still open at the stop, or opened after
-it, is misuse too, and the span then ends with that child, so a span always holds its
-children. The only lanes are threads: there are no named or pseudo-lanes.
+`s.add(name, nanos)` adds one occurrence of `name` lasting `nanos`, measured elsewhere, to the
+trace's totals; no span is drawn. Any thread may call it, also after `s` closed. The only lanes
+are threads: there are no named or pseudo-lanes.
 
 ### Tasks and thread pools
 
@@ -428,7 +416,7 @@ block that opened it. Steps folded past the budget or not drawn share one handle
 (from the trace's start) and an `elapsedNanos()`, and takes `set` and `fail`.
 
 Misuse, such as a span used on another thread, after close or after release, a span opened
-under one with others open above it, a `done(name)` that names another phase, a clamped time,
+under one with others open above it, a `done(name)` that names another phase,
 or `records` called too late, is healed and counted, and the record is flagged `m` where there
 is one. Outside strict mode Tempo never throws; a task cancelled before it began still throws
 `CancellationException` from `call()` or `get()`, as its `Future` does, since it has no result.
