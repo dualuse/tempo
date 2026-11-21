@@ -37,9 +37,7 @@ import java.util.zip.Deflater;
  * Phase profiling for request-shaped work.
  *
  * <p>A {@link Trace} records a tree of {@link Span}s into per-thread primitive buffers. Code opens spans
- * with static calls, and they assemble themselves under the thread's innermost open span. Recording never
- * throws into the caller (unless {@link Options#strict(boolean)} asks for it) and allocates nothing per
- * span once warm.
+ * with static calls, and they assemble themselves under the thread's innermost open span.
  *
  * <pre>{@code
  * static final Tempo.Name DECODE = Tempo.name("decode");
@@ -54,20 +52,30 @@ import java.util.zip.Deflater;
  * t.release();
  * }</pre>
  *
- * <p>Every span is timed and counts in the totals of its name ({@link Trace#total}). It is drawn while the
- * trace has budget ({@link Options#budget}); past it, it folds into the summary row of its name under its
- * parent ({@link SpanView#aggregate()}). Outside a trace a span is the no-op {@link #NOOP}.
+ * <p><b>Budget.</b> Every span and task is timed and counts in the totals of its name ({@link
+ * Trace#total}). It is drawn while the trace has budget ({@link Options#budget}), first come, first
+ * served; past it, it folds into the summary row of its name under its parent ({@link
+ * SpanView#aggregate()}).
  *
- * <p>A {@link Span} is a handle that only its lane's owner thread may use. Each recorded span has a
- * handle of its own for the whole trace, so {@code set}, {@code fail} and {@code cancel} after close, as
- * in a catch block right after, reach that span. Once the trace is released, the thread reuses the
- * handle for a span of a later trace; a use of it before then is ignored and counted as misuse ({@link
- * Options#strict} throws, and never reuses a handle). Spans folded past the budget share one handle per
- * depth. Work for another thread is a {@link Task}: {@link #runnable}, {@link #callable} or {@link
+ * <p><b>Handles.</b> A {@link Span} is a handle that only its lane's owner thread may use. A recorded
+ * span has a handle of its own for the whole trace, so {@code set}, {@code fail} and {@code cancel} after
+ * close, as in a catch block right after, reach that span until the trace is released; then the thread
+ * pools the handle for a span of a later trace. Spans folded past the budget share one handle per depth.
+ *
+ * <p><b>Misuse.</b> Recording never throws into the caller. Misuse (a null name, a call on a closed,
+ * foreign or released handle, a span closed out of order, a second begin) is healed and counted; with
+ * {@link Options#strict} it throws an {@link AssertionError} at the call instead, and no handle is ever
+ * pooled. The one exception is {@link #executor} over a null pool. Outside a trace every span is the
+ * no-op {@link #NOOP}; after {@link Trace#release()} every read is empty and never throws.
+ *
+ * <p><b>Cost.</b> A span, drawn or folded, allocates nothing once warm; a task allocates itself (see
+ * CONTRIBUTING.md, "Four cost promises").
+ *
+ * <p>Work for another thread is a {@link Task}: {@link #runnable}, {@link #callable} or {@link
  * #supplier} where it is submitted, or a {@link #executor} that makes one of every submit; it records its
- * queue wait, and counts against the budget like a span.
- * Build with {@code -Xlint} and a span opened by try-with-resources but not used in its block warns;
- * {@code @SuppressWarnings("try")} silences it, or {@link #run} and {@link #call} are the compact form.
+ * queue wait. A trace started inside another one is a self-contained block (see {@link Trace}). Build
+ * with {@code -Xlint} and a span opened by try-with-resources but not used in its block warns; {@code
+ * @SuppressWarnings("try")} silences it, or {@link #run} and {@link #call} are the compact form.
  */
 public final class Tempo {
 
@@ -114,16 +122,8 @@ public final class Tempo {
      * Starts a trace whose root span is opened on the calling thread; the {@code Trace} is that span. The
      * clock is read first, before anything else (not even a class Tempo loads on first use): that reading
      * is the trace's zero point and the root's start, so all of Tempo's setup is counted in the root's time.
-     *
-     * <p>Started on a thread that is inside a trace already (one not released), it joins that trace
-     * instead, as a self-contained block: it opens a span under the innermost one, and the returned {@code
-     * Trace} works for that span's subtree as if it were top-level. Its {@link Trace#total} covers the
-     * subtree, its tasks on other threads included; its
-     * renders are of the subtree, with the block's {@link Options#headerBytes}; its {@link Options#strict}, {@link Options#cpu} and {@link Options#budget} (a
-     * sub-budget, taken from what the outer trace has left) hold in the subtree and its tasks. What it
-     * takes from the outer trace, its clock and lanes and whatever its options leave unset, {@link Options}
-     * says; {@link Trace#release()} leaves the buffers to it. Blocks nest. The call allocates the one
-     * {@code Trace}. A trace left open on a pool thread takes in every later trace there: close each one.
+     * On a thread inside a trace already it opens a self-contained block of that trace instead (see {@link
+     * Trace}). A trace left open on a pool thread takes in every later trace there: close each one.
      */
     public static Trace trace(Name name, Options options) {
         Options o = options == null ? Options.DEFAULTS : options;
@@ -136,20 +136,13 @@ public final class Tempo {
         return Trace.open(null, name, o, o.clock.getAsLong());
     }
 
-    /**
-     * Opens a span under the calling thread's innermost open span: drawn while the trace has budget, past
-     * it folded into the summary row of its name under its parent. Outside a trace it is {@link #NOOP}.
-     * Costs one {@code ThreadLocal} read more than {@link Span#span(Name)}.
-     */
+    /** Opens a span under the calling thread's innermost open span. */
     public static Span span(Name name) {
         Lane l = SLOT.get().current;
         return l != null ? l.openSpan(name, 0) : NOOP;
     }
 
-    /**
-     * Like {@link #span(Name)}, the name looked up in a global table. A name new to the table is added; past
-     * 4,096 such names it maps to {@code <other>}, counted as misuse. Outside a trace it is not looked up.
-     */
+    /** Like {@link #span(Name)}, the name looked up (and added, up to 4,096, then {@code <other>}) globally. */
     public static Span span(String name) {
         Lane l = SLOT.get().current;
         return l != null ? l.openSpan(name) : NOOP;
@@ -160,10 +153,7 @@ public final class Tempo {
         return span(Name.EMPTY);
     }
 
-    /**
-     * Runs {@code body} inside a {@link #span(Name)}; a throwable flags the span failed and is rethrown
-     * unwrapped.
-     */
+    /** Runs {@code body} inside a {@link #span(Name)}; a throwable flags the span failed and is rethrown unwrapped. */
     public static <E extends Exception> void run(Name name, ThrowingRunnable<E> body) throws E {
         run(span(name), body);
     }
@@ -207,23 +197,13 @@ public final class Tempo {
         }
     }
 
-    /**
-     * The innermost open span of the calling thread: the explicit way to annotate it, as in {@code
-     * Tempo.current().set("hits", n)}. Outside a trace it is {@link #NOOP}. A phase is a section of its
-     * span, never a span of its own: inside {@code s.phase(n)} this returns {@code s}. Costs one {@code
-     * ThreadLocal} read.
-     */
+    /** The calling thread's innermost open span, as in {@code Tempo.current().set("hits", n)}; a phase is none. */
     public static Span current() {
         Lane l = SLOT.get().current;
         return l == null ? NOOP : l.handles[l.depth - 1];
     }
 
-    /**
-     * A task without a body, for a hand-written worker that takes work from a queue of its own and calls
-     * {@link Task#tryBegin()} where the work starts. Its parent is the calling thread's innermost open span,
-     * and its queue wait starts now; see {@link Task}. Allocates the one task object, also outside a trace,
-     * where it still cancels.
-     */
+    /** A task without a body, which a hand-written worker begins with {@link Task#tryBegin()}; see {@link Task}. */
     public static Task task(Name name) {
         return new Task(name, null, 0);
     }
@@ -236,9 +216,8 @@ public final class Tempo {
     /**
      * A task that runs {@code body}, and the {@link java.util.concurrent.Future} of it: hand it to an
      * executor ({@code execute}, or {@code submit}, which wraps it) where it runs. Its parent is the
-     * calling thread's innermost open span, and its queue wait starts now; see {@link Task}. Allocates the
-     * one task object, also outside a trace, where it still cancels. A null body is misuse (strict mode
-     * throws) and does nothing.
+     * calling thread's innermost open span, and its queue wait starts now; see {@link Task}. A null body
+     * does nothing.
      */
     public static RunnableTask runnable(Name name, Runnable body) {
         return new RunnableTask(name, null, body, 0);
@@ -259,10 +238,7 @@ public final class Tempo {
         return new CallTask<>(null, name, body, 0);
     }
 
-    /**
-     * Like {@link #runnable(Name, Runnable)} for a {@link Supplier}, e.g. for {@code
-     * CompletableFuture.supplyAsync}; the task is not a {@code Future} of its own.
-     */
+    /** Like {@link #runnable(Name, Runnable)} for a {@link Supplier} ({@code CompletableFuture.supplyAsync}). */
     public static <V> SupplierTask<V> supplier(Name name, Supplier<V> body) {
         return new SupplierTask<>(name, null, body);
     }
@@ -274,21 +250,21 @@ public final class Tempo {
 
     /**
      * An executor over {@code pool} whose every submit is a task of {@code name} ({@link #runnable},
-     * {@link #callable}) with its queue wait, under the submitting thread's innermost open span. The task
-     * is handed to {@code pool.execute} and is itself the {@link java.util.concurrent.Future} that {@code
-     * submit} returns, so a submit allocates one object. {@code invokeAll} and {@code invokeAny} make one
-     * task per element, each recorded once ({@code invokeAny} also hands the pool a small runner per task,
-     * which tells it when the task ends). {@code Future.cancel} cancels the task first: the body of a task
-     * that has not begun never runs. A submit that {@code pool} refuses is recorded as rejected, and the
-     * {@link RejectedExecutionException} is thrown on. A task made by {@link #runnable} or {@link #callable}
-     * goes in as it is, under its own name, and is the future. Shutting down shuts {@code pool} down.
+     * {@link #callable}) under the submitting thread's innermost open span. The task is handed to {@code
+     * pool.execute} and is itself the {@link java.util.concurrent.Future} that {@code submit} returns.
+     * {@code invokeAll} and {@code invokeAny} make one task per element, each recorded once ({@code
+     * invokeAny} also hands the pool a small runner per task). {@code Future.cancel} cancels the task
+     * first: the body of a task that has not begun never runs. A submit that {@code pool} refuses is
+     * recorded as rejected, and the {@link RejectedExecutionException} is thrown on. A task made by {@link
+     * #runnable} or {@link #callable} goes in as it is, under its own name. Shutting down shuts {@code pool}
+     * down.
      *
      * <pre>{@code
      * ExecutorService match = Tempo.executor(pool, "match");
      * Future<Hit> f = match.submit(() -> score(query)); // a "match" task under the current span
      * }</pre>
      *
-     * @throws NullPointerException if {@code pool} is null: the one call that throws outside strict mode
+     * @throws NullPointerException if {@code pool} is null
      */
     public static ExecutorService executor(ExecutorService pool, Name name) {
         return new TaskExecutor(pool(pool), name);
@@ -304,10 +280,7 @@ public final class Tempo {
         return pool;
     }
 
-    /**
-     * Thread CPU time from the management bean. A holder of its own, so {@code Tempo} loads and records
-     * without the {@code java.management} module, where every read is -1 ("not measured").
-     */
+    /** Thread CPU time, in a holder of its own: without {@code java.management} every read is -1 (not measured). */
     static final class Cpu {
         private static final java.lang.management.ThreadMXBean BEAN = bean();
 
@@ -329,10 +302,7 @@ public final class Tempo {
 
     // ---------------------------------------------------------------------------------------------
 
-    /**
-     * An interned span or attribute name. Names are constants; dynamic data belongs in attributes. A name
-     * carries no settings.
-     */
+    /** An interned span or attribute name. Names are constants; dynamic data belongs in attributes. */
     public static final class Name {
         static final int DYNAMIC_CAP = 4096;
         static int dynamicCap = DYNAMIC_CAP; // guarded by TABLE; lowered by tests only
@@ -349,10 +319,7 @@ public final class Tempo {
             this.text = text;
         }
 
-        /**
-         * Dynamic names (the {@code String} overloads) stop growing the table at the cap and map to {@code
-         * <other>}. {@code null} maps to {@code ?}, {@code ""} to the name of unnamed spans.
-         */
+        /** Dynamic names (the {@code String} overloads) map to {@code <other>} once the table is at the cap. */
         static Name intern(String text, boolean dynamic) {
             if (text == null) return UNKNOWN;
             Name n = TABLE.get(text);
@@ -414,22 +381,19 @@ public final class Tempo {
     }
 
     /**
-     * Settings for one trace; read once at {@link Tempo#trace(Name, Options)}. Immutable: every setter
-     * returns a new {@code Options} with that one setting changed and leaves this one as it was, so a
-     * constant configured once is safe to share between threads and traces, and a setting derived from it
-     * never leaks back:
+     * Settings for one trace, read once at {@link Tempo#trace(Name, Options)}. Immutable: every setter
+     * returns a copy with that one setting changed, so a constant configured once is safe to share, and a
+     * setting derived from it never leaks back:
      *
      * <pre>{@code
      * static final Tempo.Options BLOCK = Tempo.Options.DEFAULTS.budget(64).strict(true);
      * static final Tempo.Options DEBUG = BLOCK.cpu(true); // BLOCK still takes the trace's CPU setting
      * }</pre>
      *
-     * A trace started inside another one, a self-contained block (see {@link Tempo#trace(Name, Options)}),
-     * takes {@code clock} and {@code lanes} from the outer trace and honours the rest for its own subtree.
-     * What its {@code Options} leave unset it inherits from the outer trace: {@code headerBytes}, {@code
-     * cpu} and {@code strict} as the outer trace has them, and without a {@code budget}
-     * of its own it has no sub-budget and draws from what the outer trace has left. What is set applies as
-     * each setter says. A top-level trace takes the defaults for what is unset.
+     * A self-contained block (see {@link Trace}) takes {@code clock} and {@code lanes} from the outer trace;
+     * the rest holds for its own subtree and its tasks. Its {@code budget} is a sub-budget, taken from what
+     * the outer trace has left; {@code strict} only widens. What a block leaves unset it takes from the
+     * outer trace, and without a {@code budget} it draws from what the outer trace has left.
      */
     public static final class Options {
         /** The defaults, what a trace takes without {@code Options}: derive a configuration from it. */
@@ -467,12 +431,10 @@ public final class Tempo {
         }
 
         /**
-         * Spans and tasks drawn individually per trace, default 512; past it they fold into the summary
-         * row of their name under their parent ({@link SpanView#aggregate()}), tasks with their queue waits.
-         * Lanes take the budget in blocks of {@code max(1, budget / 64)} and give back what they did not use
-         * when their task ends. In a self-contained block it is a sub-budget: the block draws at most this
-         * many in its subtree, taken from what the outer trace has left, never more; a block without one
-         * draws from what the outer trace has left, in the outer trace's blocks. Returns a copy.
+         * Spans and tasks drawn individually per trace, default 512, first come, first served; past it they
+         * fold into the summary row of their name under their parent ({@link SpanView#aggregate()}), tasks
+         * with their queue waits. Lanes take the budget in blocks of {@code max(1, budget / 64)} and give
+         * back what they did not use when their task ends.
          */
         public Options budget(int spans) {
             return new Options(Math.max(0, spans), headerBytes, lanes, cpu, strict, clock, cpuClock, wallClock,
@@ -482,72 +444,53 @@ public final class Tempo {
         /**
          * Thread CPU time, off by default. With {@code true} it is measured for the trace's root and each
          * block's, for every task begun on another thread (a lane root), and for the spans that ask with
-         * {@link Span#cpu()}; see {@link SpanView#cpuNanos()}. The first read in a JVM sets the clock up (it loads
-         * the management bean: milliseconds); a trace that measures CPU pays it on the thread that starts
-         * it, in the root's time, so no task's queue wait or run time ever includes it. A self-contained
-         * block that leaves it unset takes the outer trace's setting. Returns a copy.
+         * {@link Span#cpu()}; see {@link SpanView#cpuNanos()}. The first read in a JVM sets the clock up (it
+         * loads the management bean: milliseconds); a trace that measures CPU pays it on the thread that
+         * starts it, in the root's time, so no task's queue wait or run time ever includes it.
          */
         public Options cpu(boolean on) {
             return new Options(budget, headerBytes, lanes, on, strict, clock, cpuClock, wallClock, set | CPU);
         }
 
-        /** A fake CPU clock for tests, read on the calling thread like the real one; -1 is "not measured". A copy. */
+        /** A fake CPU clock for tests, read on the calling thread like the real one; -1 is "not measured". */
         Options cpuClock(LongSupplier cpuNanos) {
             return new Options(budget, headerBytes, lanes, cpu, strict, clock, cpuNanos, wallClock, set);
         }
 
-        /** A fake wall clock in epoch milliseconds for tests, read once when the trace starts. A copy. */
+        /** A fake wall clock in epoch milliseconds for tests, read once when the trace starts. */
         Options wallClock(LongSupplier millis) {
             return new Options(budget, headerBytes, lanes, cpu, strict, clock, cpuClock, millis, set);
         }
 
-        /**
-         * Byte limit of the detailed header ({@link Trace#toHeader()}) and of the value a {@link Trace#toLink()}
-         * carries; default 3000. {@link Trace#toHeader(int)} takes a limit per call. A self-contained block
-         * that leaves it unset writes with the outer trace's limit. Returns a copy.
-         */
+        /** Byte limit of {@link Trace#toHeader()} and of the value {@link Trace#toLink()} carries; default 3000. */
         public Options headerBytes(int max) {
             return new Options(budget, Math.max(0, max), lanes, cpu, strict, clock, cpuClock, wallClock,
                     set | HEADER_BYTES);
         }
 
-        /**
-         * Nanosecond clock for every timestamp of the trace; default {@code System::nanoTime}. For tests. A
-         * self-contained block keeps the outer trace's: one trace, one timeline. Returns a copy.
-         */
+        /** Nanosecond clock for every timestamp of the trace; default {@code System::nanoTime}. For tests. */
         public Options clock(LongSupplier nanoClock) {
             return new Options(budget, headerBytes, lanes, cpu, strict, nanoClock == null ? SYSTEM_CLOCK : nanoClock,
                     cpuClock, wallClock, set);
         }
 
         /**
-         * Lanes of one trace, the starting thread's root lane included; default 256, at least 1. A lane
-         * is one thread's record of the trace: a thread records its tasks in one lane, and opens another
-         * only for a task that begins while that lane is open under another trace's task. A pool
-         * of platform threads stays far below the cap; with a thread per task (virtual threads) the tasks
-         * begun past it are not recorded. Such a task's record at the submit is left out of the tree, its
-         * queue wait is added to {@link Trace#total(Name)} of its name, and it counts as dropped. A
-         * self-contained block keeps the outer trace's lanes. Returns a copy.
+         * Lanes of one trace, the root's included; default 256, at least 1. A lane is one thread's record of
+         * the trace, so a pool of platform threads stays far below the cap; with a thread per task (virtual
+         * threads) the tasks begun past it are not recorded but counted as dropped, their queue waits in
+         * {@link Trace#total(Name)}.
          */
         public Options lanes(int max) {
             return new Options(budget, headerBytes, Math.max(1, max), cpu, strict, clock, cpuClock, wallClock, set);
         }
 
-        /**
-         * Throws {@link AssertionError} at the offending call on misuse instead of healing silently. In a
-         * self-contained block it holds for the block's subtree; strictness only widens there, so a strict
-         * outer trace stays strict inside a lenient block, and a block that leaves it unset is as strict as
-         * the outer trace. Returns a copy.
-         */
+        /** Throws {@link AssertionError} at the offending call on misuse instead of healing silently. */
         public Options strict(boolean on) {
             return new Options(budget, headerBytes, lanes, cpu, on, clock, cpuClock, wallClock, set);
         }
     }
 
-    /**
-     * The VarHandles of the static initializers. A class of its own, not static methods of Tempo: Context's
-     * initializer must not start Tempo's (see {@link Context#NONE}).
-     */
+    /** The VarHandles of the static initializers: Context's initializer must not start Tempo's. */
     static final class Handles {
         /** Of the elements of a {@code long[]}. */
         static final VarHandle LONGS = MethodHandles.arrayElementVarHandle(long[].class);
@@ -562,10 +505,7 @@ public final class Tempo {
         }
     }
 
-    /**
-     * Per-trace settings, counters, the lane registry and the lane-less aggregates. Lanes and tasks
-     * reference this instead of the {@link Trace}.
-     */
+    /** Per-trace settings, counters and the lane registry; lanes and tasks reference this, not the {@link Trace}. */
     static final class Context {
         private static final AtomicLong IDS = new AtomicLong();
         private static final VarHandle LANES = Handles.field(Context.class, "lanes", Lane.class),
@@ -579,11 +519,7 @@ public final class Tempo {
         final int maxLanes;
         private volatile int unattributed; // occurrences of blocks kept in an enclosing scope's entry (Lane#aggregate)
         final AtomicInteger misuses = new AtomicInteger();
-        /**
-         * The trace's own scope: its root {@link Trace}, which holds the budget, strictness, CPU
-         * setting and lane-less totals of the whole trace. A self-contained block nested in it
-         * is a scope of its own whose chain ({@link Trace#up}) ends here.
-         */
+        /** The trace's own scope, its root {@link Trace}, where every block's chain ({@link Trace#up}) ends. */
         final Trace root;
         volatile boolean released;
         private volatile Lane lanes;    // CAS-linked registry, newest first
@@ -602,11 +538,7 @@ public final class Tempo {
             root = new Trace(this);
         }
 
-        /**
-         * {@code zero}: the clock read as {@link Tempo#trace} was entered, the trace's zero point and the
-         * root's start, so the setup that follows (the classes Tempo loads on first use, the lane, the first
-         * CPU read of a JVM) is counted in the root's time, not hidden.
-         */
+        /** {@code zero}: the clock read as {@link Tempo#trace} was entered, the zero point and the root's start. */
         Context(Options o) { // tests: a context without a trace, its zero point now
             this(o, o.clock.getAsLong());
         }
@@ -701,11 +633,7 @@ public final class Tempo {
             UNATTRIBUTED.getAndAdd(this, 1);
         }
 
-        /**
-         * {@link Snapshot#total} read in place: the same rows, task waits and lane aggregates, summed
-         * without a copy. A read racing {@link #release()} may see recycled chunks; like a Snapshot's, it
-         * is thrown away, also when what it read made it fail.
-         */
+        /** {@link Snapshot#total} read in place; a read racing {@link #release()} is thrown away, as a Snapshot's. */
         Total total(int id) {
             if (released) return Total.EMPTY;
             long count = 0, sum = 0, min = Long.MAX_VALUE, max = 0, waitSum = 0, waitMax = 0;
@@ -755,17 +683,7 @@ public final class Tempo {
             return released ? Total.EMPTY : Totals.merge(root.totals, id, count, sum, min, max, waitSum, waitMax);
         }
 
-        /**
-         * The totals of {@code id} in the subtree of self-contained block {@code block}, computed on read:
-         * the rows of the subtree, the queue waits of the task rows among them, the aggregate entries of the
-         * block's scope and of the blocks nested in it (folded spans and tasks, undrawn tasks, phases of
-         * folded spans, adds),
-         * and the lane-less adds and waits of that scope. Recording pays nothing for it. The read is as large
-         * as the block, not the trace: on the block's own lane it reads the rows, events and aggregates from
-         * its open to its end, and further lanes only where a task of the block began or was cancelled (on
-         * its own lane after it ended too), whole. It allocates one bit per row read and one {@link Total}.
-         * A read racing {@link #release()} is thrown away, as in {@link #total(int)}.
-         */
+        /** The totals of {@code id} in block {@code block}, read via {@link Reach}; as racy as {@link #total(int)}. */
         Total total(int id, Trace block) {
             if (released) return Total.EMPTY;
             long[] sum = {0, 0, Long.MAX_VALUE, 0, 0, 0}; // count, sum, min, max, waitSum, waitMax
@@ -781,10 +699,7 @@ public final class Tempo {
             return released ? Total.EMPTY : Totals.merge(block.totals, id, sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]);
         }
 
-        /**
-         * Adds to {@code sum} the aggregate entries of {@code id} of lane {@code l} from {@code from} up to {@code
-         * to} whose scope is {@code block} or in it, read as {@link #total(int)} reads them.
-         */
+        /** Adds to {@code sum} the entries of {@code id} of lane {@code l} in {@code [from, to)} within block. */
         static void aggregates(Lane l, int from, int to, int id, Trace block, long[] sum) {
             Aggs a = (Aggs) Lane.AGGS.getAcquire(l);
             if (a == null) return;
@@ -806,13 +721,9 @@ public final class Tempo {
         }
 
         /**
-         * The rows of each lane in the subtree of row {@code rootRow} of lane {@code rootLane}: that row, the
-         * rows linked into it ({@code laneId << 32 | row}, -1 for none), and the rows without a link whose
-         * parent is in it. A link decides first, so a task belongs with everything in it to where it was
-         * submitted, wherever it ran: a task's run or cancel links to its record at the submit, a span of an
-         * undrawn task or of a task begun inline in another scope, and a block opened in a folded task, to
-         * the span the task was submitted from. Iterated until nothing changes, as a link may point to a lane of any id.
-         * By lane id, empty for a lane not read or a root that is not a row.
+         * The rows of each lane, by lane id, in the subtree of row {@code rootRow} of lane {@code rootLane}:
+         * that row, the rows linked into it ({@code laneId << 32 | row}, -1 for none), and the rows without a
+         * link whose parent is in it; iterated until nothing changes.
          */
         static boolean[][] subtree(int rootLane, int rootRow, int[] rows, int[][] parent, long[][] link) {
             int n = rows.length;
@@ -851,11 +762,7 @@ public final class Tempo {
             return root.unspent();
         }
 
-        /**
-         * A task begun or cancelled without a record: at the lane cap ({@code count}), or at a lane's row,
-         * depth, event or aggregate cap (counted there). Its record at the submit is left out of the tree, a
-         * folded one out of its aggregate, and its queue wait goes to the trace's total of its name.
-         */
+        /** A task begun or cancelled without a record, at the lane cap ({@code count}) or another; its wait counts. */
         void lost(Task h, boolean count) {
             if (count) DROPPED.getAndAdd(this, 1);
             if (released) return;
@@ -877,13 +784,11 @@ public final class Tempo {
     }
 
     /**
-     * The rows of a block's subtree, read for its totals ({@link Context#total(int, Trace)}) on the lanes
-     * they can be on: its own lane from its row to where it ended (to the commit while it is open, or once a
-     * task of it ran there after it ended), and each lane where a task of it began or was cancelled, whole
-     * ({@link Trace#lanesRan}). A row is in it as {@link Context#subtree} decides: by its link if it has
-     * one, else by its parent; the block's row is. One bit per row read; links between the lanes read are
-     * followed until nothing changes, which takes one pass over each lane unless a link points to a lane
-     * read later.
+     * The rows of a block's subtree, read for its totals on the lanes they can be on: its own lane from its
+     * row to where it ended (to the commit while it is open, or once a task of it ran there after it
+     * ended), and each lane where a task of it began or was cancelled, whole ({@link Trace#lanesRan}). A
+     * row is in as {@link Context#subtree} decides. One bit per row read, so the read is as large as the
+     * block, not the trace; links are followed until nothing changes.
      */
     static final class Reach {
         final Trace block;
@@ -948,9 +853,9 @@ public final class Tempo {
         }
 
         /**
-         * One pass over every lane read, in order, deciding the rows not in yet. Its links (XPARENT events)
-         * come in row order, each written with its row, so they are read alongside. Returns whether another
-         * pass is needed: a link pointed to a row of a lane read later in this pass that is not in yet.
+         * One pass over every lane read, deciding the rows not in yet; links (XPARENT events) come in row
+         * order, so they are read alongside. Whether another pass is needed: a link pointed to a row of a lane
+         * read later in this pass that is not in yet.
          */
         private boolean pass() {
             boolean again = false;
@@ -1022,9 +927,8 @@ public final class Tempo {
     }
 
     /**
-     * Lane-less totals of one trace, keyed by name: thread-safe, lock-free, allocation-free once a
-     * name has a slot. Open addressing whose slots are claimed once and never move; a full table chains
-     * a larger one, so a name lives in exactly one table of the chain.
+     * Lane-less totals of one scope, keyed by name: lock-free, allocation-free once a name has a slot. Slots
+     * are claimed once and never move; a full table chains a larger one, so a name lives in exactly one.
      */
     static final class Totals {
         static final int COUNT = 0, SUM = 1, MIN = 2, MAX = 3, WAIT_SUM = 4, WAIT_MAX = 5, CELLS = 6;
@@ -1075,10 +979,7 @@ public final class Tempo {
             }
         }
 
-        /**
-         * The lane sums of {@code id} (min {@link Long#MAX_VALUE} when count is 0) plus its lane-less
-         * entry in {@code totals}, which may be null; one allocation.
-         */
+        /** The lane sums of {@code id} (min {@link Long#MAX_VALUE} at count 0) plus its entry in {@code totals}. */
         static Total merge(Totals totals, int id, long count, long sum, long min, long max, long waitSum, long waitMax) {
             for (Totals t = totals; t != null; t = t.next) {
                 int s = t.slot(id, false);
@@ -1124,14 +1025,11 @@ public final class Tempo {
      * Pool threads interleave tasks of concurrent traces, so the slot remembers its lanes of the last
      * four traces; a lane found retired or collected is dropped at the next lookup. A miss reuses the
      * thread's idle lane from the trace's registry before it registers a new one, so a trace holds at
-     * most one idle lane per thread however many traces interleave. The references are weak: a lane
-     * reaches its trace's registry, so a strong one would keep an unreleased trace with all its lanes
-     * alive for as long as the thread idles. The registry keeps the lanes of a live trace.
+     * most one idle lane per thread. The references are weak: a lane reaches its trace's registry, so a
+     * strong one would keep an unreleased trace alive for as long as the thread idles.
      *
-     * <p>The slot also pools the handles of the thread's recorded spans and phases. A lane takes one per
-     * span or phase and gives them all back when it retires, that is when its trace is released, so a
-     * thread holds as many handles as its largest traces needed at once. Pooled handles reach no lane and
-     * no trace.
+     * <p>The slot also pools the handles of the thread's recorded spans and phases, which a lane gives
+     * back when it retires, and the arrays of its retired lanes. Pooled handles reach no lane and no trace.
      */
     static final class ThreadSlot {
         private static final VarHandle RETURNED = Handles.field(ThreadSlot.class, "returned", Span.class),
@@ -1256,12 +1154,7 @@ public final class Tempo {
      * reader of a released trace may see the arrays in use by a later lane, and discards what it read.
      */
     static final class Kit {
-        /**
-         * Aggregates up to this many entries are pooled with the kit, so a thread's next trace reuses the table
-         * however many entries the last one grew it to: 512 entries take 152 B each, 76 KB per kit (one per
-         * lane a thread has open at once). It covers a trace that calls a block a few hundred times per lane,
-         * each with a folded span or task, whose entries are kept per block. A larger table goes to the GC.
-         */
+        /** Aggregates up to this many entries (152 B each) are pooled with the kit; a larger table goes to the GC. */
         static final int KEEP_AGGS = 512;
 
         final Rows[] rows = new Rows[Lane.CHUNKS];
@@ -1400,18 +1293,16 @@ public final class Tempo {
         Lane next; // trace registry link, set before the lane is published
 
         // Chunk tables never reallocate; a chunk is stored before the commit that exposes its first element.
-        // The event table is created with the first event, so a lane without attributes never pays for it.
         // The tables and the arrays below come from the kit, the owner thread's arrays of an earlier lane.
         private final Kit kit;
         private WeakReference<Lane> ref; // this lane in its owner's slot, made once
         final Rows[] rows;
         Events[] events;
 
-        // Open stack: rowAt[d] is the open row at depth d < depth (or NO_ROW, CROSS), handles[d] its handle. A recorded span has
-        // a handle of its own, taken from the slot's pool (issued, linked by Span.link, newest first, until
-        // the lane retires); a trace's root and a nested trace have their Trace. A folded or undrawn span is
-        // a frame without a row: its handle is the one of its depth in frames, its row is FRAME, and rowAt
-        // holds the row of the nearest recorded span below it, which is the parent of anything opened above.
+        // Open stack: rowAt[d] is the open row at depth d < depth (or NO_ROW, CROSS), handles[d] its handle:
+        // a recorded span's own, from the slot's pool (issued, linked by Span.link, until the lane retires),
+        // or a trace's or block's Trace. A folded or undrawn span is a frame without a row: its handle is
+        // its depth's in frames, its row FRAME, and rowAt holds the row of the nearest recorded span below.
         final int[] rowAt;
         final Span[] handles;
         private Span[] frames; // created with the first frame
@@ -1431,12 +1322,10 @@ public final class Tempo {
         long cpuMask;
         long[] cpuAt;
 
-        // The scope: the innermost self-contained block open here (a nested Trace), or the trace's own root
-        // when none is, which the spans at depths >= scopeAt belong to. Its budget, strictness and CPU
-        // setting are what the lane records by. A block switches it at its depth, and so does a task submitted in another scope
-        // than the one it begins in: outer[d] and outerAt[d] keep the scope and scopeAt from before the
-        // switch at depth d, until the span there closes. Without blocks scopeAt stays -1 and nothing here
-        // is touched. The arrays come with the kit, created with the lane's first switch.
+        // The scope: the innermost block open here, or the trace's own root, which the spans at depths >=
+        // scopeAt belong to and record by. A block switches it at its depth, and so does a task submitted in
+        // another scope: outer[d] and outerAt[d] keep the scope and scopeAt from before the switch at depth
+        // d, until the span there closes. Without blocks scopeAt stays -1 and nothing here is touched.
         Trace scope;
         int scopeAt = -1;
         private Trace[] outer;
@@ -1488,10 +1377,7 @@ public final class Tempo {
             scope = ctx.root;
         }
 
-        /**
-         * Makes {@code s} the scope of the span opening at depth {@code d} and of everything above it, until
-         * that span closes ({@link #leaveScopes}). Budget held for the scope before goes back to it.
-         */
+        /** Makes {@code s} the scope from depth {@code d} up until the span there closes; held budget goes back. */
         private void enterScope(Trace s, int d) {
             if (outer == null) {
                 outer = new Trace[MAX_DEPTH];
@@ -1504,10 +1390,7 @@ public final class Tempo {
             scopeAt = d;
         }
 
-        /**
-         * Tells every block opened at depth {@code d} or above, which has just ended, where its rows,
-         * events and aggregates on this lane end ({@link Trace#closed}); before {@link #leaveScopes}.
-         */
+        /** Tells the blocks from depth {@code d} up, just ended, where they end on this lane ({@link Trace#closed}). */
         private void closeBlocks(int d) {
             for (int at = scopeAt; at >= d; at = outerAt[at]) {
                 Span h = handles[at];
@@ -1515,11 +1398,7 @@ public final class Tempo {
             }
         }
 
-        /**
-         * A task of scope {@code sc} begins or is cancelled on this lane: marks the lane on every block from
-         * {@code sc} out, but on a block open on this lane, whose own rows cover it, so the block's totals
-         * read this lane ({@link Context#total(int, Trace)}). Nothing outside blocks.
-         */
+        /** A task of scope {@code sc} begins or is cancelled here: marks this lane on its blocks, for their totals. */
         private void ran(Trace sc) {
             for (Trace s = sc; s.up != null; s = s.up) {
                 if (s.lane == this && s.depth < depth && handles[s.depth] == s) continue;
@@ -1578,13 +1457,7 @@ public final class Tempo {
             return (s & KIND) == IDLE && STATE.compareAndSet(this, s, s + EPOCH + ACTIVE);
         }
 
-        /**
-         * The submit of task {@code t} under the innermost open span, named {@code n} or, if given, {@code
-         * text}. It is drawn against the budget: a closed record at the submit time; past the budget, or in a
-         * folded task (no recorded span to hang from), no row but a submit counted in a TASKS aggregate,
-         * which the task folds into. At a cap it is undrawn: nothing is written, and the task keeps the row
-         * its spans will hang from.
-         */
+        /** The submit of task {@code t}: a record against the budget, past it a TASKS aggregate's, at a cap undrawn. */
         void submit(Task t, Name given, String text, int bits) {
             Trace sc = scope;
             Name n = sc.nameOf(given, text);
@@ -1620,12 +1493,10 @@ public final class Tempo {
         }
 
         /**
-         * Records task {@code h} on this, the calling thread's lane: a lane root, or, while the thread is
-         * inside the trace already (inline), a child of the innermost open span. The row is linked to the
-         * task's record at the submit and carries the queue wait, which ends at {@code now}: the clock read
-         * right after the begin or cancel won the task, before this lane was looked up or set up. A
-         * cancelled task ({@code run} false) is a closed zero-length row. Returns the task's span ({@link
-         * #NOOP} if cancelled or retired), or null when a cap leaves no room.
+         * Records task {@code h} on this, the calling thread's lane: a lane root, or inline a child of the
+         * innermost open span. The row is linked to the task's record at the submit and carries the queue
+         * wait, which ends at {@code now}, read as the begin or cancel won the task. A cancelled task is a
+         * closed zero-length row. The task's span ({@link #NOOP} if cancelled or retired), or null at a cap.
          */
         Span task(Task h, boolean run, long now) {
             if (h.undrawn()) return undrawnTask(h, run, now);
@@ -1672,13 +1543,10 @@ public final class Tempo {
         }
 
         /**
-         * The task of a folded handoff, whose TASKS entry is {@code ~h.row()} in the submitter's lane. It writes
-         * no row: begun, it is a frame whose occurrence (with its queue wait) ends into this lane's RAN entry
-         * of that TASKS entry; cancelled, a zero-length UNRUN occurrence. Only the owner writes either, and a
-         * render merges them into the TASKS entry. Begun inline in another scope than the one it was
-         * submitted in, its spans hang from the span it was submitted from (CROSS), as an undrawn task's do.
-         * {@link #NOOP} when cancelled or retired, null at a cap. The queue wait ends at {@code now}, as in
-         * {@link #task}.
+         * The task of a folded handoff, whose TASKS entry is {@code ~h.row()} in the submitter's lane: no
+         * row. Begun, a frame whose occurrence ends into this lane's RAN entry of that TASKS entry; cancelled,
+         * a zero-length UNRUN occurrence. Begun inline in another scope, its spans hang from the span it was
+         * submitted from (CROSS). As {@link #task} returns.
          */
         private Span foldedTask(Task h, boolean run, long now) {
             int d = depth, target = ~h.row();
@@ -1715,14 +1583,7 @@ public final class Tempo {
             return s;
         }
 
-        /**
-         * An undrawn task: like a folded one it writes no row, but its occurrence goes to a RAN or UNRUN
-         * entry of no TASKS entry (lane -1), which only the totals read. Begun outside the trace, its spans
-         * hang from the row the task kept at its submit (CROSS), on this thread; inline, from the innermost
-         * recorded span here, unless it was submitted in another scope (a block, or outside the block open
-         * here): then from the row kept at its submit too, so they count where it was submitted. {@link
-         * #NOOP} when cancelled or retired, null at a cap.
-         */
+        /** An undrawn task: no row, an occurrence only the totals read; its spans hang from its submit row. */
         private Span undrawnTask(Task h, boolean run, long now) {
             int d = depth;
             if (d == MAX_DEPTH) {
@@ -1761,10 +1622,9 @@ public final class Tempo {
         }
 
         /**
-         * The scope of TASKS entry {@code e} in {@code a}, a table of this lane read by any thread; the trace's
-         * own root once the lane is retired. A reader racing {@link Context#release()} may hold the table
-         * after the retired lane gave it to its thread's next lane, of another trace: a scope of that trace
-         * is never handed out, so a late task never counts, credits or throws there.
+         * The scope of TASKS entry {@code e} in {@code a}, a table of this lane read by any thread. A reader
+         * racing {@link Context#release()} may hold the table after the retired lane gave it to its thread's
+         * next lane, of another trace: a scope of that trace is never handed out, the trace's root instead.
          */
         Trace scopeIn(Aggs a, int e) {
             Trace s = a == null ? null : a.scopes[e];
@@ -1777,11 +1637,7 @@ public final class Tempo {
             return a == null ? -1 : a.keys[e * Aggs.KEY + Aggs.ANCHOR];
         }
 
-        /**
-         * Opens the trace's root, which starts at 0: the clock reading the {@link Context} took first. {@code
-         * cpu} is the CPU time read right after it, or -1 if not measured. So the setup in between, this
-         * lane's included, is the root's own time.
-         */
+        /** Opens the trace's root at 0, the {@link Context}'s first clock read; {@code cpu} read right after, or -1. */
         Span openRoot(Name n, int flags, long cpu) {
             return openRoot(null, n, flags, cpu);
         }
@@ -1817,13 +1673,7 @@ public final class Tempo {
             return openSpan(n, Name.overflowed(n, text) ? MISUSE : 0);
         }
 
-        /**
-         * A nested trace, a self-contained block: a span at the top of this lane, with {@code t} as its handle,
-         * which renders its subtree, and {@code t} the lane's scope until it closes. In a folded task, which
-         * has no row to hang it from, the block's row hangs, linked, from the span the task was submitted
-         * from (a lane root if it has none), so the block's own report is complete; the task stays folded.
-         * Its CPU time is measured from its start when its scope measures CPU. Null at a cap.
-         */
+        /** A block, a span on top with {@code t} as handle and scope; in a folded task under the submitter's span. */
         Span nest(Trace t, Name n, int flags) {
             int d = depth;
             if (d == MAX_DEPTH) {
@@ -1844,10 +1694,7 @@ public final class Tempo {
             return h;
         }
 
-        /**
-         * The span the folded task at the root of this lane was submitted from, as {@code laneId << 32 | row},
-         * or -1 if it has none (submitted in a folded task) or is not a folded task.
-         */
+        /** The span the folded task at this lane's root was submitted from, {@code laneId << 32 | row}; -1 if none. */
         private long submitter() {
             Span h = handles[0];
             if (!foldedRoot(h)) return -1;
@@ -1883,10 +1730,7 @@ public final class Tempo {
             return h;
         }
 
-        /**
-         * A span: a row while the lane holds budget, refilled a block at a time from the trace; once the
-         * trace's budget is spent, folded into the lane's aggregates.
-         */
+        /** A span: a row while the lane holds budget, refilled a block at a time from the scope; past it folded. */
         Span budgeted(Name n, int flags) {
             if (rowAt[depth - 1] == NO_ROW) return frame(n);
             if (credit == 0 && (credit = scope.credits()) == 0) {
@@ -1907,11 +1751,7 @@ public final class Tempo {
             publish();
         }
 
-        /**
-         * Opens a folded span above the open one: no row, its start kept in the handle; it ends into the
-         * aggregate keyed by its anchor (the nearest recorded span), its parent (-1 when that is the anchor,
-         * else the name of the enclosing folded span) and its name.
-         */
+        /** Opens a folded span: no row, its start kept in the handle; it ends into its aggregate ({@link #entry}). */
         Span frame(Name n) {
             if (depth == MAX_DEPTH) {
                 dropped++;
@@ -1922,10 +1762,7 @@ public final class Tempo {
             return h;
         }
 
-        /**
-         * Pushes frame {@code n} into aggregate {@code agg} (-1: none) with the depth's frame handle; it
-         * started at {@code now}, after a queue wait of {@code wait}.
-         */
+        /** Pushes frame {@code n} of aggregate {@code agg} (-1: none), started at {@code now} after {@code wait}. */
         private Span openFrame(Name n, int agg, long wait, long now) {
             int d = depth;
             int p = rowAt[d] = d == 0 ? NO_ROW : rowAt[d - 1]; // NO_ROW: a folded task's root, no row below
@@ -1956,11 +1793,7 @@ public final class Tempo {
             crossRow[d] = r;
         }
 
-        /**
-         * The aggregate entry for {@code n} folded on top of the stack: anchored at the nearest recorded span
-         * (-1 in a folded task without one), parented by the enclosing folded span, if any (an undrawn task
-         * is passed over, as it is not drawn). Phases do not split it: they are sections, not parents.
-         */
+        /** The aggregate entry for {@code n}: under the nearest recorded span and the enclosing folded span, if any. */
         private int entry(Name n, int kind) {
             int d = depth, a = d - 1;
             while (a >= 0 && handles[a].row == FRAME) a--;
@@ -1975,12 +1808,10 @@ public final class Tempo {
         }
 
         /**
-         * The entry of an aggregate key in scope {@code sc}, created if new. Entries of the same key in other
-         * scopes stay apart, so the totals of a block read its own; without blocks every entry is in the
-         * trace's own scope. A block's entries take at most {@link Aggs#SCOPED} of the table; past that its
-         * occurrence goes to the entry of the key in the nearest enclosing scope that has one, ultimately the
-         * trace's own, which may fill the rest: the trace's totals stay exact, the block's undercount, and the
-         * occurrence counts as unattributed. -1 past {@link Aggs#MAX} entries (counted as a drop).
+         * The entry of an aggregate key in scope {@code sc}, created if new. A block's entries take at most
+         * {@link Aggs#SCOPED} of the table; past that its occurrence goes to the entry of the key in the
+         * nearest enclosing scope that has one, ultimately the trace's own (unattributed). -1 past {@link
+         * Aggs#MAX} entries (a drop).
          */
         private int aggregate(int anchor, int lane, int parent, int name, int kind, Trace sc) {
             Aggs a = aggs;
@@ -2024,10 +1855,7 @@ public final class Tempo {
             return aggs;
         }
 
-        /**
-         * Elapsed time of frame handle {@code h}, which holds its start in {@code time} and, once it ended,
-         * its duration in {@code wait}; best effort off the owner.
-         */
+        /** Elapsed time of frame handle {@code h}: its start in {@code time}, once ended its duration in wait. */
         long frameElapsed(Span h) {
             if (ctx.released || retired()) return 0;
             return open(h) ? Math.max(0, ctx.now() - h.time) : h.wait;
@@ -2091,10 +1919,7 @@ public final class Tempo {
             return h;
         }
 
-        /**
-         * A handle of its own for a recorded span opening at depth {@code d}: a pooled one of this thread, or
-         * new. Strict mode never reuses a handle, so a stale one always stays stale.
-         */
+        /** A handle of its own for a recorded span at depth {@code d}: pooled, or new (always in strict mode). */
         private Span issue(int d) {
             if (scope.strict) return new Span(this, ctx, d);
             Span h = slot.take();
@@ -2106,10 +1931,7 @@ public final class Tempo {
             return h;
         }
 
-        /**
-         * The handle the folded and undrawn spans at depth {@code d} share.
-         * Strict mode gives each frame a handle of its own, so a use after close is always caught.
-         */
+        /** The handle the folded and undrawn spans at depth {@code d} share; in strict mode one of its own. */
         private Span frameHandle(int d) {
             if (scope.strict) return new Span(this, ctx, d);
             Span[] f = frames;
@@ -2175,10 +1997,7 @@ public final class Tempo {
             return healed;
         }
 
-        /**
-         * Ends the row at depth {@code k} at {@code now}: its open phase first, then flags and events,
-         * duration last (the commit protocol).
-         */
+        /** Ends the row at depth {@code k} at {@code now}: open phase, flags and events, duration last (commit). */
         private boolean end(int k, long now, boolean heal) {
             Span h = handles[k];
             if ((timed >>> k & 1) != 0 && phaseAt[k << 1 | ROW] != NO_PHASE) endPhase(k, now, 0);
@@ -2199,10 +2018,7 @@ public final class Tempo {
             return heal;
         }
 
-        /**
-         * Passes the {@code Runtime} text of the trace at {@code row}, its labels from event {@code fromEvent}
-         * on ({@link #tops}), to {@code out}; returns what it threw, counted as misuse.
-         */
+        /** Passes the {@code Runtime} text of the trace at {@code row} to {@code out}; what it threw (misuse). */
         Throwable print(Consumer<String> out, int row, int fromEvent) {
             try {
                 out.accept(tops(row, fromEvent).runtime(-1));
@@ -2264,12 +2080,7 @@ public final class Tempo {
             return issuePhase(d, r);
         }
 
-        /**
-         * Ends the open phase of the span at depth {@code d} at {@code at}, {@code flags} added to its row.
-         * Its duration goes to the totals of its name: on its row, or for a phase of a folded
-         * or undrawn span into the lane's undrawn entry of the name. A phase past the row cap counts nowhere,
-         * like a span there.
-         */
+        /** Ends the open phase at depth {@code d} at {@code at}; a folded span's phase counts in a HIDDEN entry. */
         private void endPhase(int d, long at, int flags) {
             int r = phaseAt[d << 1 | ROW];
             long dur = Math.max(0, at - times[d << 1 | START]);
@@ -2285,12 +2096,9 @@ public final class Tempo {
         }
 
         /**
-         * {@link Span#add} of name {@code id} in block {@code sc} of {@code ctx}, on the calling thread. On the
-         * thread's current lane, while that lane records inside the block (the block's own lane while it is
-         * open, or the lane of a task of it), it goes to the lane's undrawn entry of the name in the block's
-         * scope, as a phase of a folded span does: no allocation once the entry exists, and the block's totals and those
-         * of the scopes enclosing it read it. Elsewhere, e.g. after the block closed, it goes to the
-         * lane-less totals of the block and of every scope enclosing it.
+         * {@link Span#add} of name {@code id} in block {@code sc}, on the calling thread: to a HIDDEN entry in
+         * the block's scope while the thread's lane records inside the block (no allocation once the entry
+         * exists), else to the lane-less totals of the block and of every scope enclosing it.
          */
         static void add(Context ctx, Trace sc, int id, long nanos) {
             Lane l = SLOT.get().current;
@@ -2302,20 +2110,13 @@ public final class Tempo {
             }
         }
 
-        /**
-         * An occurrence of name {@code id} that no render shows, for the totals: a phase of the folded or
-         * undrawn span at depth {@code d}, in that span's scope.
-         */
+        /** A phase of the folded or undrawn span at depth {@code d}, for the totals only, in that span's scope. */
         private void hidden(int d, int id, long start, long dur) {
             int e = aggregate(-1, 0, -1, id, Aggs.HIDDEN, scopeOf(d));
             if (e >= 0) aggs.add(e, start, dur, 0, -1, 0, false);
         }
 
-        /**
-         * Ends the open phase of the span at depth {@code d}; {@code n} null for none named. A name must be the
-         * open phase's, else that phase ends anyway under its own name, flagged and counted as misuse. With
-         * no phase open, a name goes to the time since the last boundary, a phase named after the fact.
-         */
+        /** {@link Span#done(Name)} of the span at depth {@code d}; {@code n} null for none named. */
         void done(int d, Name n, int flags) {
             if (n == null && (timed >>> d & 1) == 0) return; // nothing open, nothing to name
             timing(d);
@@ -2355,10 +2156,7 @@ public final class Tempo {
             issuedPhases = p;
         }
 
-        /**
-         * The handle the rowless phases at depth {@code d} share, bound to the span open there; in strict
-         * mode one of its own.
-         */
+        /** The handle the rowless phases at depth {@code d} share; in strict mode one of its own. */
         private Phase rowless(int d) {
             if (scopeOf(d).strict) {
                 Phase p = new Phase();
@@ -2382,10 +2180,7 @@ public final class Tempo {
             return dur != OPEN ? dur : Math.max(0, now - start);
         }
 
-        /**
-         * What row {@code i} of chunk {@code c} adds to the totals of name {@code id}, read from any thread: its
-         * duration, or {@link #OPEN} for none (another name, a handoff, a cancelled task, or still open).
-         */
+        /** What row {@code i} of chunk {@code c} adds to the totals of {@code id}: its duration, or {@link #OPEN}. */
         static long counted(Rows c, int i, int id) {
             return c.name[i] != id || (c.flags[i] & (HANDOFF | UNRUN)) != 0 ? OPEN : (long) DUR.getOpaque(c.dur, i);
         }
@@ -2424,11 +2219,7 @@ public final class Tempo {
             slot.current = this;
         }
 
-        /**
-         * Unlinks this lane from the slot's chain of open lane roots ({@code current}, then each
-         * {@code saved}). Roots may close in any order, so the chain holds open lanes only and a lane
-         * reopened later never links back into it.
-         */
+        /** Unlinks this lane from the slot's chain of open lane roots, which may close in any order. */
         private void exitRoot() {
             if (slot.current == this) {
                 slot.current = saved;
@@ -2601,11 +2392,7 @@ public final class Tempo {
             return ctx.released ? 0 : start;
         }
 
-        /**
-         * The chunk of row {@code r} for a read from any thread, or null once released or retired, past the
-         * commit, or gone: the volatile reads come before the commit, as in Shape, and the caller checks
-         * {@code released} again after its reads, as the chunk may have been recycled meanwhile.
-         */
+        /** The chunk of row {@code r} for any thread, or null once released; the caller checks again after. */
         private Rows chunkIn(int r) {
             if (ctx.released || retired()) return null;
             long c = committed();
@@ -2614,10 +2401,8 @@ public final class Tempo {
         }
 
         /**
-         * The labelled phases of row {@code root} and its wall time, read in place with one {@code now} for
-         * whatever is open, their starts from the root's; empty once released. Safe from any thread. The
-         * boundaries of a span only move forward, so its phase rows are in start order. Their labels are
-         * events from {@code fromEvent} on: the events the lane had before the root opened (0 for a trace's).
+         * The labelled phases of row {@code root} and its wall time, read in place with one {@code now}; any
+         * thread. A span's phase rows are in start order; their labels are events from {@code fromEvent} on.
          */
         Tops tops(int root, int fromEvent) {
             if (ctx.released || retired()) return Tops.EMPTY;
@@ -2659,16 +2444,14 @@ public final class Tempo {
      * The aggregates of one lane, keyed by (anchor row, lane, parent, name, kind) where the parent is -1 for
      * the anchor itself or the name of an enclosing folded span, and the lane 0 but for RAN and UNRUN.
      * {@code SPANS} hold folded spans, {@code HIDDEN} the phases of folded or undrawn spans and the adds in
-     * blocks ({@link Lane#add}) of a name, which only the totals read (anchor -1, parent -1).
-     * A handoff past the budget is a {@code TASKS} entry where it was submitted,
-     * which counts the submits; its tasks are occurrences in the lane that runs ({@code RAN}) or cancels
-     * ({@code UNRUN}) them, in an entry keyed by the {@code TASKS} entry instead: ANCHOR is its index, LANE
-     * its lane. So every entry has one writer, the owner, and a render merges the occurrences into their
-     * {@code TASKS} entry. The owner appends entries and updates them in place; a reader takes the size
-     * with acquire and reads the entries below it, exact once the lane is idle and best effort while it records.
-     * Each entry also belongs to a scope ({@link Lane#scope}), the innermost self-contained block it was
-     * recorded in or the trace's own root: entries of one key in two scopes stay apart, so a block's totals
-     * read its own. Without blocks every entry is in the trace's own scope.
+     * blocks ({@link Lane#add}), which only the totals read (anchor -1, parent -1). A handoff past the
+     * budget is a {@code TASKS} entry where it was submitted, which counts the submits; its tasks are
+     * occurrences in the lane that runs ({@code RAN}) or cancels ({@code UNRUN}) them, in an entry keyed by
+     * the {@code TASKS} entry instead: ANCHOR is its index, LANE its lane. So every entry has one writer,
+     * the owner, and a render merges the occurrences into their {@code TASKS} entry. The owner appends
+     * entries and updates them in place; a reader takes the size with acquire and reads the entries below
+     * it, exact once the lane is idle and best effort while it records. Each entry also belongs to a scope
+     * ({@link Lane#scope}): entries of one key in two scopes stay apart, so a block's totals read its own.
      */
     static final class Aggs {
         // MAX entries in all; the entries of blocks (scopes other than the trace's root) take at most SCOPED,
@@ -2696,11 +2479,7 @@ public final class Tempo {
             index = new int[capacity * 2];
         }
 
-        /**
-         * Whether entry {@code e} of {@code keys} and {@code cells}, a live table's or a {@link Shape}'s, counts
-         * towards the totals of name {@code id}: an entry of that name with an ended occurrence, not the TASKS
-         * entry of submits, and not a SPANS entry anchored at a row past the {@code rows} read.
-         */
+        /** Whether entry {@code e} counts towards the totals of {@code id}: an ended occurrence of it, not TASKS. */
         static boolean counts(int[] keys, long[] cells, int e, int id, int rows) {
             int k = e * KEY, kind = keys[k + KIND];
             return keys[k + NAME] == id && cells[e * CELLS + COUNT] != 0 && kind != TASKS && (kind != SPANS || keys[k] < rows);
@@ -2815,21 +2594,14 @@ public final class Tempo {
             c[b + WAIT_MAX] = Math.max(c[b + WAIT_MAX], q[a + WAIT_MAX]);
         }
 
-        /**
-         * The hash of a key with its scope, so the entries of one name in many blocks (a block called many
-         * times, each with a folded span or task) spread over the index instead of sharing one probe chain:
-         * a find costs the same however many blocks the lane has seen.
-         */
+        /** The hash of a key with its scope, so the entries of one name in many blocks do not share a probe chain. */
         private static int hash(int anchor, int lane, int parent, int name, int kind, Trace scope) {
             int h = ((((anchor * 31 + lane) * 31 + parent) * 31 + name) * 31 + kind) * 31 + scopeKey(scope);
             h *= 0x9E3779B9;
             return h ^ (h >>> 16);
         }
 
-        /**
-         * A stable number for a scope: the row of its span, unique in its lane and set before it is a scope
-         * anywhere (the trace's root is row 0).
-         */
+        /** A stable number for a scope: the row of its span, unique in its lane and set before it is a scope. */
         static int scopeKey(Trace s) {
             return s.row;
         }
@@ -2974,10 +2746,7 @@ public final class Tempo {
             }
         }
 
-        /**
-         * Whether aggregate {@code e} is a node of the tree: a SPANS or TASKS entry with an occurrence, not
-         * (in a live copy) anchored at a row this copy does not have. RAN and UNRUN entries are merged.
-         */
+        /** Whether aggregate {@code e} is a node: a SPANS or TASKS entry with an occurrence, anchored in the copy. */
         boolean shown(int e) {
             int k = e * Aggs.KEY;
             return aggKey[k + Aggs.KIND] <= Aggs.TASKS && aggCell[e * Aggs.CELLS + Aggs.COUNT] > 0 && aggKey[k] < rows;
@@ -3007,11 +2776,7 @@ public final class Tempo {
             aggThread[t] = aggThread[t] == NONE || aggThread[t] == from.lane ? from.lane : MIXED;
         }
 
-        /**
-         * Adds the handoffs of each TASKS entry that never started: no duration, waiting from their submit
-         * until {@code now}. Their count and submit sum are what the merge left of the entry's; their longest
-         * wait counts from the entry's first submit, kept within the wait sum.
-         */
+        /** Adds the handoffs of each TASKS entry that never started: no duration, waiting until {@code now}. */
         void settle(long now) {
             for (int t = 0; t < aggs; t++) {
                 int b = t * Aggs.CELLS;
@@ -3041,10 +2806,7 @@ public final class Tempo {
             return start[inline(x) ? x + 1 : x];
         }
 
-        /**
-         * Whether handoff row {@code r} ran inline (caller-runs): its task began on the submitting thread
-         * under the handoff's parent as the lane's next row. A task cancelled before it began never did.
-         */
+        /** Whether handoff row {@code r} ran inline: its task began as the next row, under the handoff's parent. */
         boolean inline(int r) {
             return begun(r) && bodyLane[r] == lane && bodyRow[r] == r + 1 && parent[r + 1] == parent[r]
                     && (flags[r + 1] & UNRUN) == 0;
@@ -3068,17 +2830,11 @@ public final class Tempo {
             return r < rows && bodyLane != null && bodyLane[r] >= 0;
         }
 
-        /**
-         * Child lists in start order. Rows are mostly added in that order; one that starts before siblings
-         * added earlier (a phase named after the fact) goes before them, a phase
-         * named after the fact also before those that started with it. Aggregates join their parent's list
-         * in start order.
-         */
         int nodes() {
             return rows + 1 + aggs;
         }
 
-        /** The child lists of this lane's own nodes; then they are numbered from {@code base}. */
+        /** The child lists of this lane's own nodes in start order, numbered from {@code base}. */
         void tree() {
             int top = rows, nodes = nodes();
             int[] last = new int[rows + 1], prev = new int[rows];
@@ -3109,11 +2865,9 @@ public final class Tempo {
         }
 
         /**
-         * Puts each shown aggregate into the child list of its parent: its anchor row, or for an aggregate
-         * nested in another folded span the first shown aggregate of that name under the same anchor (created
-         * when that span opened, so before this one). Without an anchor (folded in a folded task) it is a
-         * top-level node of the lane. One pass, the first shown entry of each (anchor, name) kept in an open
-         * addressing table, made only if some aggregate is nested.
+         * Puts each shown aggregate into the child list of its parent: its anchor row, or, nested in another
+         * folded span, the first shown aggregate of that name under the same anchor; without an anchor it is a
+         * top-level node of the lane.
          */
         private void attachAggregates() {
             boolean nested = false;
@@ -3166,13 +2920,10 @@ public final class Tempo {
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * An immutable copy of a trace stitched into one tree: its lanes, their aggregates and the lane-less
-     * totals as they were when {@link Trace#snapshot()} took it; of a nested trace, the copy renders
-     * its subtree, with times from its start. It references no lane, so it stays
-     * complete after {@link Trace#release()}, and any thread may read it. Taken after release it is empty.
-     *
-     * <p>A handoff row is drawn as one record with the task linked to it (submit time, queue wait, the
-     * task's duration, thread and children); a handoff without a task is drawn never started.
+     * An immutable copy of a trace stitched into one tree, as {@link Trace#snapshot()} took it; of a block,
+     * its subtree, with times from its start. It references no lane, so it stays complete after {@link
+     * Trace#release()}, and any thread may read it; its methods read as the trace's do at that instant. A
+     * handoff row is drawn as one record with the task linked to it; a handoff without a task, never started.
      */
     public static final class Snapshot {
         static final Snapshot EMPTY = new Snapshot();
@@ -3199,18 +2950,12 @@ public final class Tempo {
             subtree = false;
         }
 
-        /**
-         * The trace now, or {@link #EMPTY} once it is released. A copy racing {@link Trace#release()} may
-         * read chunks that went back to the pool; it is thrown away, also when what it read made it fail.
-         */
+        /** The trace now, or {@link #EMPTY} once released; a copy racing {@link Trace#release()} is thrown away. */
         static Snapshot of(Context ctx) {
             return of(ctx, 0, 0, null);
         }
 
-        /**
-         * The subtree of {@code row} in lane {@code lane}, the row of self-contained block {@code block}, with
-         * the block's totals and output settings; with {@code block} null the whole trace.
-         */
+        /** The subtree of {@code row} in lane {@code lane}, the row of {@code block}; with it null the trace. */
         static Snapshot of(Context ctx, int lane, int row, Trace block) {
             if (ctx.released || ctx.id < 0) return EMPTY;
             boolean subtree = block != null;
@@ -3301,10 +3046,7 @@ public final class Tempo {
             }
         }
 
-        /**
-         * Of a block's snapshot, the rows its totals read, as {@link Context#total(int, Trace)} reads them in
-         * place: by lane id and row. Computed on the first {@link #total}; threads racing to it compute the same.
-         */
+        /** Of a block's snapshot, the rows its totals read, by lane id and row; made by the first {@link #total}. */
         private boolean[][] rowIn() {
             boolean[][] in = rowIn;
             if (in != null) return in;
@@ -3361,21 +3103,18 @@ public final class Tempo {
             return s.next[x - s.base];
         }
 
-        /**
-         * The shape of the lane in a {@code laneId << 32 | row} link; null if not read. A live render can
-         * see a link to a lane registered after it read the registry.
-         */
+        /** The shape of the lane in a {@code laneId << 32 | row} link; null if not read (registered after the read). */
         private Shape shape(long link) {
             int id = (int) (link >>> 32);
             return id < shapes.length ? shapes[id] : null;
         }
 
         /**
-         * Visits every span in pre-order with a reused, read-only view: the lane roots of each lane, by
-         * lane id, are the top level, with the aggregates of spans folded in a folded task begun outside
-         * the trace, which have no recorded span to hang from. Spans open when the snapshot was taken are
-         * clamped to that instant. Aggregates ({@link SpanView#aggregate()}) come among their parent's
-         * children in start order; those of folded handoffs gather the tasks from every thread.
+         * Visits every span in pre-order with a reused, read-only view. The root is the top level, then the
+         * summary rows of a lane that have no recorded span to hang from (folded in a folded task). Spans
+         * open when the snapshot was taken end at that instant; a handoff is one span on the thread that ran
+         * its task. Summary rows ({@link SpanView#aggregate()}) come among their parent's children in start
+         * order; those of folded handoffs gather the tasks from every thread.
          */
         public void forEachSpan(SpanVisitor visitor) {
             SpanView v = new SpanView();
@@ -3489,10 +3228,7 @@ public final class Tempo {
             visitor.visit(v);
         }
 
-        /**
-         * Like {@link Trace#total(Name)}, as the snapshot was taken: of the whole trace, or of a nested one's
-         * subtree, as that trace's total reads it.
-         */
+        /** Like {@link Trace#total(Name)}. */
         public Total total(Name name) {
             if (name == null) return Total.EMPTY;
             int id = name.id;
@@ -3554,38 +3290,32 @@ public final class Tempo {
             return Lane.duration(s.dur[r], s.start[r], now);
         }
 
-        /**
-         * The {@code Tempo-Timing} header value, as specified in {@code FORMAT.md}, at most
-         * {@link Options#headerBytes} long (see {@link Trace#toHeader()}); empty if taken after release.
-         */
+        /** Like {@link Trace#toHeader()}. */
         public String toHeader() {
             return Header.of(this, headerBytes);
         }
 
-        /** Like {@link Trace#toHeader(int)}: at most {@code maxBytes} long; empty if taken after release. */
+        /** Like {@link Trace#toHeader(int)}. */
         public String toHeader(int maxBytes) {
             return Header.of(this, maxBytes);
         }
 
-        /**
-         * The {@code Tempo-Link} header value (see {@link Trace#toLink()}), carrying {@link #toHeader()};
-         * empty if taken after release.
-         */
+        /** Like {@link Trace#toLink()}. */
         public String toLink() {
             return toLink(null);
         }
 
-        /** Like {@link Trace#toLink(String)}; empty if taken after release. */
+        /** Like {@link Trace#toLink(String)}. */
         public String toLink(String base) {
             return Link.of(Link.base(base), toHeader());
         }
 
-        /** Like {@link Trace#forEachTop}, as the snapshot was taken. */
+        /** Like {@link Trace#forEachTop}. */
         public void forEachTop(TopVisitor visitor) {
             tops().forEach(visitor);
         }
 
-        /** Like {@link Trace#toRuntime(int)}, as the snapshot was taken. */
+        /** Like {@link Trace#toRuntime(int)}. */
         public String toRuntime(int digits) {
             return tops().runtime(digits);
         }
@@ -3595,7 +3325,7 @@ public final class Tempo {
             return tops().runtime(digits, totalNanos);
         }
 
-        /** Like {@link Trace#toServerTiming()}, as the snapshot was taken. */
+        /** Like {@link Trace#toServerTiming()}. */
         public String toServerTiming() {
             return tops().serverTiming();
         }
@@ -3624,10 +3354,7 @@ public final class Tempo {
 
     // ---------------------------------------------------------------------------------------------
 
-    /**
-     * The root's labelled phases (name, label, start, duration) and the root's wall time, read once for
-     * the {@code Runtime} and {@code Server-Timing} renderers.
-     */
+    /** The root's labelled phases and wall time, for the {@code Runtime} and {@code Server-Timing} renderers. */
     static final class Tops {
         static final Tops EMPTY = new Tops();
 
@@ -3739,13 +3466,10 @@ public final class Tempo {
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * Writes a {@link Snapshot} as a {@code Tempo-Timing} v1 value in the canonical form of FORMAT.md §7.
-     * Two walks over the stitched tree: the first numbers the threads and names the records use, the
-     * second writes the records into the one builder. Records deeper than {@link #MAX_DEPTH} (wire depth
-     * adds up along handoff chains), the aggregates of folded spans nested in others (the wire has
-     * no children under an aggregate) and the lane-level nodes besides the root (aggregates of a folded
-     * task that had no recorded span to hang them from) are left out with their subtrees and counted as
-     * dropped, like a non-finite attribute value: a record at depth 35 stands for its whole subtree. Every
+     * Writes a {@link Snapshot} as a {@code Tempo-Timing} v1 value in the canonical form of FORMAT.md §7, in
+     * two walks: the first numbers the threads and names, the second writes the records. Records deeper
+     * than {@link #MAX_DEPTH}, aggregates nested in aggregates (the wire has no children under one) and
+     * the lane-level nodes besides the root are left out with their subtrees and counted as dropped. Every
      * occurrence in an aggregate on the wire counts as folded (FORMAT.md §4), as do folded spans and tasks
      * still open. A value over its limit goes down the {@link Ladder}.
      */
@@ -3783,11 +3507,7 @@ public final class Tempo {
             laneIndex = new int[snap.shapes.length];
         }
 
-        /**
-         * The value of {@code s}, at most {@code maxBytes} long when {@code maxBytes >= 256}: as it is if it
-         * fits, else the first step of the {@link Ladder} that fits (FORMAT.md §7.1); below 256 bytes, or
-         * if no step fits, the fallback. Empty without a root.
-         */
+        /** The value of {@code s} in at most {@code maxBytes}, as {@link Trace#toHeader(int)}; empty without a root. */
         static String of(Snapshot s, int maxBytes) {
             StringBuilder b = borrow(maxBytes);
             try {
@@ -3836,10 +3556,7 @@ public final class Tempo {
             return max + 1;
         }
 
-        /**
-         * The first walk: numbers the threads and names the records use and counts what is folded and
-         * dropped; false if the snapshot has no root. The second walk follows with {@code records} reset.
-         */
+        /** The first walk: numbers threads and names, counts what is folded and dropped; false without a root. */
         private boolean prepare() {
             snap.forEachSpan(this);
             if (records == 0) return false;
@@ -3981,11 +3698,7 @@ public final class Tempo {
             if (folded > 0 || dropped > 0) b36(b36(b.append(";x="), folded).append('.'), dropped);
         }
 
-        /**
-         * The record's start in microseconds from the root's, which is the trace's zero point, as a decoder
-         * reads it: delta-coded against its previous sibling or its parent, so never before them. An inline
-         * handoff is a plain child from when it began (FORMAT.md §6.5).
-         */
+        /** The record's start in microseconds, delta-coded against its previous sibling or parent (FORMAT.md §6.5). */
         private long start(SpanView v) {
             int d = v.depth;
             long start = Math.max(cur[d], us(v.start + (v.inline ? v.wait : 0)));
@@ -4027,10 +3740,7 @@ public final class Tempo {
             }
         }
 
-        /**
-         * A task cancelled before it began, or an aggregate of such tasks and tasks never started: no thread
-         * ran it, so it sits on its parent's (FORMAT.md §6.5).
-         */
+        /** A task cancelled before it began or never started, or their aggregate: on its parent's thread (§6.5). */
         private static boolean unrun(SpanView v) {
             return (v.flags & UNRUN) != 0;
         }
@@ -4162,8 +3872,8 @@ public final class Tempo {
      * <li>drop depth 2: the root and its children remain.</li>
      * </ol>
      * The tables shrink to what the remaining records use. A record left out counts as dropped, an
-     * aggregate by its count, which then no longer counts as folded; a record folded counts as folded.
-     * It reads only values its own encoder wrote, so it checks nothing.
+     * aggregate by its count, which then no longer counts as folded. It reads only values its own encoder
+     * wrote, so it checks nothing.
      */
     static final class Ladder {
         private static final int F = 1, P = 64; // failed, phase
@@ -4354,10 +4064,7 @@ public final class Tempo {
             return groups.toArray(new int[0][]);
         }
 
-        /**
-         * Folds the records of group {@code g} into its first one to fold, which keeps its place and start;
-         * their subtrees are dropped. False if an earlier fold dropped the group.
-         */
+        /** Folds group {@code g} into its first record, dropping their subtrees; false if already dropped. */
         private boolean fold(int[] g) {
             int t = g[1], th = thread[t], fl = -1;
             if (removed[t]) return false;
@@ -4489,14 +4196,15 @@ public final class Tempo {
 
     /**
      * One request's recording, and its outermost span: {@code t.span(n)} opens a child as {@code
-     * Tempo.span(n)} does. Not pooled. Reads stay valid after {@link #close()} until {@link #release()}.
+     * Tempo.span(n)} does. Not pooled. Reads stay valid after {@link #close()} until {@link #release()}; a
+     * render reads a {@link #snapshot()}, so the spans still open end at one instant.
      *
-     * <p>A trace started inside another one ({@link Tempo#trace(Name, Options)}) joins it as a subtree and
-     * works as a self-contained block: for the block it behaves as if it were top-level. Its {@link
-     * #total} covers its own subtree, its tasks on other threads included; it renders that subtree with its own {@link Options#headerBytes}; its {@link Options#strict}, {@link Options#cpu} and {@link Options#budget} (a
-     * sub-budget) hold inside it and in its tasks. What its options leave unset comes from the outer trace
-     * (see {@link Options}). A task belongs, with everything in it, to the block it was submitted from,
-     * wherever it runs. The outer trace still counts and draws everything, the block's spans with the rest.
+     * <p><b>Self-contained blocks.</b> A trace started on a thread inside another trace joins it as a
+     * subtree, a block, which works for that subtree as if it were top-level: its totals and renders are
+     * the subtree's, its tasks on other threads included (a task belongs with everything in it to where it
+     * was submitted, wherever it runs), and its {@link Options} hold in the subtree. The outer trace still
+     * counts and draws everything. A block's row is drawn whatever the budget; {@link #release()} of a block
+     * does nothing. Blocks nest, and opening one allocates its {@code Trace}.
      *
      * <pre>{@code
      * static final Tempo.Options BLOCK = Tempo.Options.DEFAULTS.budget(64);
@@ -4517,10 +4225,8 @@ public final class Tempo {
 
         Consumer<String> printer;     // printOnClose; written and read by the owner thread
 
-        // The scope: what the trace's subtree records by, and what it keeps. A trace's root is the scope of
-        // the whole trace (Context#root); a nested trace is a block, a scope of its own inside up's, which the
-        // lane carries while it is open and its tasks carry where they run (Lane#scope). Effective values:
-        // a block's strictness and CPU setting already include its enclosing scope's where they apply.
+        // The scope: what the trace's subtree records by, and what it keeps; a block's inside up's, carried
+        // by its lane while open and by its tasks where they run (Lane#scope). Effective values.
         final Trace up;               // the enclosing scope; null for the trace's root. A block renders its subtree, releases nothing
         final boolean strict;         // strict here: its own, or any enclosing scope's
         final boolean cpu;            // CPU time of lane roots and of the spans that ask
@@ -4564,10 +4270,7 @@ public final class Tempo {
             headerBytes = o.isSet(Options.HEADER_BYTES) ? o.headerBytes : up.headerBytes;
         }
 
-        /**
-         * {@link Tempo#trace}: {@code options} never null, {@code zero} the clock read first, {@code text} the
-         * name when given as a String.
-         */
+        /** {@link Tempo#trace}: {@code zero} the clock read first, {@code text} the name when given as a String. */
         static Trace open(Name name, String text, Options options, long zero) {
             ThreadSlot slot = SLOT.get();
             Lane cur = slot.current;
@@ -4585,10 +4288,7 @@ public final class Tempo {
             return t;
         }
 
-        /**
-         * A trace started inside the trace of {@code cur}, the thread's current lane: a block, a span of it on
-         * top whose subtree is a scope of its own, inside the lane's scope. The one object of the call.
-         */
+        /** A block of the trace of {@code cur}, the thread's current lane: a span on top, a scope of its own. */
         private static Trace nest(Lane cur, Name name, String text, Options options) {
             Context ctx = cur.ctx;
             Trace t = new Trace(cur, ctx, cur.depth, cur.scope, options);
@@ -4603,10 +4303,7 @@ public final class Tempo {
             return cpu;
         }
 
-        /**
-         * Hands a lane up to one block of this scope's budget, taken from every enclosing scope's too: a
-         * block draws at most its own budget and never more than the trace has left. 0 when spent.
-         */
+        /** Hands a lane up to one block of this scope's budget, taken from every enclosing one's too; 0 if spent. */
         int credits() {
             return take(block);
         }
@@ -4696,10 +4393,7 @@ public final class Tempo {
             return false;
         }
 
-        /**
-         * The name of a {@code String} parameter: interned in the global table; past its cap {@code <other>},
-         * counted as misuse in this scope. {@code null} stays null, for the caller to count.
-         */
+        /** The name of a {@code String} parameter, interned; past the cap {@code <other>} (misuse); null stays null. */
         Name nameOf(String text) {
             if (text == null) return null;
             Name n = Name.intern(text, true);
@@ -4707,10 +4401,7 @@ public final class Tempo {
             return n;
         }
 
-        /**
-         * The name of a trace, block or task given as {@code given} or, if not null, as {@code text} ({@link
-         * #nameOf(String)}); null is misuse in this scope, recorded as {@code ?}. {@link #nameFlags} flags it.
-         */
+        /** The name given as {@code given} or, if not null, as {@code text}; null is misuse, recorded as {@code ?}. */
         Name nameOf(Name given, String text) {
             Name n = text != null ? nameOf(text) : given;
             return n != null ? n : unnamed();
@@ -4737,29 +4428,22 @@ public final class Tempo {
         // ---- the public API ----
 
         /**
-         * Returns the trace's buffers to the pool. Optional and idempotent; afterwards every read is empty
-         * and never throws, so take a {@link #snapshot()} first to render later. A thread still inside a
-         * task of this trace keeps its lane until the task ends; tasks begun after release record nothing,
-         * and still cancel.
-         * On a block it does nothing: the buffers are the outer trace's, released with it.
+         * Returns the trace's buffers to the pool; optional and idempotent. Take a {@link #snapshot()} first
+         * to render later. A thread still inside a task of this trace keeps its lane until the task ends;
+         * tasks begun after release record nothing, and still cancel.
          */
         public void release() {
             if (lane != null && up == null) ctx.release();
         }
 
         /**
-         * Count, sum, mean and extremes of every timed occurrence of {@code name} that ended: spans and
-         * tasks (drawn, folded over the budget or undrawn at a cap), phases and {@link Span#add};
-         * and the queue waits of its tasks, of tasks left unrecorded at a cap, begun or cancelled. The numbers are
-         * the same whatever the trace drew. Exact once the contributing threads are done, best effort while
-         * they run; empty after release. Reads the lanes in place: no copy, one allocation, time linear in
-         * the trace's rows, events and aggregates. On a block, those of the block's subtree, its tasks on
-         * other threads included (a task counts where it was submitted, wherever it ran), computed when read,
-         * so recording pays nothing for it. The read is as large as the block: its rows, events and
-         * aggregates on its own lane from its start to its end, and the lanes its tasks ran on; it allocates
-         * one bit per row read and a few small arrays. Blocks fill at most three quarters of a lane's 4,096
-         * aggregate entries; a block's occurrences past that count in the enclosing scope's totals instead,
-         * so the block's undercount while the trace's stay exact.
+         * Count, sum, mean and extremes of every timed occurrence of {@code name} that ended (spans and
+         * tasks, drawn or folded, phases and {@link Span#add}), and the queue waits of its tasks, begun or
+         * cancelled: the same whatever the trace drew. Exact once the contributing threads are done, best
+         * effort while they run. Reads the lanes in place, in time linear in the trace's rows, events and
+         * aggregates; a block's read is as large as the block. Blocks fill at most three quarters of a lane's
+         * 4,096 aggregate entries; past that a block's occurrences count in the enclosing scope's totals, so
+         * the block's undercount while the trace's stay exact.
          */
         public Total total(Name name) {
             if (name == null || lane == null) return Total.EMPTY;
@@ -4771,45 +4455,33 @@ public final class Tempo {
             return total(Name.find(name));
         }
 
-        /**
-         * The {@code Tempo-Timing} header value, as specified in {@code FORMAT.md}: one line of at most
-         * {@link Options#headerBytes} bytes, see {@link #toHeader(int)}. Renders a {@link #snapshot()}, so
-         * spans still open end at one instant; empty after release.
-         */
+        /** The {@code Tempo-Timing} header value in at most {@link Options#headerBytes}; see {@link #toHeader(int)}. */
         public String toHeader() {
             return snapshot().toHeader();
         }
 
         /**
-         * The {@code Tempo-Timing} header value in at most {@code maxBytes} bytes, for a limit shared with
-         * other headers: a value that fits is written whole; one that does not goes down the ladder of
-         * FORMAT.md §7.1, stopping at the first step that fits: same-name siblings fold into aggregates
-         * (largest group first, failed ones and the slowest kept), then the deepest levels go down to
-         * depth 2, then the attributes, then depth 2. What is left out is counted in {@code x=}. Below 256
-         * bytes, or if no step fits, the value is the fallback {@code v1;x=0.<n>;T=%3F;N=%3F;S=00.0.<dur>;e=1},
-         * which a limit below 256 may not hold. The {@code Runtime} and {@code Server-Timing} headers and this
-         * one share a limit like this:
+         * The {@code Tempo-Timing} header value in at most {@code maxBytes} bytes: whole if it fits, else the
+         * first step of the ladder of FORMAT.md §7.1 that fits, what is left out counted in {@code x=}; below
+         * 256 bytes, or if no step fits, the fallback {@code v1;x=0.<n>;T=%3F;N=%3F;S=00.0.<dur>;e=1}. The
+         * {@code Runtime} and {@code Server-Timing} headers and this one share a limit like this:
          *
          * <pre>{@code
          * String runtime = t.toRuntime(3), timing = t.toServerTiming();
          * int left = limit - runtime.length() - timing.length(); // minus the header names, if the limit counts them
          * response.header("Runtime", runtime).header("Server-Timing", timing).header("Tempo-Timing", t.toHeader(left));
          * }</pre>
-         *
-         * Empty after release.
          */
         public String toHeader(int maxBytes) {
             return snapshot().toHeader(maxBytes);
         }
 
         /**
-         * The {@code Tempo-Link} header value, as specified in {@code FORMAT.md} section 9: a URL of the web
-         * viewer whose fragment carries {@link #toHeader()} compressed, so one click opens the trace and the
-         * trace never reaches the viewer's server. The viewer is the system property {@code tempo.linkBase},
-         * else the base the library was built with: {@code -PlinkBase}, else the GitHub Pages site of the
-         * repository it was built from ({@code GITHUB_REPOSITORY} in GitHub Actions, else the git remote
-         * {@code origin}), {@code https://dualuse.github.io/tempo/} for this one. A copy of this file built
-         * elsewhere uses that address. Empty after release.
+         * The {@code Tempo-Link} header value (FORMAT.md section 9): a URL of the web viewer whose fragment
+         * carries {@link #toHeader()} compressed, so the trace never reaches the viewer's server. The viewer
+         * is the system property {@code tempo.linkBase}, else the base the library was built with ({@code
+         * -PlinkBase}, else the GitHub Pages site of the repository it was built from), else {@code
+         * https://dualuse.github.io/tempo/}.
          */
         public String toLink() {
             return snapshot().toLink();
@@ -4825,30 +4497,18 @@ public final class Tempo {
             return snapshot().toLink(base);
         }
 
-        /**
-         * Visits every recorded span in pre-order with a reused, read-only view, from a {@link #snapshot()}.
-         * Spans still open are clamped to one {@code now} taken for the whole walk. A handoff is one span on
-         * the thread that ran its task, see {@link SpanView#handoff()}. Nothing is visited after release.
-         */
+        /** Visits every recorded span in pre-order with a reused, read-only view; see {@link Snapshot#forEachSpan}. */
         public void forEachSpan(SpanVisitor visitor) {
             snapshot().forEachSpan(visitor);
         }
 
-        /**
-         * An immutable copy of the trace as it is now, which stays readable after {@link #release()}: take
-         * it before releasing when the trace is rendered later. Of a block, its subtree, with times from its
-         * start, its totals and its output settings. Empty after release.
-         */
+        /** An immutable copy of the trace as it is now, readable after {@link #release()}; of a block, its subtree. */
         public Snapshot snapshot() {
             if (lane == null) return Snapshot.EMPTY;
             return Snapshot.of(ctx, lane.id, row, up != null ? this : null);
         }
 
-        /**
-         * Visits the labelled phases of the trace's root ({@link Phase#label}) in start order, with their
-         * name, label, start from the trace's start and duration; an open phase lasts until now. Reads the
-         * trace's lane in place.
-         */
+        /** Visits the labelled phases of the trace's root ({@link Phase#label}) in start order. */
         public void forEachTop(TopVisitor visitor) {
             tops().forEach(visitor);
         }
@@ -4856,9 +4516,8 @@ public final class Tempo {
         /**
          * The {@code Runtime} text {@code <total>s = <d1>s (<label1>) + ... + <dn>s (<labeln>)}, or {@code
          * <total>s} without labelled phases (see {@link #forEachTop}). The total is the trace's wall time,
-         * up to now while it is open. Each phase prints its label. Durations are
-         * seconds with {@code digits} fixed decimals, rounded half up, or with {@code digits = -1} as
-         * {@code Double.toString(nanos / 1e9)} prints them. After release: just the total, {@code 0}.
+         * up to now while it is open. Durations are seconds with {@code digits} fixed decimals, rounded half
+         * up, or with {@code digits = -1} as {@code Double.toString(nanos / 1e9)} prints them.
          */
         public String toRuntime(int digits) {
             return tops().runtime(digits);
@@ -4870,10 +4529,9 @@ public final class Tempo {
         }
 
         /**
-         * A W3C {@code Server-Timing} value: one {@code <token>;dur=<ms>} per labelled phase (see
-         * {@link #forEachTop}), then {@code total;dur=<ms>}, joined by {@code ", "}. The token is the
-         * phase's name lower-cased with each run of characters outside {@code [a-z0-9]} replaced by
-         * {@code -}; durations are milliseconds with three decimals, rounded half up.
+         * A W3C {@code Server-Timing} value: one {@code <token>;dur=<ms>} per labelled phase, then {@code
+         * total;dur=<ms>}, joined by {@code ", "}; the token is the phase's name lower-cased, each run outside
+         * {@code [a-z0-9]} a {@code -}; milliseconds with three decimals, rounded half up.
          */
         public String toServerTiming() {
             return tops().serverTiming();
@@ -4890,9 +4548,8 @@ public final class Tempo {
 
         /**
          * Passes {@code <label>: } and the {@link #toRuntime(int) toRuntime(-1)} text to {@code out} as one
-         * line when the trace closes, or at once if it has closed; no prefix for a {@code null} label. Only
-         * on the owner thread; a throwable from {@code out} is caught and counted as misuse (strict mode
-         * throws an {@link AssertionError} with it once the trace has closed).
+         * line when the trace closes, or at once if it has closed; no prefix for a {@code null} label. Owner
+         * thread only; a throwable from {@code out} is misuse, thrown in strict mode once the trace has closed.
          */
         public Trace printOnClose(Consumer<String> out, String label) {
             if (lane == null) return this;
@@ -4925,10 +4582,7 @@ public final class Tempo {
             return ctx.folded();
         }
 
-        /**
-         * Occurrences in blocks that went to an enclosing scope's totals for want of room in a lane's
-         * aggregates (see {@link Aggs#SCOPED}): the trace's totals have them, the blocks' do not.
-         */
+        /** Occurrences in blocks that went to an enclosing scope's totals for want of room ({@link Aggs#SCOPED}). */
         int unattributed() {
             return ctx.unattributedCount();
         }
@@ -4937,20 +4591,16 @@ public final class Tempo {
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * Anything timed: a {@link Span}, a {@link Phase} or a {@link Task}. It has a name and a start, and its
-     * duration is {@link #elapsedNanos()}; numbers and the failed flag attach to it. A task's own time is
-     * its queue wait; its run is timed by its span.
+     * Anything timed: a {@link Span}, a {@link Phase} or a {@link Task}. Its reads work on any thread, best
+     * effort off the owner, and are 0 or null on a no-op and after release.
      */
     public abstract static class Timing {
         Timing() {}
 
-        /** The name; null on {@link Tempo#NOOP} and when nothing is kept (see each type). Any thread. */
+        /** The name. */
         public abstract Name name();
 
-        /**
-         * The start, in nanoseconds from the trace's start; 0 outside a trace, after release, and when
-         * nothing is kept (see each type). Any thread, best effort off the owner.
-         */
+        /** The start, in nanoseconds from the trace's start. */
         public abstract long startNanos();
 
         /** Attaches a number. */
@@ -4976,40 +4626,31 @@ public final class Tempo {
     }
 
     /**
-     * Same-thread handle to a span. A recorded span has a handle of its own for the whole trace: {@link
-     * #set}, {@link #fail}, {@link #cancel} and {@link #waiting} work after close too, as in the catch block
-     * right after, until the trace is released. A span folded past the budget shares one handle with the
-     * others at its depth on that thread: it keeps no attributes, and flags only
-     * while it is open. The other calls after close, and every call on a foreign thread, are ignored and
-     * counted as misuse, and methods that open spans then return {@link #NOOP}.
-     *
-     * <p>Once its trace is released, the thread pools the handle and later issues it to a span of another
-     * trace. A call through it while it sits in the pool is stale: ignored and counted as misuse in the
-     * released trace. A call after the handle was issued again acts on the new span, undetected; so keep a
-     * handle inside the block that opened it. {@link Options#strict} never pools a handle, so there every
-     * stale call throws.
+     * Same-thread handle to a span (see {@link Tempo}, "Handles"). {@link #set}, {@link #fail}, {@link
+     * #cancel} and {@link #waiting} work after close too, as in the catch block right after; a span folded
+     * past the budget keeps no attributes, and flags only while it is open. Other calls after close are
+     * misuse, and the methods that open spans then return {@link #NOOP}. A call through a handle the thread
+     * pooled and issued again acts on the new span, undetected: keep a handle inside the block that opened
+     * it.
      *
      * <p>A span opens children only as the innermost open span of its thread: opening one under a span with
-     * others open above it closes those first, flagged healed, and counts as misuse (strict mode throws).
-     * Its {@link #phase phases} section its own timeline and open nothing, so they work at any time while
-     * it is open.
+     * others open above it closes those first, flagged healed (misuse). Its {@link #phase phases} section
+     * its own timeline and open nothing, so they work at any time while it is open.
      */
     public static class Span extends Timing implements AutoCloseable {
         private static final VarHandle STAMP = Handles.field(Span.class, "stamp", long.class);
 
         static final String STALE = "span used after its trace was released";
 
-        // The binding, written by the owner when it issues the handle (bind) and by a retiring lane when the
-        // handle goes back to the pool (detach). The stamp is the id of the trace the handle is issued in, 0
-        // while it is pooled; it is written last on bind and first on detach, so a reader on another thread
-        // that reads the same stamp before and after the binding read it whole.
+        // The binding, written by the owner as it issues the handle (bind) and by a retiring lane as it pools
+        // it (detach). The stamp, the trace's id or 0 while pooled, is written last on bind and first on
+        // detach, so a reader that reads the same stamp before and after the binding read it whole.
         Lane lane;
         Context ctx;
         Thread owner;
         AtomicInteger misuses; // of the trace it was last issued in; kept while pooled, for stale uses
-        // The scope its children open in, as its lane's was when it was issued (a frame's when it opened): the
-        // innermost self-contained block, or the trace's own root; a block's is the block itself. Its
-        // strictness decides every misuse of it. Context.NONE's root while pooled.
+        // The scope its children open in, as its lane's was when it was issued; a block's is the block itself.
+        // Its strictness decides every misuse of it. Context.NONE's root while pooled.
         Trace scope;
         int depth;
         @SuppressWarnings("unused") private long stamp; // via STAMP
@@ -5046,10 +4687,7 @@ public final class Tempo {
             STAMP.setRelease(this, c.id);
         }
 
-        /**
-         * The lane retiring: takes the handle off its trace before it is pooled, so the pool keeps no lane
-         * or trace alive and every use from now until the next {@link #bind} is stale. Any thread.
-         */
+        /** The lane retiring: takes the handle off its trace before it is pooled; stale until the next bind. */
         void detach() {
             STAMP.setOpaque(this, 0L);
             VarHandle.storeStoreFence();
@@ -5079,10 +4717,7 @@ public final class Tempo {
             return scope.strict;
         }
 
-        /**
-         * Opens a child span, as {@link Tempo#span(Name)} does; in a folded task begun outside the trace,
-         * which has no row to hang it from, folded.
-         */
+        /** Opens a child span, as {@link Tempo#span(Name)} does. */
         public Span span(Name name) {
             Lane l = top();
             return l == null ? NOOP : l.openSpan(name, 0);
@@ -5099,10 +4734,7 @@ public final class Tempo {
             return span(Name.EMPTY);
         }
 
-        /**
-         * The lane, for a child to open on top: null unless {@link #live()}; with spans open above this one,
-         * those are closed first, healed (misuse).
-         */
+        /** The lane, for a child to open on top: null unless {@link #live()}; spans open above closed, healed. */
         private Lane top() {
             if (!live()) return null;
             Lane l = lane;
@@ -5132,9 +4764,9 @@ public final class Tempo {
 
         /**
          * Starts a phase of this span: a labelled section of its timeline, not a parent of anything. It ends
-         * the open phase at the same instant, so two phases in a row share one clock read; otherwise it
-         * starts now, and the time since the last boundary stays unphased. The span's children stay its children and may cross phase boundaries. A phase counts towards the
-         * totals of its name, also on a folded or undrawn span, which draws none.
+         * the open phase at the same instant; otherwise the time since the last boundary stays unphased.
+         * The span's children may cross phase boundaries. A phase counts towards the totals of its name,
+         * also on a folded span, which draws none.
          */
         public Phase phase(Name name) {
             return phase(name, 0);
@@ -5164,10 +4796,9 @@ public final class Tempo {
         }
 
         /**
-         * Ends the open phase, which must be {@code name}: with another one open it ends under its own name,
-         * flagged and counted as misuse (strict mode throws). With none open, it names the time since the
-         * last boundary (a phase start or end, a lap, or the span's start) as a phase {@code name}. Returns
-         * this span.
+         * Ends the open phase, which must be {@code name}: another one open ends under its own name, flagged
+         * (misuse). With none open, it names the time since the last boundary (a phase start or end, or the
+         * span's start) as a phase {@code name}. Returns this span.
          */
         public Span done(Name name) {
             if (live()) {
@@ -5196,11 +4827,7 @@ public final class Tempo {
             return done(name);
         }
 
-        /**
-         * Measures the thread's CPU time from now until the span closes, when the trace measures CPU
-         * ({@link Options#cpu}); see {@link SpanView#cpuNanos()}. A read costs a system call. On a folded
-         * or undrawn span it adds to the aggregate's CPU time.
-         */
+        /** Measures the thread's CPU time until the span closes, if the trace measures CPU ({@link Options#cpu}). */
         public Span cpu() {
             if (live() && scope.measuresCpu()) lane.sampleCpu(depth);
             return this;
@@ -5211,10 +4838,7 @@ public final class Tempo {
             return Name.UNKNOWN;
         }
 
-        /**
-         * Attaches a number to this span. Also after it closed (e.g. in the catch block right after), until
-         * its trace is released. Ignored on a folded span, which has no row to keep it.
-         */
+        /** Attaches a number to this span, also after it closed; ignored on a folded span. */
         public Span set(Name key, long value) {
             return event(key, ATTR_LONG, value);
         }
@@ -5240,13 +4864,8 @@ public final class Tempo {
         }
 
         /**
-         * Adds one occurrence of {@code name} lasting {@code nanos}, measured elsewhere, to the trace's
-         * totals ({@link Trace#total}). No span is drawn. Any thread, also after close; allocation-free once
-         * the trace has seen the name. In a self-contained block it counts in the block's totals too: on the
-         * thread recording inside the block it goes to its lane's aggregate of the name in the block,
-         * allocation-free; elsewhere (e.g. after the block closed) to lane-less totals
-         * of the block. Ignored outside a trace and after release, and counted as misuse once the handle's
-         * lane has retired too.
+         * Adds one occurrence of {@code name} lasting {@code nanos}, measured elsewhere, to the totals ({@link
+         * Trace#total}) of the trace and of the block this span is in. Any thread, also after close.
          */
         public Span add(Name name, long nanos) {
             // Any thread, so it reads the binding between two reads of the stamp (see bind and detach).
@@ -5276,20 +4895,17 @@ public final class Tempo {
             return add(scope.nameOf(name), nanos);
         }
 
-        /**
-         * Marks the span failed. Also after close, until the trace is released, like {@link #set(Name,
-         * long)}; on a folded span only while it is open.
-         */
+        /** Marks the span failed, also after close; a folded span only while it is open. */
         public Span fail() {
             return flag(FAILED);
         }
 
-        /** Marks the span failed; only the flag is recorded, not the throwable. Also after close, like {@link #fail()}. */
+        /** Like {@link #fail()}; only the flag is recorded, not the throwable. */
         public Span fail(Throwable cause) {
             return flag(FAILED);
         }
 
-        /** Marks the span cancelled or rejected. Also after close, like {@link #fail()}. */
+        /** Marks the span cancelled or rejected, like {@link #fail()}. */
         public Span cancel() {
             return flag(CANCELLED);
         }
@@ -5310,10 +4926,7 @@ public final class Tempo {
             return this;
         }
 
-        /**
-         * Running time while open, the duration once closed; 0 on {@link #NOOP} and after release. Any
-         * thread, best effort off the owner.
-         */
+        /** Running time while open, the duration once closed. */
         public long elapsedNanos() {
             long s = (long) STAMP.getAcquire(this);
             Lane l = lane;
@@ -5322,11 +4935,7 @@ public final class Tempo {
             return r == Lane.FRAME ? l.frameElapsed(this) : l.elapsed(r);
         }
 
-        /**
-         * The span's name; null on {@link Tempo#NOOP} and once the trace is released. A span folded past
-         * the budget shares its handle with the others at its depth, so after it closed
-         * this is the name of the latest of them. Any thread, best effort off the owner.
-         */
+        /** The span's name; of a folded span after it closed, the name of the latest at its depth. */
         @Override
         public Name name() {
             long s = (long) STAMP.getAcquire(this);
@@ -5339,10 +4948,7 @@ public final class Tempo {
             return id < 0 ? null : Name.byId(id);
         }
 
-        /**
-         * The span's start, in nanoseconds from the trace's start: where it opened. 0 on {@link Tempo#NOOP}, outside a trace, once released, and on a folded or undrawn span
-         * once it closed. Any thread, best effort off the owner.
-         */
+        /** The span's start, in nanoseconds from the trace's start; 0 for a folded span once it closed. */
         @Override
         public long startNanos() {
             long s = (long) STAMP.getAcquire(this);
@@ -5358,10 +4964,7 @@ public final class Tempo {
             return l != null && l != Lane.POOLED;
         }
 
-        /**
-         * Ends the span and any span still open above it (flagged healed, counted as misuse). Closing a
-         * {@link Trace} again does nothing.
-         */
+        /** Ends the span and any span still open above it (healed, misuse); closing a Trace again does nothing. */
         @Override
         public void close() {
             Lane l = lane;
@@ -5393,15 +4996,10 @@ public final class Tempo {
 
     /**
      * A labelled section of a span's timeline, from {@link Span#phase}: it ends at the span's next phase,
-     * at {@link #done()} or {@link #lap()}, or when the span ends. It opens nothing; {@link #phase}, {@link
-     * #done()} and {@link #lap()} on it continue its span's sequence, and {@link #done()} returns the span.
-     * {@link #set}, {@link #fail()} and {@link #label} apply to the phase itself, also after it ended, until
-     * the trace is released.
-     *
-     * <p>Like a span's, a recorded phase's handle is its own for the whole trace and pooled by the thread
-     * once the trace is released; a call through it then is ignored and counted as misuse ({@link
-     * Options#strict} throws, and never pools one). The phases of a folded or undrawn span, which draws
-     * none, share one handle per depth: they count towards the totals but keep no attributes.
+     * at {@link #done()}, or when the span ends. It opens nothing; {@link #phase} and {@link #done()} on it
+     * continue its span's sequence. {@link #set}, {@link #fail()} and {@link #label} apply to the phase
+     * itself, also after it ended. Its handle is pooled as a span's is; the phases of a folded span share
+     * one handle per depth, count towards the totals and keep no attributes.
      */
     public static final class Phase extends Timing {
         private static final VarHandle STAMP = Handles.field(Phase.class, "stamp", long.class);
@@ -5409,8 +5007,7 @@ public final class Tempo {
         /** The phase of {@link Tempo#NOOP}: records nothing; its {@link #done()} returns {@link Tempo#NOOP}. */
         public static final Phase NOOP = new Phase();
 
-        // The binding, as for Span: written by the owner when it issues the handle and by a retiring lane when
-        // the handle goes back to the pool; the stamp is the trace's id while issued, 0 while pooled.
+        // The binding, as for Span.
         Lane lane;
         Context ctx = Context.NONE;
         Thread owner;
@@ -5520,11 +5117,7 @@ public final class Tempo {
             return fail();
         }
 
-        /**
-         * The text of this phase in the {@code Runtime} and {@code Server-Timing} headers ({@link
-         * Trace#toRuntime(int)}, {@link Trace#toServerTiming()}), which list the trace's labelled phases.
-         * Also after the phase ended; a second label replaces the first. Null is misuse.
-         */
+        /** The text of this phase in the {@code Runtime} and {@code Server-Timing} headers; the last one holds. */
         public Phase label(String text) {
             if (!owned() || row == Lane.FRAME) return this;
             if (text == null) misuse("null label");
@@ -5572,10 +5165,7 @@ public final class Tempo {
             return span().done(name);
         }
 
-        /**
-         * Running time while open, the duration once ended; 0 for a phase without a row and after release.
-         * Any thread, best effort off the owner.
-         */
+        /** Running time while open, the duration once ended; 0 for a phase without a row. */
         @Override
         public long elapsedNanos() {
             long s = (long) STAMP.getAcquire(this);
@@ -5585,7 +5175,7 @@ public final class Tempo {
             return l.elapsed(r);
         }
 
-        /** The phase's name; null for a phase without a row, on {@link #NOOP} and after release. Any thread. */
+        /** The phase's name; null for a phase without a row. */
         @Override
         public Name name() {
             long s = (long) STAMP.getAcquire(this);
@@ -5596,7 +5186,7 @@ public final class Tempo {
             return id < 0 ? null : Name.byId(id);
         }
 
-        /** The phase's start, in nanoseconds from the trace's start; 0 for a phase without a row and after release. Any thread. */
+        /** The phase's start, in nanoseconds from the trace's start; 0 for a phase without a row. */
         @Override
         public long startNanos() {
             long s = (long) STAMP.getAcquire(this);
@@ -5649,17 +5239,14 @@ public final class Tempo {
         /** Nanoseconds from the trace start; for a {@link #handoff()} the submit time. */
         public long startNanos() { return start; }
 
-        /**
-         * Duration; for an open span the time up to the walk's {@code now}. For a handoff its task's run
-         * time; for an {@link #aggregate()} the sum of its occurrences.
-         */
+        /** Duration, of an open span up to the walk's {@code now}; of a handoff its run; of an aggregate the sum. */
         public long durationNanos() { return duration; }
 
         /**
-         * Spans of one name folded into one entry, per parent and lap: spans past the budget, and spans in
-         * a folded task, per lane; or the tasks of handoffs past the budget, from whichever threads ran
-         * them, which make it a {@link #handoff()} with queue waits. Its start is the first occurrence's (a
-         * handoff's submit), its flags those every occurrence has; it has no attributes.
+         * A summary row: the spans of one name under one parent past the budget (or in a folded task), per
+         * lane; or the tasks past the budget, from whichever threads ran them, a {@link #handoff()} with
+         * queue waits. Its start is the first occurrence's, its flags those every occurrence has; it has no
+         * attributes.
          */
         public boolean aggregate() { return aggregate; }
 
@@ -5676,20 +5263,13 @@ public final class Tempo {
         /** Start of the slowest occurrence, from {@link #startNanos()}; 0 for a span. */
         public long maxAtNanos() { return maxAt; }
 
-        /**
-         * A {@link Task} drawn at its submit: it was submitted at {@link #startNanos()},
-         * waited {@link #waitNanos()} and ran for {@link #durationNanos()} on {@link #thread()}; its
-         * children are the task's spans. A task begun on the submitting thread itself is one too.
-         */
+        /** A {@link Task} drawn at its submit, {@link #startNanos()}: it waited, then ran on {@link #thread()}. */
         public boolean handoff() { return handoff; }
 
         /** A handoff whose task has not begun (yet): no thread ran it, nor cancelled it; for an aggregate, none. */
         public boolean neverStarted() { return handoff && !begun; }
 
-        /**
-         * Queue wait of a handoff, submit to begin (or cancel); still counting if it never started. For an
-         * aggregate of handoffs the sum over its occurrences. 0 for other spans.
-         */
+        /** Queue wait of a handoff, submit to begin or cancel, counting on if it never started; an aggregate's sum. */
         public long waitNanos() { return wait; }
 
         /** The longest queue wait of an aggregate of handoffs; for a handoff its wait. */
@@ -5697,11 +5277,7 @@ public final class Tempo {
 
         public boolean open() { return open; }
 
-        /**
-         * CPU time of the thread while the span ran, or -1 if not measured (see {@link Options#cpu}).
-         * Wall minus CPU is the time off CPU: waiting, blocked or descheduled. Measured for closed spans
-         * only; for an aggregate the sum over its occurrences that measured it.
-         */
+        /** CPU time of the thread while the span ran, -1 if not measured ({@link Options#cpu}); an aggregate's sum. */
         public long cpuNanos() { return cpu; }
 
         /** The span's lane was recording when the walk reached it, so its rows are best effort. */
@@ -5717,24 +5293,16 @@ public final class Tempo {
         /** Closed implicitly by an ancestor's close. */
         public boolean healed() { return (flags & HEALED) != 0; }
 
-        /**
-         * Recorded through a misused call, e.g. with a null name or a {@code done} that names another phase.
-         */
+        /** Recorded through a misused call, e.g. with a null name or a {@code done} that names another phase. */
         public boolean misuse() { return (flags & MISUSE) != 0; }
 
-        /**
-         * A phase of its parent ({@link Span#phase}, or {@link Span#done(Name)} naming the time since the
-         * last boundary): a section of the parent's timeline, never the parent of anything.
-         */
+        /** A phase of its parent ({@link Span#phase} or {@link Span#done(Name)}), never the parent of anything. */
         public boolean phase() { return (flags & PHASE) != 0; }
 
         /** The label of a phase ({@link Phase#label}), or {@code null}. */
         public String label() { return label; }
 
-        /**
-         * The thread that ran the span; for a handoff that never started, the submitting thread; null for an
-         * aggregate whose occurrences ran on several threads ({@link #mixedThreads()}).
-         */
+        /** The thread that ran the span (a handoff never started: the submitter's); null if {@link #mixedThreads()}. */
         public String thread() { return mixed ? null : shape.thread; }
 
         /** An aggregate whose occurrences ran on more than one thread. */
@@ -5780,11 +5348,8 @@ public final class Tempo {
      * {@link Tempo#callable}, {@link Tempo#supplier} or a {@link Tempo#executor}. Its parent is the
      * innermost open span of the thread that made it, and its queue wait runs from then until it begins.
      * A task runs at most once and is never reused, so a straggler cannot record into another request.
-     *
-     * <p>Like a span, a task is always counted: its run time and queue wait go to the totals ({@link
-     * Trace#total}) of its name. It is drawn against the budget: a record at its submit, with its run on
-     * the thread that ran it; past the budget, an aggregate. At a cap nothing is written at the submit, and
-     * spans opened inside the task are drawn under the span it was submitted from, on the thread that ran it.
+     * Like a span, it is counted in the totals of its name, with its queue wait, and drawn against the
+     * budget: a record at its submit, with its run on the thread that ran it.
      *
      * <p>Begin and {@link #cancel()} race for the task, and exactly one of them wins, inside a trace or
      * not: {@code cancel()} returns {@code true} when the body will not run. So an early exit stops what
@@ -5795,8 +5360,8 @@ public final class Tempo {
      * }</pre>
      *
      * A task made by {@link Tempo#task} has no body: a hand-written worker begins it with {@link #tryBegin()}.
-     * {@link #set} and {@link #fail()} apply to its record at the submit: on the submitting thread, while
-     * the trace is not released, and only on a drawn task that is not folded.
+     * {@link #set} and {@link #fail()} apply to its record at the submit, on the submitting thread, unless
+     * the task folded.
      */
     public static class Task extends Timing {
         // state: row << ROW | flag bits | NEW, BEGUN or ENDED (cancelled or rejected), with the state of the
@@ -5869,11 +5434,9 @@ public final class Tempo {
 
         /**
          * Begins the task on the calling thread and returns its span, which the caller closes; {@code null}
-         * if it was cancelled or rejected first, or began before (misuse, strict mode throws), so the work is
-         * skipped. The span is {@link Tempo#NOOP} when nothing is recorded: outside a trace, after release, at
-         * a cap. On a thread already inside
-         * the trace (caller runs) the span is a child of that thread's innermost open span, otherwise the
-         * root of the thread's lane; {@link Tempo#current()} returns it until it closes.
+         * if it was cancelled or rejected first, or began before (misuse), so the work is skipped; {@link
+         * Tempo#NOOP} when nothing is recorded. On a thread already inside the trace (caller runs) the span is
+         * a child of that thread's innermost open span, otherwise the root of the thread's lane.
          *
          * <pre>{@code
          * Tempo.Span s = task.tryBegin();
@@ -5883,7 +5446,7 @@ public final class Tempo {
          * }
          * }</pre>
          *
-         * A task with a body begins when it runs; calling this on it is misuse and returns {@code null}.
+         * A task with a body begins when it runs; calling this on it is misuse.
          */
         public Span tryBegin() {
             if (hasBody()) {
@@ -5909,12 +5472,10 @@ public final class Tempo {
         }
 
         /**
-         * Cancels the task before it begins, e.g. on an early exit; any thread. Returns {@code true} if
+         * Cancels the task before it begins, e.g. on an early exit; any thread, also outside a trace. True if
          * this call won the race with the begin: the body will not run, the task is recorded as cancelled
-         * before it began, with its queue wait until now, and the future of a task that is one completes as
-         * cancelled. {@code false} if it changed nothing: the task has begun (it runs and is recorded as it
-         * runs), or it was cancelled or rejected already. Works outside a trace and after release too, where
-         * only the recording is left out.
+         * with its queue wait until now, and its future completes as cancelled. False if the task has begun,
+         * or was cancelled or rejected already.
          */
         public boolean cancel() {
             return end();
@@ -5943,10 +5504,7 @@ public final class Tempo {
         /** Called once a cancel or reject won the task. */
         void ended() {}
 
-        /**
-         * Called right after a begin or cancel won the task: the clock read first ends the queue wait, before
-         * the task sets up its thread's lane or reads its CPU time, which are both run time, not queue wait.
-         */
+        /** Right after a begin or cancel won the task: the first clock read ends the queue wait, before lane setup. */
         private Span record(boolean run) {
             Context ctx = lane.ctx;
             long now = ctx.now(); // before the lane lookup: a thread's first task sets its lane up, which is run time
@@ -5957,11 +5515,7 @@ public final class Tempo {
             return s == null ? NOOP : s;
         }
 
-        /**
-         * The calling thread's lane for the task: the current lane if it belongs to this trace (inline),
-         * else an idle lane of this thread for the trace. The trace's root lane is never reopened for a
-         * task, so the root handle stays the root's. Null at the lane cap.
-         */
+        /** The calling thread's lane for the task: its current one in this trace, else an idle one, not the root's. */
         private Lane laneHere(Context ctx) {
             ThreadSlot slot = SLOT.get();
             Lane cur = slot.current;
@@ -5998,7 +5552,7 @@ public final class Tempo {
             return this;
         }
 
-        /** Marks the task's record at the submit failed; see {@link Task}. The task's own span is marked when its body throws. */
+        /** Marks the task's record at the submit failed; its own span is marked when its body throws. */
         public Task fail() {
             Lane l = lane;
             int s = state;
@@ -6006,10 +5560,7 @@ public final class Tempo {
             return this;
         }
 
-        /**
-         * Whether the task, bound to lane {@code l} in state {@code s}, has a record at the submit for an
-         * attribute or flag to go to, and this is its lane's owner; a foreign thread is misuse.
-         */
+        /** Whether the task has a record at the submit and this is its lane's owner; a foreign thread is misuse. */
         private boolean atRecord(Lane l, int s) {
             if (l == null || (s & UNDRAWN) != 0 || s >> ROW < 0) return false; // nothing recorded at the submit
             if (Thread.currentThread() == l.owner) return true;
@@ -6028,26 +5579,20 @@ public final class Tempo {
             return name;
         }
 
-        /** The submit, in nanoseconds from the trace's start; 0 outside a trace and after release. Any thread. */
+        /** The submit, in nanoseconds from the trace's start. */
         @Override
         public long startNanos() {
             Lane l = lane;
             return l == null || l.ctx.released ? 0 : submit;
         }
 
-        /**
-         * The time the task object measures: its queue wait, {@link #waitNanos()}. Its run is timed by its
-         * span, which {@link Tempo#current()} returns inside the body.
-         */
+        /** The queue wait, {@link #waitNanos()}; the run is timed by the task's span. */
         @Override
         public long elapsedNanos() {
             return waitNanos();
         }
 
-        /**
-         * The queue wait: up to now while the task waits, from its submit until it began or was cancelled
-         * once it did. 0 outside a trace and after release. Any thread.
-         */
+        /** The queue wait: from the submit until now while waiting, until the begin or cancel once it came. */
         public long waitNanos() {
             Lane l = lane;
             if (l == null || l.ctx.released) return 0;
@@ -6068,7 +5613,7 @@ public final class Tempo {
             throw (T) t;
         }
 
-        /** After the constructor has recorded the submit: a null body is misuse there (strict mode throws). */
+        /** After the constructor has recorded the submit: a null body is misuse there. */
         final void checkBody(Object body) {
             if (body == null) misuse("null task body");
         }
@@ -6079,9 +5624,8 @@ public final class Tempo {
      * the body runs at most once. A throwable from the body marks the task's span failed, completes the
      * future with it, and is thrown on to the caller, as from the plain body (a {@link Tempo#executor}'s
      * {@code submit} keeps it in the future only, as {@code ExecutorService.submit} does). The span closes
-     * before the future completes, so whoever waits on it sees the task ended in the trace. {@link #cancel(boolean)} first cancels the task ({@link Task#cancel()}); once the
-     * task has begun it cancels only the future, as a {@code FutureTask} does, and the span is marked
-     * cancelled when it ends.
+     * before the future completes. {@link #cancel(boolean)} first cancels the task ({@link Task#cancel()});
+     * once the task has begun it cancels only the future, and the span is marked cancelled when it ends.
      */
     abstract static class TaskFuture<V> extends Task implements Future<V> {
         // The Future's state, in Task's FUTURE bits; as java.util.concurrent.FutureTask's.
@@ -6101,10 +5645,7 @@ public final class Tempo {
 
         abstract V body() throws Exception;
 
-        /**
-         * The result of a body without one, from an executor's {@code submit(task, result)}: kept in the
-         * outcome until the body ends. Before the task has begun only.
-         */
+        /** The result of an executor's {@code submit(task, result)}, kept in the outcome before the task begins. */
         final void preset(Object result) {
             if (waiting() && future() == PENDING) outcome = result;
         }
@@ -6188,12 +5729,7 @@ public final class Tempo {
             if (future(PENDING, CANCELLED)) wake();
         }
 
-        /**
-         * Cancels the task if it has not begun ({@link Task#cancel()}): then the body will not run. Otherwise,
-         * as a {@code FutureTask} does, cancels the future while the body runs (interrupting it if {@code
-         * mayInterruptIfRunning}), whose result is then dropped and whose span is marked cancelled; {@code false}
-         * once the future is done.
-         */
+        /** Cancels the task if it has not begun; otherwise, as a {@code FutureTask}, the future while the body runs. */
         @Override
         public boolean cancel(boolean mayInterruptIfRunning) {
             if (cancel()) return true;
@@ -6264,12 +5800,7 @@ public final class Tempo {
         }
     }
 
-    /**
-     * A {@link Runnable} task from {@link Tempo#runnable}, and its {@link Future} (see {@link Task}): hand it
-     * to an executor's {@code execute} and keep it as the future, to its {@code submit}, or to a {@link
-     * Tempo#executor}, which returns it from {@code submit}. A throwable from the body completes the future
-     * with it and is thrown on from {@link #run()}, as from the plain runnable.
-     */
+    /** A {@link Runnable} task from {@link Tempo#runnable}, and its {@link Future} (see {@link Task}). */
     public static final class RunnableTask extends TaskFuture<Void> implements RunnableFuture<Void> {
         private final Runnable body;
 
@@ -6279,10 +5810,7 @@ public final class Tempo {
             checkBody(body);
         }
 
-        /**
-         * A task submitted in lane {@code l} (null: outside a trace): the thread's current lane, already read
-         * ({@link TaskExecutor#execute}), or for tests any lane, as if it were.
-         */
+        /** A task submitted in lane {@code l}, the thread's current lane already read (null: outside a trace). */
         RunnableTask(Lane l, Name name, Runnable body) {
             super(l, name, 0);
             this.body = body;
@@ -6295,10 +5823,7 @@ public final class Tempo {
             return null;
         }
 
-        /**
-         * Begins the task and runs the body, unless it was cancelled or rejected first, or began before
-         * (misuse): as a {@code FutureTask}'s, the body runs at most once.
-         */
+        /** Begins the task and runs the body, unless it was cancelled or rejected first, or began before (misuse). */
         @Override
         public void run() {
             exec();
@@ -6307,10 +5832,7 @@ public final class Tempo {
 
     /**
      * A {@link Callable} task from {@link Tempo#callable}, and its {@link Future} (see {@link Task}): hand it
-     * to an executor's {@code submit}, which calls {@link #call()}, or to a {@link Tempo#executor}, which
-     * runs it as it is and returns it from {@code submit}, {@code invokeAll} and {@code invokeAny}. The
-     * future completes with the body's result or throwable. Its type is not a {@link Runnable}, so {@code
-     * submit} takes it as a {@code Callable}.
+     * to an executor's {@code submit}, which calls {@link #call()}, or to a {@link Tempo#executor}.
      */
     public abstract static class CallableTask<V> extends TaskFuture<V> implements Callable<V> {
         private final Callable<V> body;
@@ -6328,9 +5850,8 @@ public final class Tempo {
 
         /**
          * Begins the task and calls the body; a throwable marks the span failed and is rethrown. Throws
-         * {@link CancellationException} without calling the body if the task was cancelled or rejected
-         * first. A second call is misuse (strict mode throws); it calls the body again, unrecorded, and
-         * leaves the future as the first call completed it.
+         * {@link CancellationException} if the task was cancelled or rejected first. A second call is misuse:
+         * it calls the body again, unrecorded.
          */
         @Override
         public V call() throws Exception {
@@ -6353,11 +5874,7 @@ public final class Tempo {
         }
     }
 
-    /**
-     * A {@link Supplier} task from {@link Tempo#supplier}, e.g. for {@code CompletableFuture.supplyAsync}.
-     * {@link #get()} begins the task and gets the body's value; a throwable marks the span failed and is
-     * rethrown. It is not a {@link Future}: the {@code CompletableFuture} is.
-     */
+    /** A {@link Supplier} task from {@link Tempo#supplier}, e.g. for {@code CompletableFuture.supplyAsync}. */
     public static final class SupplierTask<V> extends Task implements Supplier<V> {
         private final Supplier<V> body;
 
@@ -6373,9 +5890,9 @@ public final class Tempo {
         }
 
         /**
-         * Begins the task and gets the body's value. Throws {@link CancellationException} without calling
-         * the body if the task was cancelled or rejected first. A second call is misuse (strict mode
-         * throws); it gets the body's value again, unrecorded.
+         * Begins the task and gets the body's value; a throwable marks the span failed and is rethrown. Throws
+         * {@link CancellationException} if the task was cancelled or rejected first. A second call is misuse:
+         * it gets the body's value again, unrecorded.
          */
         @Override
         public V get() {
@@ -6395,11 +5912,7 @@ public final class Tempo {
         }
     }
 
-    /**
-     * The class of every {@link CallableTask}: also a {@link RunnableFuture}, so a {@link Tempo#executor}
-     * hands it to the pool's {@code execute} as it is. Its static type stays {@code CallableTask}, which is
-     * not a {@code Runnable}, so {@code pool.submit(task)} is not ambiguous.
-     */
+    /** The class of every {@link CallableTask}: a {@link RunnableFuture} whose static type is no {@code Runnable}. */
     static final class CallTask<V> extends CallableTask<V> implements RunnableFuture<V> {
         CallTask(Name name, String text, Callable<V> body, int bits) {
             super(name, text, body, bits);
@@ -6435,14 +5948,7 @@ public final class Tempo {
         }
     }
 
-    /**
-     * {@link Tempo#executor}: every task submitted to it is a task of its name, handed to the pool's
-     * {@code execute} as its own {@link Future}, so a submit allocates that one object. A task made by
-     * {@link Tempo#runnable} or {@link Tempo#callable} goes in as it is, under its own name. A submit the
-     * pool refuses is recorded as rejected before the {@link RejectedExecutionException} reaches the
-     * caller. {@code invokeAll} and {@code invokeAny} are its own, with one task per element, so every
-     * element is recorded once.
-     */
+    /** {@link Tempo#executor}; {@code invokeAll} and {@code invokeAny} are its own, one task per element. */
     static final class TaskExecutor extends AbstractExecutorService {
         private final ExecutorService pool;
         private final Name name;
@@ -6529,10 +6035,7 @@ public final class Tempo {
             }
         }
 
-        /**
-         * As the JDK's: one task per element, made first, started while time is left, then awaited until the
-         * deadline; those not done by then are cancelled, those never started before they began.
-         */
+        /** As the JDK's: one task per element, started while time is left, awaited until the deadline. */
         @Override
         public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit)
                 throws InterruptedException {
@@ -6582,9 +6085,8 @@ public final class Tempo {
         }
 
         /**
-         * One task per element, each handed to the pool inside a runner that wakes this thread when the task
-         * ends; the result of the first to end normally, else the exception of the last. The others are
-         * cancelled when it returns or throws.
+         * One task per element, each in a runner that wakes this thread as it ends; the result of the first
+         * to end normally, else the exception of the last. The others are cancelled.
          */
         private <T> T any(Collection<? extends Callable<T>> tasks, boolean timed, long nanos)
                 throws InterruptedException, ExecutionException, TimeoutException {
@@ -6679,12 +6181,7 @@ public final class Tempo {
         }
     }
 
-    /**
-     * Tempo-Link (FORMAT.md section 9): {@code <base>#t=z.<base64url(raw DEFLATE(value))>}. The default base
-     * is baked into the jar at build time as a resource, from the repository the build runs in, so a
-     * fork's jar points at the fork's viewer; a copy of this file without the resource uses
-     * {@link #DEFAULT_LINK_BASE}.
-     */
+    /** Tempo-Link (FORMAT.md section 9): {@code <base>#t=z.<base64url(raw DEFLATE(value))>}. */
     static final class Link {
         /** The viewer a link points at when neither the build nor {@code -Dtempo.linkBase} name one. */
         static final String DEFAULT_LINK_BASE = "https://dualuse.github.io/tempo/";
@@ -6756,10 +6253,7 @@ public final class Tempo {
         }
     }
 
-    /**
-     * A trace's totals of one name ({@link Trace#total}): count, sum, mean and extremes of its timed
-     * occurrences in nanoseconds, and the sum and maximum of its tasks' queue waits. Zero when there were none.
-     */
+    /** A trace's totals of one name ({@link Trace#total}), in nanoseconds, with its tasks' queue waits. */
     public static final class Total {
         static final Total EMPTY = new Total(0, 0, 0, 0, 0, 0);
 
