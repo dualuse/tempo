@@ -4360,7 +4360,7 @@ public final class Tempo {
         static final int MAX_DEPTH = 35, MIN_BYTES = 256;
         static final int KEEP = 8192; // a thread keeps its builder up to this capacity (one output String per render)
         static final char[] DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz".toCharArray();
-        private static final char[] HEX = "0123456789ABCDEF".toCharArray();
+        static final char[] HEX = "0123456789ABCDEF".toCharArray(); // upper case: percent-encoding, and JSON as Jackson writes it
 
         /** Whether a value is short enough: its length, or the length of the link that carries it. */
         interface Fit {
@@ -4493,7 +4493,7 @@ public final class Tempo {
             b.setLength(0);
             b.append("v1");
             if (snap.wall > 0) b36(b.append(";w="), snap.wall);
-            if (folded > 0 || dropped > 0) b36(b36(b.append(";x="), folded).append('.'), dropped);
+            lost(b, folded, dropped);
             boolean live = false;
             for (int i = 0; i < laneOrder.length; i++) {
                 if (!snap.shapes[laneOrder[i]].live) continue;
@@ -4621,17 +4621,8 @@ public final class Tempo {
             int thread = thread(v);
             if (v.mixed) b.append("@_");
             else if (d > 0 && thread != threadAt[d - 1]) b36(b.append('@'), thread);
-            if (waits(v)) {
-                b36(b.append('~'), us(v.wait));
-                if (v.aggregate) b36(b.append('.'), us(v.waitMax));
-            }
-            if (v.cpu >= 0) b36(b.append('*'), us(v.cpu));
-            if (v.aggregate) {
-                b36(b36(b36(b.append('+'), v.count).append('.'), us(v.min)).append('.'), us(v.max));
-                b36(b36(b.append('.'), us(v.extent)).append('.'), us(v.maxAt));
-            }
-            int f = flags(v);
-            if (f != 0) b.append('^').append(FLAG_TEXT[f]);
+            tail(b, waits(v), v.aggregate, us(v.wait), us(v.waitMax), v.cpu >= 0 ? us(v.cpu) : -1,
+                    v.count, us(v.min), us(v.max), us(v.extent), us(v.maxAt), flags(v));
             for (int i = 0, n = v.attributes(); i < n; i++) {
                 if (!first(v, i)) continue;
                 int j = last(v, i);
@@ -4640,6 +4631,31 @@ public final class Tempo {
                 if ((v.key(j) & KIND_MASK) == ATTR_DOUBLE) number(b, Double.longBitsToDouble(v.value(j)));
                 else b.append(v.value(j));
             }
+        }
+
+        /**
+         * The part of a record after its thread, as {@link #record} and the {@link Ladder} write it: {@code
+         * [~wait[.waitMax]] [*cpu] [+count.min.max.extent.maxAt] [^flags]}, the wait if {@code waits}, its
+         * maximum and the aggregate fields if {@code aggregate}; times in microseconds, {@code cpu} -1 for
+         * none, {@code flags} by bit in {@link #FLAG_TEXT}'s order.
+         */
+        static void tail(StringBuilder b, boolean waits, boolean aggregate, long wait, long waitMax, long cpu,
+                long count, long min, long max, long extent, long maxAt, int flags) {
+            if (waits) {
+                b36(b.append('~'), wait);
+                if (aggregate) b36(b.append('.'), waitMax);
+            }
+            if (cpu >= 0) b36(b.append('*'), cpu);
+            if (aggregate) {
+                b36(b36(b36(b.append('+'), count).append('.'), min).append('.'), max);
+                b36(b36(b.append('.'), extent).append('.'), maxAt);
+            }
+            if (flags != 0) b.append('^').append(FLAG_TEXT[flags]);
+        }
+
+        /** The {@code ;x=folded.dropped} field of a value, if either is not 0. */
+        static void lost(StringBuilder b, long folded, long dropped) {
+            if (folded > 0 || dropped > 0) b36(b36(b.append(";x="), folded).append('.'), dropped);
         }
 
         /** Second walk, JSON form: the span object of the record {@link #record} would write, as decoded. */
@@ -4745,13 +4761,15 @@ public final class Tempo {
                     | ((f & PHASE) != 0 ? 64 : 0);
         }
 
-        /** The flag strings by {@link #flags} bits: {@code fconwmp}, in that order. */
+        /** The flags of a record on the wire: bit i of {@link #flags} is {@code FLAG_CHARS.charAt(i)}. */
+        static final String FLAG_CHARS = "fconwmp";
+        /** The flag strings by {@link #flags} bits: {@link #FLAG_CHARS}, in that order. */
         private static final String[] FLAG_TEXT = new String[128];
 
         static {
             for (int m = 0; m < 128; m++) {
                 StringBuilder b = new StringBuilder(7);
-                for (int i = 0; i < 7; i++) if ((m & 1 << i) != 0) b.append("fconwmp".charAt(i));
+                for (int i = 0; i < 7; i++) if ((m & 1 << i) != 0) b.append(FLAG_CHARS.charAt(i));
                 FLAG_TEXT[m] = b.toString();
             }
         }
@@ -4932,7 +4950,6 @@ public final class Tempo {
      */
     static final class JsonText extends JsonSink {
         private static final int FLUSH = Header.KEEP / 2;
-        private static final char[] HEX = "0123456789ABCDEF".toCharArray(); // as Jackson writes them
 
         private final Appendable out;
         private final StringBuilder b;
@@ -5030,7 +5047,7 @@ public final class Tempo {
                 else if (c == '\t') b.append("\\t");
                 else if (c == '\b') b.append("\\b");
                 else if (c == '\f') b.append("\\f");
-                else b.append("\\u00").append(HEX[c >> 4]).append(HEX[c & 15]);
+                else b.append("\\u00").append(Header.HEX[c >> 4]).append(Header.HEX[c & 15]);
             }
             b.append('"');
         }
@@ -5054,7 +5071,6 @@ public final class Tempo {
      * It reads only values its own encoder wrote, so it checks nothing.
      */
     static final class Ladder {
-        private static final String FLAGS = "fconwmp"; // bit i is FLAGS.charAt(i)
         private static final int F = 1, P = 64; // failed, phase
 
         private final String value;
@@ -5151,7 +5167,7 @@ public final class Tempo {
                     pos++;
                     maxAt[i] = num();
                 }
-                if (at('^')) for (int k; pos < e && (k = FLAGS.indexOf(value.charAt(pos))) >= 0; pos++) flags[i] |= 1 << k;
+                if (at('^')) for (int k; pos < e && (k = Header.FLAG_CHARS.indexOf(value.charAt(pos))) >= 0; pos++) flags[i] |= 1 << k;
                 attrFrom[i] = attrs;
                 while (at(':')) {
                     if (attrs == attrKey.length) {
@@ -5325,7 +5341,7 @@ public final class Tempo {
             b.setLength(0);
             b.append("v1");
             if (wall != null) b.append(";w=").append(wall);
-            if (folded > 0 || dropped > 0) Header.b36(Header.b36(b.append(";x="), folded).append('.'), dropped);
+            Header.lost(b, folded, dropped);
             boolean any = false;
             for (int j = 0; j < threads.length; j++) {
                 if (threadNew[j] < 0 || !live[j]) continue;
@@ -5355,19 +5371,7 @@ public final class Tempo {
                     if (thread[i] < 0) b.append("@_");
                     else Header.b36(b.append('@'), threadNew[thread[i]]);
                 }
-                if (waits(i)) {
-                    Header.b36(b.append('~'), wait[i]);
-                    if (count[i] > 0) Header.b36(b.append('.'), waitMax[i]);
-                }
-                if (cpu[i] >= 0) Header.b36(b.append('*'), cpu[i]);
-                if (count[i] > 0) {
-                    Header.b36(Header.b36(Header.b36(b.append('+'), count[i]).append('.'), min[i]).append('.'), max[i]);
-                    Header.b36(Header.b36(b.append('.'), extent[i]).append('.'), maxAt[i]);
-                }
-                if (flags[i] != 0) {
-                    b.append('^');
-                    for (int k = 0; k < FLAGS.length(); k++) if ((flags[i] & 1 << k) != 0) b.append(FLAGS.charAt(k));
-                }
+                Header.tail(b, waits(i), count[i] > 0, wait[i], waitMax[i], cpu[i], count[i], min[i], max[i], extent[i], maxAt[i], flags[i]);
                 for (int a = attrFrom[i]; a < attrTo[i] && attributes; a++) {
                     Header.b36(b.append(':'), nameNew[attrKey[a]]).append('=').append(value, valueFrom[a], valueTo[a]);
                 }
