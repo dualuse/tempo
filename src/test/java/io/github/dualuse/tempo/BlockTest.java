@@ -56,11 +56,11 @@ class BlockTest {
 
     @Test
     void aBlockCountsItsOwnSubtreeAndTheRequestCountsEverything() {
-        Trace req = Tempo.trace(SEARCH, opts());
+        Trace req = Tempo.trace(SEARCH, opts().budget(2));
         span(LOAD, 100);                 // the request's, before the block
         Trace in = Tempo.trace(RERANK);
         span(LOAD, 30);
-        span(LOAD, 5);                   // undrawn: the request records spans only
+        span(LOAD, 5);                   // past the budget: folded, an entry of the block
         in.add(LOAD, 2);                 // measured elsewhere, under the block
         in.close();
         span(LOAD, 7);                   // the request's, after the block
@@ -122,13 +122,13 @@ class BlockTest {
      */
     @Test
     void aBlocksTotalReadsTheBlockNotTheRequest() {
-        Trace req = Tempo.trace(SEARCH, opts());
+        Trace req = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE)); // every span a row
         Trace[] blocks = new Trace[2];
         long[] bytes = new long[2];
         for (int k = 0; k < 2; k++) {
             for (int i = 0; i < (k == 0 ? 100 : 10_000); i++) span(MATCH, 1);
             Trace in = blocks[k] = Tempo.trace(RERANK);
-            span(LOAD, 2);                             // undrawn: an entry of the block
+            in.add(LOAD, 2);                           // an entry of the block
             for (int i = 0; i < 3; i++) span(LOAD, 1);
             in.close();
             in.total(LOAD);
@@ -145,7 +145,7 @@ class BlockTest {
 
     /**
      * The totals of every block, read in place from the block's own lanes, match its snapshot, which
-     * decides its subtree over every lane: blocks nested at random, with tasks drawn, folded and undrawn,
+     * decides its subtree over every lane: blocks nested at random, with tasks drawn and folded,
      * run on other threads, inline in other blocks, after their block ended and from inside other tasks,
      * cancelled, and blocks opened in them.
      */
@@ -720,7 +720,7 @@ class BlockTest {
             long spans = allocatedBy(() -> {
                 for (int i = 0; i < n; i++) {
                     Tempo.span(LOAD).close();
-                    Tempo.span(MATCH).close(); // undrawn, in the block's scope
+                    in.add(MATCH, 1);          // an entry in the block's scope
                 }
             });
             in.close();
@@ -729,7 +729,7 @@ class BlockTest {
             warm = round >= 3 && nested > 0 && nested % n == 0 && nested / n <= 160 && spans == 0;
             if (round == 7) {
                 assertTrue(nested > 0 && nested % n == 0 && nested / n <= 160, "a nested trace allocated " + nested + " B for " + n);
-                assertEquals(0, spans, "bytes allocated by spans and steps in a block");
+                assertEquals(0, spans, "bytes allocated by spans and adds in a block");
             }
         }
     }
@@ -769,10 +769,11 @@ class BlockTest {
         Trace[] blocks = new Trace[n];
         for (int i = 0; i < n; i++) {
             blocks[i] = Tempo.trace(RERANK);
-            span(MATCH, 1);                            // undrawn: an entry of the block's own
+            blocks[i].add(MATCH, 1);                   // an entry of the block's own
             blocks[i].close();
         }
         req.close();
+        for (Trace b : blocks) assertEquals(1, b.total(MATCH).count());
         Tempo.Aggs a = req.lane.table();
         long probes = 0;
         for (Trace b : blocks) probes += a.probes(-1, 0, -1, MATCH.id, Tempo.Aggs.HIDDEN, b);
@@ -781,9 +782,8 @@ class BlockTest {
     }
 
     /**
-     * A request that calls a block hundreds of times, each with an undrawn task, allocates per call the
-     * block's Trace and the task only, once its thread's aggregates have grown: the table is kept for the
-     * next trace.
+     * A request that calls a block hundreds of times, each with a task, allocates per call the block's
+     * Trace and the task only.
      */
     @Test
     void manyBlockCallsWithATaskAllocateTheirTraceAndTaskOnly() {

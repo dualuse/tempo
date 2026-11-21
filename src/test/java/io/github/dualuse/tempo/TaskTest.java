@@ -39,7 +39,7 @@ import static io.github.dualuse.tempo.TempoTest.tree;
 import static io.github.dualuse.tempo.TempoTest.worker;
 import static org.junit.jupiter.api.Assertions.*;
 
-/** Tasks counted like steps and drawn when the trace records steps, and the executor whose every submit is a task. */
+/** Tasks, counted and drawn against the budget like spans, and the executor whose every submit is a task. */
 class TaskTest {
 
     static final Name SEARCH = TempoTest.SEARCH, RERANK = TempoTest.RERANK, MATCH = TempoTest.MATCH,

@@ -7,9 +7,8 @@ headers or as a link that opens the trace in a web viewer.
 
 - **One source file**, `Tempo.java`, Java 11 or newer, no runtime dependencies.
 - **No allocation while recording.** Spans go into per-thread primitive buffers, and their
-  handles are pooled per thread. A recorded span costs about 37 ns (two clock reads), a tick
-  the trace does not record about a branch, and a task allocates one object: itself. See
-  [BENCHMARKS.md](BENCHMARKS.md).
+  handles are pooled per thread. A span costs about 37 ns (two clock reads), drawn or folded
+  past the budget, and a task allocates one object: itself. See [BENCHMARKS.md](BENCHMARKS.md).
 - **A compact wire format**, `Tempo-Timing`, specified in [FORMAT.md](FORMAT.md): a whole
   request tree with threads, queue waits, CPU time, phases, attributes and flags in one header
   line, kept to a byte limit by folding.
@@ -42,8 +41,9 @@ artifact yet: take the jar from a GitHub release, build it (`./gradlew jar`) or 
 import io.github.dualuse.tempo.Tempo;
 
 static final ExecutorService MATCH = Tempo.executor(pool, "match");   // every submit is a "match" task
+static final Tempo.Options CPU = Tempo.Options.DEFAULTS.cpu(true);    // CPU time per task, off by default
 
-Tempo.Trace t = Tempo.trace("search").records(Tempo.STEP);   // draw steps and tasks, not only count them
+Tempo.Trace t = Tempo.trace("search", CPU);
 try (t) {
   t.phase("decode").label("Decode Input");          // a phase: a section of the root's own timeline
   Query q = decode(body);
@@ -108,63 +108,45 @@ phases.
 
 **Where a span opens.** `Tempo.span(name)` opens under the innermost open span of the thread;
 `s.span(name)` opens under `s`. If other spans are still open above `s`, they are closed first,
-flagged healed, and the misuse is counted. Outside a trace, `Tempo.span`, `step` and `tick` cost
-one `ThreadLocal` read and return `Tempo.NOOP`. A trace started inside another trace joins it as a self-contained block (see
-[Self-contained blocks](#self-contained-blocks)): its root is a span under the innermost open one,
-and the inner `Trace` reports on its own subtree. A trace left open on a pool thread therefore
-takes in the later traces of that thread, so close every trace.
+flagged healed, and the misuse is counted. Outside a trace, `Tempo.span` costs one `ThreadLocal`
+read and returns `Tempo.NOOP`. A trace started inside another trace joins it as a self-contained
+block (see [Self-contained blocks](#self-contained-blocks)): its root is a span under the
+innermost open one, and the inner `Trace` reports on its own subtree. A trace left open on a
+pool thread therefore takes in the later traces of that thread, so close every trace.
 
-### Spans, steps and ticks
+### The budget
 
-Three words open a span, and the word says what is measured:
-
-| Word | Timed | Drawn |
-|---|---|---|
-| `span` | always | always |
-| `step` | always | when the trace records steps |
-| `tick` | only when the trace records ticks | when the trace records ticks |
-
-A span is always drawn, a step is always counted, a tick exists only on request. Work whose
-total is wanted in production, such as one item of a batch, is a `step`; inner-loop work is a
-`tick`. A trace records spans; `t.records(Tempo.STEP)` or `t.records(Tempo.TICK)` widens it,
-once, before the first step or tick opens and before the first task is submitted. Later it is
-misuse and changes nothing (strict mode throws); `t.records()` reads the level.
+Every span and task is timed and counts in the totals of its name (`t.total(name)`). A trace
+draws up to `Options.budget(n)` of them individually (512 by default), first come, first served.
+Past the budget they fold: occurrences of the same name under the same parent go into one
+summary row with count, sum, min, max, extent, queue wait sum and max, CPU time, the thread (or
+that there were several) and the flags all of them share. A hot loop of thousands of iterations
+costs one summary row, not thousands of rows, and the header says how many were folded.
+Folding changes what is drawn, never what `total` returns.
 
 ```java
-Tempo.Trace t = Tempo.trace("import");
-if (verbose) t.records(Tempo.TICK);
+Tempo.Trace t = Tempo.trace("import", Tempo.Options.DEFAULTS.budget(verbose ? 4_096 : 64));
 try (t) {
   for (Row row : rows) {
-    try (Tempo.Span s = Tempo.step("row")) {         // always in t.total("row"); drawn only when verbose
+    try (Tempo.Span s = Tempo.span("row")) {         // always in t.total("row"); drawn while the budget lasts
       s.set("cells", row.size());
-      for (Cell c : row) {
-        try (Tempo.Span k = Tempo.tick("cell")) {    // without TICK: Tempo.NOOP, about a branch
-          convert(c);
-        }
-      }
+      convert(row);
     }
   }
+  Tempo.run("commit", () -> commit(rows));           // past the budget too: a summary row of count 1
 }
 ```
 
-A step the trace does not draw costs its two clock reads and an update of its totals, and
-writes no row; a tick the trace does not record costs about a branch. `recording()` is false
-on `Tempo.NOOP`, so `if (k.recording())` guards work done only for a tick that records.
+A span past the budget costs its two clock reads and an update of its summary row, and writes
+no row. The budget is spent in the order spans and tasks open, so a span that opens after a hot
+loop has spent it is folded too: a summary row of count 1, its children folded under it.
 
-**Budget and folding.** A trace draws up to `Options.budget(n)` steps, ticks and tasks
-individually (512 by default). Past the budget they fold: occurrences of the same name under
-the same parent go into one aggregate with count, sum, min, max, extent, queue wait sum and
-max, CPU time, the thread (or that there were several) and the flags all of them share. A hot
-loop of thousands of iterations costs one aggregate, not thousands of rows, and the header says
-how many were folded. Folding changes what is drawn, never what `total` returns.
-
-**CPU time.** Thread CPU time is measured for each lane root (the trace's root and every task
-on a pool thread) when the trace records steps, or as `Options.cpu(true|false)` says;
-`span.cpu()` asks for it on one more span. The first CPU read in a JVM sets the clock up, which
-takes milliseconds: a trace pays it on the thread that starts it or widens it with `records`,
-in the root's time, never in a task's queue wait. A task reads its start as soon as it wins
-its begin, before it sets up its thread's lane or reads its CPU time, so its queue wait is time
-in the queue only.
+**CPU time.** Thread CPU time is off by default. With `Options.cpu(true)` it is measured for
+the trace's root and each block's, for every task on a pool thread (each a lane root), and for
+a span that asks with `span.cpu()`. The first CPU read in a JVM sets the clock up, which takes
+milliseconds: a trace pays it on the thread that starts it, in the root's time, never in a
+task's queue wait. A task reads its start as soon as it wins its begin, before it sets up its
+thread's lane or reads its CPU time, so its queue wait is time in the queue only.
 
 ### Phases
 
@@ -217,7 +199,7 @@ main                    |-------------------- boot --------------------|
 - `label("Decode Input")` is the text the `Runtime` and `Server-Timing` headers print. They list
   the labelled phases of the trace's root, as in the quick start.
 
-Phases count towards the totals of their name, also on a step the trace does not draw. The
+Phases count towards the totals of their name, also on a span folded past the budget. The
 viewers report a phase's own start and duration only: no self time, no children.
 
 ### Time measured elsewhere
@@ -229,10 +211,9 @@ are threads: there are no named or pseudo-lanes.
 ### Tasks and thread pools
 
 Work submitted on one thread to run on another is a task. It records its queue wait (from the
-submit to its begin) and its run, as a span on the thread that ran it. Like a step, a task is
-always counted: its run time and queue wait go to the totals of its name. It is
-drawn when the trace records steps, against the budget; otherwise spans opened inside it are
-drawn under the span it was submitted from, on the thread that ran it.
+submit to its begin) and its run, as a span on the thread that ran it. Like a span, a task is
+always counted, its run time and queue wait in the totals of its name, and drawn against the
+budget: past it, the tasks of one name under one parent fold into a summary row.
 
 The simplest way to make tasks is an executor:
 
@@ -312,17 +293,16 @@ try (q) {
 ```
 
 `set`, `fail()` and `cancel()` also work after the span closed, as in the catch block above,
-until the trace is released. A step folded past the budget or not drawn has no row: it keeps no
-attributes, and flags only while it is open. `cancel()` on a span marks its work abandoned.
+until the trace is released. A span folded past the budget has no row: it keeps no attributes,
+and flags only while it is open. `cancel()` on a span marks its work abandoned.
 `waiting()` marks a blocking wait (a join, a `take`, a `get`), which the viewers draw apart
 from run time and follow across threads on the critical path.
 
 ### Totals
 
 A trace keeps, per name, the count, sum, minimum and maximum of everything timed under that
-name: spans, steps, recorded ticks, phases, tasks and `s.add`, and the queue waits of its
-tasks. The numbers are the same whether the trace drew the steps, folded them past the budget,
-or recorded spans only.
+name: spans, phases, tasks and `s.add`, and the queue waits of its tasks. The numbers are the
+same whether the trace drew the spans or folded them past the budget.
 
 ```java
 Tempo.Total m = t.total("match");    // count(), sum(), mean(), min(), max(), waitSum(), waitMax()
@@ -344,11 +324,11 @@ top-level:
 ```java
 static final Tempo.Options RENDERER = Tempo.Options.DEFAULTS.budget(64).strict(true); // shared, immutable
 
-Tempo.Trace in = Tempo.trace("render", RENDERER).records(Tempo.STEP);
+Tempo.Trace in = Tempo.trace("render", RENDERER);
 in.printOnClose(log::info, "render");                // render: 0.012s = 0.004s (Read) + ...
 try (in) {
   for (Picture p : pictures) {
-    try (Tempo.Span d = Tempo.step("decode")) {      // drawn: the block records steps
+    try (Tempo.Span d = Tempo.span("decode")) {      // within the block's sub-budget of 64
       decode(p);
     }
   }
@@ -368,14 +348,10 @@ in.release();                                        // does nothing inside a re
   run: a task of the block counts in the block also when it runs on a pool thread,
   after the block closed, or inline inside another block; a task of the request run inline inside
   the block is the request's. Its spans are drawn where it was submitted.
-- **Granularity.** `in.records(level)` widens the block's subtree only, before the first step or
-  tick in it (strict mode throws if late there); inside, the wider of the request's level and the
-  block's holds, also in the block's tasks. The request's level is untouched, and its tree shows
-  what the block drew. A step in a block fixes the request's level too, as it is in its subtree.
 - **Options.** `clock` and `lanes` stay the request's: one timeline, one lane registry. The block
   honours `headerBytes` for its own output; `strict` for its subtree (strictness
   only widens: a strict request stays strict inside a lenient block); `cpu` for its subtree; and
-  `budget` as a sub-budget: the block draws at most that many steps, ticks and tasks, taken from
+  `budget` as a sub-budget: the block draws at most that many spans and tasks, taken from
   what the request has left, never more. What the block's `Options` leave unset it inherits from
   the request: the header limit, CPU setting and strictness as the request has them, and
   without a budget of its own it has no sub-budget and draws from what the request has left. So
@@ -384,13 +360,13 @@ in.release();                                        // does nothing inside a re
 - **Reporting** stays per trace: `toRuntime`, `toServerTiming`, `toHeader`, `toLink`,
   `snapshot` and `printOnClose` render the block's subtree, with times from its start.
 - **Blocks nest.** A block inside a block is a scope of its own; the outer block's totals
-  include the inner one's.
+  include the inner one's. A block's own row is drawn whatever the budget, as a trace's root is.
 
 A block that opens inside a task the request folded past its budget hangs from the span the task
 was submitted from: the block's own report is complete, and the request's tree leaves out the task
 between them, whose time still counts in its summary row.
 
-A block keeps its undrawn steps and tasks, folded spans and `add`s in aggregate entries of its
+A block keeps its folded spans and tasks and its `add`s in aggregate entries of its
 own, so each call of a block adds entries to its lane's table. A thread keeps a table of up to
 512 entries for its next trace (152 B an entry, 76 KB for each lane a thread has open at once),
 so a request that calls a block a few hundred times per thread allocates nothing for them once
@@ -399,7 +375,7 @@ three quarters of a lane's 4,096 entries; past that a block's occurrence goes to
 the enclosing block or, ultimately, the request, counted as unattributed: the request's totals
 stay exact, and that block's totals undercount.
 
-A nested trace allocates one object, its `Trace`. Spans, undrawn steps and tasks inside a block
+A nested trace allocates one object, its `Trace`. Spans, drawn or folded, and tasks inside a block
 allocate as they do outside, and so does `add` (nothing) on the thread recording inside the
 block.
 
@@ -410,15 +386,14 @@ handle of its own for the whole trace, so `set`, `fail` and `cancel` after close
 span. Once the trace is released, the thread pools the handle and later issues it to a span of
 another trace. A call through it while it sits in the pool is ignored and counted as misuse; a
 call after it was issued again reaches the new span, undetected. So keep a handle inside the
-block that opened it. Steps folded past the budget or not drawn share one handle per depth.
+block that opened it. Spans folded past the budget share one handle per depth.
 
 `Span`, `Phase` and `Task` share a base type, `Timing`: each has a `name()`, a `startNanos()`
 (from the trace's start) and an `elapsedNanos()`, and takes `set` and `fail`.
 
 Misuse, such as a span used on another thread, after close or after release, a span opened
-under one with others open above it, a `done(name)` that names another phase,
-or `records` called too late, is healed and counted, and the record is flagged `m` where there
-is one. Outside strict mode Tempo never throws, but for `Tempo.executor` over a null pool
+under one with others open above it, or a `done(name)` that names another phase, is healed and
+counted, and the record is flagged `m` where there is one. Outside strict mode Tempo never throws, but for `Tempo.executor` over a null pool
 (`NullPointerException`); a task cancelled before it began still throws `CancellationException`
 from `call()` or `get()`, as its `Future` does, since it has no result.
 `Options.strict(true)` throws an `AssertionError` at the offending call instead, and never pools
@@ -435,8 +410,8 @@ its subtree; what it leaves unset it inherits from the outer trace (see
 
 | Option | Default | Sets |
 |---|---|---|
-| `budget(n)` | 512 | Steps, ticks and tasks drawn individually before they fold; of a block, its sub-budget (unset: none, it draws from what the outer trace has left). |
-| `cpu(on)` | when the trace records steps | Whether lane roots measure thread CPU time; a block left unset follows the outer trace. |
+| `budget(n)` | 512 | Spans and tasks drawn individually before they fold, first come, first served; of a block, its sub-budget (unset: none, it draws from what the outer trace has left). |
+| `cpu(on)` | off | Whether lane roots and the spans that ask measure thread CPU time; a block left unset takes the outer trace's. |
 | `headerBytes(n)` | 3,000 | Byte limit of `toHeader()` and of the value `toLink()` carries; a block left unset takes the outer trace's. |
 | `clock(supplier)` | `System::nanoTime` | The nanosecond clock of every timestamp; for tests. A block keeps the outer trace's. |
 | `lanes(n)` | 256 | Lanes (one per thread) of one trace. A block keeps the outer trace's. |
@@ -452,7 +427,7 @@ copy that stays readable after `release()`, for rendering later or on another th
 ## Demos
 
 `src/demo` holds twelve small programs that use Tempo the way an application does, graded
-simple, medium and complex: a first trace, phases, failures, steps and ticks on request,
+simple, medium and complex: a first trace, phases, failures, a budget per request,
 thread pools with queue wait and CPU time, metrics from totals, headers under a byte limit,
 a component with its own trace used alone and as a block inside a request, and services with
 several pools, pipelines, fan-out, deadlines and early exits. They need
@@ -694,27 +669,25 @@ python3 tools/gen_traces.py --samples samples                                   
 
 ## Benchmarks
 
-JMH, 300-span traces where it matters; Apple M3 Max, JDK 24, 2026-11-19. Full tables and method
+JMH, 300-span traces where it matters; Apple M3 Max, JDK 24, 2026-11-19 and 2026-11-21. Full tables and method
 in [BENCHMARKS.md](BENCHMARKS.md).
 
 | Operation | Time | Allocation |
 |---|---|---|
 | one `System.nanoTime()`, for scale | 10 ns | 0 B |
 | `Tempo.span(name).close()`, recorded | 37 ns | 0 B |
-| a step the trace does not draw | 28 ns | 0 B |
-| a tick the trace does not record, `s.tick(name)` | 1.4 ns | 0 B |
+| the same past the budget, folded into its summary row | 29 ns | 0 B |
 | a task submitted, begun and closed | 68 ns | 56 B: the task, which is also its `Future` |
 | `Tempo-Timing` value, 300 spans | 15 µs | 5.3 KB, mostly the output string |
 
 CI holds every recording operation to its allocation, and the four cost promises to their
 gates, on JDK 11, 17 and 21 (`./gradlew jmhGate`): 0 B per recorded span, one object per task
 plus a one-time lane setup of at most 256 B for each trace and worker thread (248 B measured,
-gated like `traceLifecycle`), an unrecorded tick under half a clock read, and a recorded static
-span at most 6.4 clock reads. The same holds inside a self-contained block, where a span, an
-undrawn step and an `add` allocate nothing, a task its one object, and a nested trace its one
-`Trace`, 128 B; a block called hundreds of times in a trace, each call with an undrawn task,
-allocates the `Trace` and the task per call, and costs the same at the 500th call as at the
-100th.
+gated like `traceLifecycle`), and a static span, folded past the budget or recorded, at most
+6.4 clock reads with 0 B. The same holds inside a self-contained block, where a span and an
+`add` allocate nothing, a task its one object, and a nested trace its one `Trace`, 112 B; a
+block called hundreds of times in a trace, each call with a task, allocates the `Trace` and the
+task per call, and costs the same at the 500th call as at the 100th.
 
 ## Building and testing
 

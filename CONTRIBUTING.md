@@ -57,8 +57,7 @@ node tests/check_site_headless.mjs   # Tempo Timeline in headless Chrome: sample
   `./gradlew demos` (part of `check`) runs them all. A change to the API or its behaviour updates
   the demos that show it; see [src/demo/README.md](src/demo/README.md).
 - **One style in examples.** The README, the demos and the Javadoc open spans with the static
-  calls (`Tempo.span`, `Tempo.step`, `Tempo.tick`), try-with-resources first and `Tempo.run` /
-  `Tempo.call` as the compact form. No example passes a trace or a span into a method; code
+  call `Tempo.span`, try-with-resources first and `Tempo.run` / `Tempo.call` as the compact form. No example passes a trace or a span into a method; code
   that needs the innermost span asks `Tempo.current()`.
 - **Invented names only.** Examples, tests, samples and commit messages use made-up span names,
   hosts and timings, never ones taken from a real service.

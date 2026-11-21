@@ -43,7 +43,7 @@ public final class Demos {
 
             new Entry("medium", "BudgetAndFolding", "a budget per request, a hot loop folded into one summary row, totals"),
             new Entry("medium", "WorkerPool", "Tempo.executor: queue wait, CPU time, caller-runs, rejection, Future.cancel"),
-            new Entry("medium", "MetricsAndTotals", "metrics from a finished trace: its spans, totals, queue wait of undrawn tasks"),
+            new Entry("medium", "MetricsAndTotals", "metrics from a finished trace: its spans, totals, queue wait of pool tasks"),
             new Entry("medium", "ResponseHeaders", "headers under a byte limit, Tempo-Link, reading a trace"),
             new Entry("medium", "SelfContainedBlocks", "a component with its own trace, alone and as a block inside a request"),
 
