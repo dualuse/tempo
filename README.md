@@ -97,9 +97,8 @@ it.
 
 To annotate the innermost open span from deep in a call stack, `Tempo.current()` returns it,
 as in `Tempo.current().set("hits", n)`. Outside a trace it returns `Tempo.NOOP`, a handle that
-records nothing, or, while a span or step timed only for a global listener is open (see below),
-that span, which keeps no attributes. That is the only static way to reach a span: there is no
-static `set`, `fail` or phase.
+records nothing. That is the only static way to reach a span: there is no static `set`, `fail` or
+phase.
 
 **Names.** `Tempo.name("parse")` interns a name. Kept in a `static final` field and passed
 instead of the string, it is the fast path, with no lookup per span. Every method that takes a
@@ -111,9 +110,7 @@ phases.
 **Where a span opens.** `Tempo.span(name)` opens under the innermost open span of the thread;
 `s.span(name)` opens under `s`. If other spans are still open above `s`, they are closed first,
 flagged healed, and the misuse is counted. Outside a trace, `Tempo.span`, `step` and `tick` cost
-one `ThreadLocal` read and return `Tempo.NOOP`, unless the name of a span or step has a global
-listener (see [Totals and listeners](#totals-and-listeners)), which then hears its duration. A trace
-started inside another trace joins it as a self-contained block (see
+one `ThreadLocal` read and return `Tempo.NOOP`. A trace started inside another trace joins it as a self-contained block (see
 [Self-contained blocks](#self-contained-blocks)): its root is a span under the innermost open one,
 and the inner `Trace` reports on its own subtree. A trace left open on a pool thread therefore
 takes in the later traces of that thread, so close every trace.
@@ -221,14 +218,12 @@ main                    |-------------------- boot --------------------|
 - `label("Decode Input")` is the text the `Runtime` and `Server-Timing` headers print. They list
   the labelled phases of the trace's root, as in the quick start.
 
-Phases count towards the totals and listeners of their name, also on a step the trace does not
-draw. The viewers report a phase's own start and duration only: no self time, no children.
+Phases count towards the totals of their name, also on a step the trace does not draw. The viewers report a phase's own start and duration only: no self time, no children.
 
 ### Timing by hand
 
 Time measured elsewhere goes into a trace in two ways. `s.add(name, nanos)` adds one
-occurrence of `name` lasting `nanos` to the trace's totals and calls the name's listeners; no
-span is drawn. Any thread may call it, also after `s` closed.
+occurrence of `name` lasting `nanos` to the trace's totals; no span is drawn. Any thread may call it, also after `s` closed.
 
 A span can also be timed from clock readings taken elsewhere (`System.nanoTime()`, or the
 clock of `Options.clock`), with `start(t)`, `lap(t)` and `stop(t)` on the span or its phase:
@@ -248,7 +243,7 @@ children. The only lanes are threads: there are no named or pseudo-lanes.
 
 Work submitted on one thread to run on another is a task. It records its queue wait (from the
 submit to its begin) and its run, as a span on the thread that ran it. Like a step, a task is
-always counted: its run time and queue wait go to the totals and listeners of its name. It is
+always counted: its run time and queue wait go to the totals of its name. It is
 drawn when the trace records steps, against the budget; otherwise spans opened inside it are
 drawn under the span it was submitted from, on the thread that ran it.
 
@@ -334,7 +329,7 @@ attributes, and flags only while it is open. `cancel()` on a span marks its work
 `waiting()` marks a blocking wait (a join, a `take`, a `get`), which the viewers draw apart
 from run time and follow across threads on the critical path.
 
-### Totals and listeners
+### Totals
 
 A trace keeps, per name, the count, sum, minimum and maximum of everything timed under that
 name: spans, steps, recorded ticks, phases, tasks and `s.add`, and the queue waits of its
@@ -345,19 +340,6 @@ or recorded spans only.
 Tempo.Total m = t.total("match");    // count(), sum(), mean(), min(), max(), waitSum(), waitMax()
 log.info("match: {} tasks, {} ns mean, {} ns longest queue wait", m.count(), m.mean(), m.waitMax());
 ```
-
-A listener hears every timed occurrence of its name, in nanoseconds, on the thread that ends
-it, without a lock, so it must be thread-safe. `Tempo.on` adds a global one, set once at
-start-up; `t.on` adds one for a single trace:
-
-```java
-Tempo.on("store", nanos -> storeLatency.record(nanos));   // every trace, and outside traces
-t.on("match", nanos -> matchTimes.add(nanos));            // this trace only
-```
-
-Outside any trace, a span or step whose name has a global listener is still timed for it,
-with two clock reads and no allocation. So `Tempo.run("store", () -> store(x))` serves as a
-stopwatch for a metric, inside a trace or not.
 
 `t.printOnClose(log::info, "import")` passes `import: ` and the `Runtime` text to the logger
 when the trace closes, as a drop-in for a stopwatch log line.
@@ -375,7 +357,6 @@ top-level:
 static final Tempo.Options RENDERER = Tempo.Options.DEFAULTS.budget(64).strict(true); // shared, immutable
 
 Tempo.Trace in = Tempo.trace("render", RENDERER).records(Tempo.STEP);
-in.on("scale", nanos -> scaleTimes.add(nanos));      // the block's scale tasks only
 in.printOnClose(log::info, "render");                // render: 0.012s = 0.004s (Read) + ...
 try (in) {
   for (Picture p : pictures) {
@@ -396,13 +377,9 @@ in.release();                                        // does nothing inside a re
   request's `total` still counts everything, the block's work with the rest. A snapshot of the
   block reads the same totals.
 - **Tasks** belong, with everything in them, to the scope they were submitted from, wherever they
-  run: a task of the block counts and is heard in the block also when it runs on a pool thread,
+  run: a task of the block counts in the block also when it runs on a pool thread,
   after the block closed, or inline inside another block; a task of the request run inline inside
   the block is the request's. Its spans are drawn where it was submitted.
-- **Listeners.** `in.on(name, l)` hears the block's subtree only, including its tasks that end
-  after the block closed; it is dropped with the request's release. An ending span walks the
-  chain of blocks it is in, so the cost grows with how deeply blocks nest, never with the number
-  of listeners or blocks, and nothing is paid where no listener exists.
 - **Granularity.** `in.records(level)` widens the block's subtree only, before the first step or
   tick in it (strict mode throws if late there); inside, the wider of the request's level and the
   block's holds, also in the block's tasks. The request's level is untouched, and its tree shows
@@ -418,8 +395,8 @@ in.release();                                        // does nothing inside a re
   trace takes the defaults. All of these carry into the block's tasks.
 - **Reporting** stays per trace: `toRuntime`, `toServerTiming`, `toHeader`, `toLink`,
   `snapshot` and `printOnClose` render the block's subtree, with times from its start.
-- **Blocks nest.** A block inside a block is a scope of its own; the outer block's totals and
-  listeners include the inner one's.
+- **Blocks nest.** A block inside a block is a scope of its own; the outer block's totals
+  include the inner one's.
 
 A block that opens inside a task the request folded past its budget hangs from the span the task
 was submitted from: the block's own report is complete, and the request's tree leaves out the task
@@ -488,7 +465,7 @@ copy that stays readable after `release()`, for rendering later or on another th
 
 `src/demo` holds twelve small programs that use Tempo the way an application does, graded
 simple, medium and complex: a first trace, phases, failures, steps and ticks on request,
-thread pools with queue wait and CPU time, totals and listeners, headers under a byte limit,
+thread pools with queue wait and CPU time, metrics from totals, headers under a byte limit,
 a component with its own trace used alone and as a block inside a request, and services with
 several pools, pipelines, fan-out, deadlines and early exits. They need
 nothing but the library and start no servers. Each one checks what it claims about its own

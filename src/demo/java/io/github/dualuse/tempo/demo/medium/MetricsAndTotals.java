@@ -14,19 +14,19 @@ import java.util.function.LongConsumer;
 /**
  * A small record service whose spans also feed its metrics, the duty a hand-rolled timer class
  * often carries besides timing. Each {@code POST /records} request parses a record, dedupes it with
- * restarts, indexes it on a shard pool and persists it; a background job compacts the store without
- * any trace.
+ * restarts, indexes it on a shard pool and persists it; a background job compacts the store in a
+ * trace of its own.
  *
- * <p>It shows the ways to get durations out of Tempo: a global listener on a name ({@code Tempo.on}:
- * {@code persist} feeds a histogram from every trace), totals per name ({@code t.total(name)}: the
+ * <p>It shows the ways to get durations out of a finished trace: its spans ({@code t.forEachSpan}:
+ * each {@code persist} span is one sample of a histogram), totals per name ({@code t.total(name)}: the
  * {@code dedupe} steps and the {@code shard} tasks are counted, with the tasks' queue wait, while the
- * trace records spans only and draws neither), a listener for one trace ({@code t.on}), a measurement
- * taken elsewhere ({@code s.add} from a client library's callback), rendered as an extra {@code
- * Server-Timing} entry, and {@code Tempo.run} without a trace for a name with a global listener.
+ * trace records spans only and draws neither), a measurement taken elsewhere ({@code s.add} from a
+ * client library's callback), rendered as an extra {@code Server-Timing} entry, and the wall time of a
+ * background job's own trace ({@code t.elapsedNanos()}).
  *
  * <pre>
- * ./gradlew -q demo -Pdemo=MetricsAndListeners                 the story, the headers, the body
- * ./gradlew -q demo -Pdemo=MetricsAndListeners | tools/tempo   the last request's trace as lanes
+ * ./gradlew -q demo -Pdemo=MetricsAndTotals                 the story, the headers, the body
+ * ./gradlew -q demo -Pdemo=MetricsAndTotals | tools/tempo   the last request's trace as lanes
  * </pre>
  *
  * Look for: the trace has rows only for {@code parse}, {@code index} (flag {@code ^w}) and the two
@@ -36,8 +36,8 @@ import java.util.function.LongConsumer;
  * them to {@code Server-Timing} itself. The histograms count every persist of all three requests and
  * the one compaction. Or open the printed {@code Tempo-Link} in a browser.
  */
-public final class MetricsAndListeners {
-    private MetricsAndListeners() {
+public final class MetricsAndTotals {
+    private MetricsAndTotals() {
     }
 
     // The service's metrics.
@@ -49,13 +49,6 @@ public final class MetricsAndListeners {
             // Opened as a step: each try is timed into t.total(DEDUPE) whatever the trace draws.
             DEDUPE = Tempo.name("dedupe"),
             PERSIST = Tempo.name("persist"), COMPACT = Tempo.name("compact");
-
-    static {
-        // Global listeners, set once at start-up: each persist span of every trace started from now on is
-        // one sample, and so is each compaction, which runs outside any trace.
-        Tempo.on(PERSIST, nanos -> PERSIST_SECONDS.record(nanos / 1e9));
-        Tempo.on(COMPACT, nanos -> COMPACT_SECONDS.record(nanos / 1e9));
-    }
 
     static final int RECORDS = 3, SHARDS = 4;
 
@@ -70,27 +63,34 @@ public final class MetricsAndListeners {
         Handled last = null;
         for (int record = 1; record <= RECORDS; record++) {
             last = handle(record, shards, cache);
-            persistSpans += Demo.count(last.trace, PERSIST);
+            persistSpans += last.persists.size();
         }
 
-        // A background job has no request and no trace: its span is timed for the global listener only.
-        background.submit(() -> Tempo.run(COMPACT, () -> Demo.io(2))).get();
+        // A background job has no request: it starts a trace of its own, whose wall time is one sample.
+        background.submit(() -> {
+            Tempo.Trace c = Tempo.trace(COMPACT);
+            try (c) {
+                Demo.io(2);
+            }
+            COMPACT_SECONDS.record(c.elapsedNanos() / 1e9);
+            c.release();
+        }).get();
         Demo.shutdown(shardPool, background);
 
         Demo.check(PERSIST_SECONDS.count() - persisted == persistSpans,
-                "the global listener took one sample per persist span, over all " + RECORDS + " traces");
-        Demo.check(COMPACT_SECONDS.count() - compacted == 1, "Tempo.run fed the compact histogram without a trace");
+                "the histogram took one sample per persist span, over all " + RECORDS + " traces");
+        Demo.check(COMPACT_SECONDS.count() - compacted == 1, "the compaction's own trace fed the compact histogram");
 
         Tempo.Trace t = last.trace;
         Demo.say(RECORDS + " requests handled; below is the last one, record " + last.record + ".");
-        Demo.say("persist seconds (global listener, all requests): " + PERSIST_SECONDS);
-        Demo.say("compact seconds (Tempo.run, no trace):           " + COMPACT_SECONDS);
-        Demo.say("this trace's listener saw its persists: " + last.persists.size() + " samples");
+        Demo.say("persist seconds (each persist span, all requests): " + PERSIST_SECONDS);
+        Demo.say("compact seconds (the job's own trace):             " + COMPACT_SECONDS);
+        Demo.say("this trace's persists: " + last.persists.size() + " samples");
         Demo.respond(t.toRuntime(3), serverTiming(t), t.toHeader(), t.toLink());
         Demo.body(body(last));
     }
 
-    /** What one request leaves behind: its trace, and what its own listener collected. */
+    /** What one request leaves behind: its trace, and the durations of its persist spans. */
     private static final class Handled {
         final int record;
         final Tempo.Trace trace;
@@ -104,17 +104,9 @@ public final class MetricsAndListeners {
     }
 
     private static Handled handle(int record, ExecutorService shards, CacheClient cache) throws Exception {
-        List<Long> persists = new ArrayList<>();
         int tries = 0;
         Tempo.Trace t = Tempo.trace(POST, Tempo.Options.DEFAULTS.strict(true));
         try (t) {
-            // This trace's own listener. Listeners run on whichever thread ends the span, so the plain
-            // list is locked.
-            t.on(PERSIST, nanos -> {
-                synchronized (persists) {
-                    persists.add(nanos);
-                }
-            });
             Tempo.run(PARSE, () -> Demo.cpu(200));
 
             // Dedupe restarts with a wider window until it can decide. While the trace records spans
@@ -154,12 +146,20 @@ public final class MetricsAndListeners {
             }
         }
 
+        // The finished trace feeds the histogram: each persist span is one sample.
+        List<Long> persists = new ArrayList<>();
+        t.forEachSpan(v -> {
+            if (v.name() == PERSIST) persists.add(v.durationNanos());
+        });
+        for (long nanos : persists) PERSIST_SECONDS.record(nanos / 1e9);
+
         Tempo.Total dedupe = t.total(DEDUPE);
         Demo.check(t.records() == Tempo.SPAN, "the trace records spans only");
         Demo.check(Demo.count(t, v -> v.name() == DEDUPE) == 0, "dedupe tries are not drawn");
         Demo.check(dedupe.count() == tries && tries == record + 1, "t.total(dedupe) counts every try: " + tries);
         Demo.check(Demo.count(t, PERSIST) == 2 && t.total(PERSIST).count() == 2, "two persist spans");
-        Demo.check(persists.size() == 2, "the trace's own listener saw each persist span of this trace");
+        Demo.check(persists.size() == 2 && persists.stream().mapToLong(Long::longValue).sum() == t.total(PERSIST).sum(),
+                "the walk saw each persist span of this trace, as its total counts them");
         Tempo.Total shard = t.total(SHARD);
         Demo.check(shard.count() == SHARDS && shard.sum() > 0 && shard.waitMax() <= shard.waitSum(),
                 "t.total(shard) counts every shard task with its run time and queue wait");

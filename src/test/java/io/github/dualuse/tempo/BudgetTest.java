@@ -193,11 +193,9 @@ class BudgetTest {
     }
 
     @Test
-    void foldedSpansFireListenersAndSumTheirCpuTime() {
+    void foldedSpansCountAndSumTheirCpuTime() {
         TempoTest.Clock cpu = new TempoTest.Clock();
-        List<Long> heard = new ArrayList<>();
         Trace t = Tempo.trace(SEARCH, opts(0).cpuClock(cpu)).records(STEP);
-        t.on(LOAD, heard::add);
         Span s = t;
         for (long d : new long[] {3, 4}) {
             Span x = s.step(LOAD).cpu();
@@ -208,7 +206,7 @@ class BudgetTest {
         s.step(LOAD).close(); // not measured: adds nothing to the CPU time
         t.add(LOAD, 10);         // lane-less, merged into the aggregate
         t.close();
-        assertEquals(List.of(3L, 4L, 0L, 10L), heard);
+        assertEquals("count=4 sum=17 mean=4 min=0 max=10 waitSum=0 waitMax=0", t.total(LOAD).toString());
         long[] got = {-2};
         t.forEachSpan(v -> {
             if (v.aggregate()) got[0] = v.cpuNanos();

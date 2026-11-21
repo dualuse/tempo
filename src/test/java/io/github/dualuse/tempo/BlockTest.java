@@ -29,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * A trace started inside another one: a self-contained block, which joins the outer trace as a subtree and
- * works for itself as if it were top-level, with its own totals, listeners, level, budget, strictness, CPU
+ * works for itself as if it were top-level, with its own totals, level, budget, strictness, CPU
  * setting and output.
  */
 class BlockTest {
@@ -230,33 +230,14 @@ class BlockTest {
         }
     }
 
-    // ---- listeners: the block's subtree --------------------------------------------------------------
+    // ---- nesting -------------------------------------------------------------------------------------
 
     @Test
-    void aBlockListenerHearsOnlyTheBlock() {
+    void blocksNestAndEachCountsItsOwnSubtree() {
         Trace req = Tempo.trace(SEARCH, opts());
-        List<Long> block = new ArrayList<>(), all = new ArrayList<>();
-        req.on(LOAD, all::add);
-        span(LOAD, 100);
-        Trace in = Tempo.trace(RERANK).on(LOAD, block::add);
-        span(LOAD, 30);
-        step(LOAD, 5);
-        in.add(LOAD, 2);
-        in.close();
-        span(LOAD, 7);                   // after the block closed: not the block's
-        req.close();
-        assertEquals(List.of(30L, 5L, 2L), block);
-        assertEquals(List.of(100L, 30L, 5L, 2L, 7L), all);
-        req.release();
-    }
-
-    @Test
-    void blocksNestAndEachCountsAndHearsItsOwnSubtree() {
-        Trace req = Tempo.trace(SEARCH, opts());
-        List<Long> heardA = new ArrayList<>(), heardB = new ArrayList<>();
-        Trace a = Tempo.trace(INDEX).on(LOAD, heardA::add);
+        Trace a = Tempo.trace(INDEX);
         span(LOAD, 1);
-        Trace b = Tempo.trace(SHARD).on(LOAD, heardB::add);
+        Trace b = Tempo.trace(SHARD);
         span(LOAD, 2);
         b.close();
         span(LOAD, 4);
@@ -266,8 +247,6 @@ class BlockTest {
         assertEquals("count=3 sum=7 mean=2 min=1 max=4 waitSum=0 waitMax=0", a.total(LOAD).toString());
         assertEquals("count=1 sum=2 mean=2 min=2 max=2 waitSum=0 waitMax=0", b.total(LOAD).toString());
         assertEquals("count=4 sum=15 mean=3 min=1 max=8 waitSum=0 waitMax=0", req.total(LOAD).toString());
-        assertEquals(List.of(1L, 2L, 4L), heardA);
-        assertEquals(List.of(2L), heardB);
         assertEquals(lines(
                 "index 0+7",
                 "  load 0+1",
@@ -292,11 +271,10 @@ class BlockTest {
 
     /** A task submitted in a block carries it to the thread where it runs, also after the block closed. */
     @Test
-    void aBlocksTasksCountAndAreHeardAfterTheBlockClosed() throws Exception {
+    void aBlocksTasksCountAfterTheBlockClosed() throws Exception {
         for (int level = SPAN; level <= STEP; level++) { // undrawn tasks, then drawn ones
             Trace req = Tempo.trace(SEARCH, opts().cpu(false)).records(level);
-            List<Long> heard = Collections.synchronizedList(new ArrayList<>());
-            Trace in = Tempo.trace(RERANK).on(LOAD, heard::add).on(MATCH, heard::add);
+            Trace in = Tempo.trace(RERANK);
             clock.add(10);
             RunnableTask r = Tempo.runnable(MATCH, () -> span(LOAD, 5));
             clock.add(20);
@@ -305,7 +283,6 @@ class BlockTest {
             assertNull(onThread("worker-1", r::run));
             assertNull(onThread("worker-1", outside::run));
             req.close();
-            assertEquals(List.of(5L, 5L), heard, "level " + level);  // the task's load, then the task
             assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=0 waitMax=0", in.total(LOAD).toString());
             assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=20 waitMax=20", in.total(MATCH).toString());
             assertEquals("count=2 sum=6 mean=3 min=1 max=5 waitSum=25 waitMax=20", req.total(MATCH).toString());
@@ -317,8 +294,7 @@ class BlockTest {
 
     /**
      * A task belongs, with everything in it, to the scope it was submitted from, wherever it runs: one
-     * submitted in a block that closed and run inline in a sibling block counts and is heard in the first
-     * only, drawn, folded or undrawn, and its spans are drawn where it was submitted.
+     * submitted in a block that closed and run inline in a sibling block counts in the first only, drawn, folded or undrawn, and its spans are drawn where it was submitted.
      */
     @Test
     void aTaskSubmittedInOneBlockAndRunInAnotherBelongsToTheFirst() {
@@ -339,11 +315,10 @@ class BlockTest {
                         "  shard 0+5")};
         for (int kind = 0; kind < 3; kind++) {
             Trace req = Tempo.trace(SEARCH, opts().cpu(false).budget(kind == 2 ? 0 : 512)).records(kind == 0 ? SPAN : STEP);
-            List<Long> first = new ArrayList<>(), second = new ArrayList<>();
-            Trace b1 = Tempo.trace(INDEX).on(MATCH, first::add).on(LOAD, first::add);
+            Trace b1 = Tempo.trace(INDEX);
             RunnableTask t = Tempo.runnable(MATCH, () -> span(LOAD, 3));
             b1.close();
-            Trace b2 = Tempo.trace(SHARD).on(MATCH, second::add).on(LOAD, second::add);
+            Trace b2 = Tempo.trace(SHARD);
             clock.add(2);
             t.run();
             b2.close();
@@ -355,8 +330,6 @@ class BlockTest {
             assertEquals(b1.total(LOAD).toString(), b1.snapshot().total(LOAD).toString(), what);
             assertEquals(b2.total(LOAD).toString(), b2.snapshot().total(LOAD).toString(), what);
             assertEquals(b1.total(MATCH).toString(), b1.snapshot().total(MATCH).toString(), what);
-            assertEquals(List.of(3L, 3L), first, what);
-            assertEquals(List.of(), second, what);
             assertEquals(trees[kind], tree(req), what);
             assertEquals(0, req.misuses() + req.dropped(), what);
             req.release();
@@ -372,14 +345,12 @@ class BlockTest {
                 span(LOAD, 3);
                 step(DECODE, 4);
             });
-            List<Long> heard = new ArrayList<>();
-            Trace in = Tempo.trace(RERANK).on(MATCH, heard::add).on(LOAD, heard::add).on(DECODE, heard::add);
+            Trace in = Tempo.trace(RERANK);
             t.run();
             in.close();
             req.close();
             assertEquals("0/0/0", in.total(MATCH).count() + "/" + in.total(LOAD).count() + "/" + in.total(DECODE).count(), "level " + level);
             assertEquals("1/1/1", req.total(MATCH).count() + "/" + req.total(LOAD).count() + "/" + req.total(DECODE).count(), "level " + level);
-            assertEquals(List.of(), heard);
             assertEquals(lines("rerank 0+7"), tree(in), "level " + level);
             req.release();
         }
@@ -781,14 +752,12 @@ class BlockTest {
     }
 
     private String block(Trace outer) {
-        List<Long> heard = new ArrayList<>();
         Trace in = Tempo.trace(INDEX, outer == null ? opts().budget(2) : new Options().budget(2)).records(STEP);
-        in.on(LOAD, heard::add);
         in.phase(DECODE).label("Decode");
         for (int i = 1; i <= 4; i++) step(LOAD, i);
         in.done();
         in.close();
-        String r = tree(in) + in.total(LOAD) + " heard=" + heard + " runtime=" + in.toRuntime(9) + " records=" + in.records();
+        String r = tree(in) + in.total(LOAD) + " runtime=" + in.toRuntime(9) + " records=" + in.records();
         if (outer == null) in.release();
         return r;
     }

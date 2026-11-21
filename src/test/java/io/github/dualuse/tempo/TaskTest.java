@@ -60,8 +60,7 @@ class TaskTest {
     // ---- tasks a trace of spans does not draw -----------------------------------------------------
 
     /**
-     * A trace that records spans only draws no task, but counts each one's run time and queue wait, calls
-     * its listeners, and draws the spans opened inside it under the span it was submitted from, on the
+     * A trace that records spans only draws no task, but counts each one's run time and queue wait, and draws the spans opened inside it under the span it was submitted from, on the
      * thread that ran it.
      */
     @Test
@@ -69,8 +68,6 @@ class TaskTest {
         ExecutorService pool = worker("worker-1");
         try {
             Trace t = Tempo.trace(SEARCH, opts());
-            List<Long> heard = new CopyOnWriteArrayList<>();
-            t.on(MATCH, heard::add);
             try (Span r = Tempo.span(RERANK)) {
                 clock.add(10);
                 RunnableTask a = Tempo.runnable(MATCH, () -> {
@@ -95,7 +92,6 @@ class TaskTest {
                     "    load 45+20 @worker-1 bytes=7"), tree(t));
             assertEquals("count=1 sum=25 mean=25 min=25 max=25 waitSum=34 waitMax=30", t.total(MATCH).toString());
             assertEquals(t.total(MATCH).toString(), t.snapshot().total(MATCH).toString());
-            assertEquals(List.of(25L), heard);
             assertEquals(0, t.misuses() + t.dropped() + t.folded());
             String header = t.toHeader();
             WireDecoder.decode(header); // a valid value, the load on thread 1 under the rerank on thread 0
@@ -174,17 +170,14 @@ class TaskTest {
         assertEquals(lines("search 0+0"), tree(t));
     }
 
-    /** Outside a trace a task of a name a global listener hears is timed for it, like a span. */
+    /** Outside a trace a task records nothing: its body runs, and a bodiless task begins as the no-op. */
     @Test
-    void aTaskOutsideATraceIsTimedForAGlobalListener() throws Exception {
-        Name heard = Tempo.name("task-outside-heard");
-        List<Long> got = new CopyOnWriteArrayList<>();
-        Tempo.on(heard, got::add);
-        RunnableTask r = Tempo.runnable(heard, () -> { });
+    void aTaskOutsideATraceRecordsNothing() throws Exception {
+        int[] ran = {0};
+        RunnableTask r = Tempo.runnable(MATCH, () -> ran[0]++);
         assertNull(onThread("worker", r));
-        assertEquals(1, got.size());
+        assertEquals(1, ran[0]);
         assertSame(NOOP, Tempo.task(MATCH).tryBegin());
-        assertEquals(1, got.size());
     }
 
     // ---- tasks with a body --------------------------------------------------------------------------

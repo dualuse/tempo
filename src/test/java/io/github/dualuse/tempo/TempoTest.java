@@ -31,10 +31,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -391,30 +389,21 @@ class TempoTest {
     }
 
     @Test
-    void outsideATraceSpansAreNoopsUnlessTheNameHasAGlobalListener() {
-        Name heard = Tempo.name("outside-heard"), unheard = Tempo.name("outside-unheard");
-        List<Long> got = Collections.synchronizedList(new ArrayList<>());
-        Tempo.on(heard, got::add);
-        assertSame(NOOP, Tempo.span(unheard));
-        assertSame(NOOP, Tempo.step(unheard));
-        assertSame(NOOP, Tempo.tick(heard));            // ticks are timed only in a trace that records them
+    void outsideATraceEverySpanIsTheNoop() {
+        Name outside = Tempo.name("outside");
+        assertSame(NOOP, Tempo.span(outside));
+        assertSame(NOOP, Tempo.step(outside));
+        assertSame(NOOP, Tempo.tick(outside));
         assertSame(NOOP, Tempo.span("outside-never-interned"));
-        Span s = Tempo.span(heard);
-        assertNotSame(NOOP, s);
-        assertFalse(s.recording());
-        assertSame(s, Tempo.current());
-        Span inner = Tempo.step(heard);                   // a step is timed too
-        assertSame(NOOP, inner.span(unheard));
-        inner.set(BYTES, 1).fail().phase(LOAD).done(LOAD); // nothing to record: no-ops
-        assertSame(NOOP, Tempo.task(LOAD).tryBegin());    // a task of a name no listener hears: nothing to time
-        inner.close();
-        Tempo.run(heard, () -> { });
-        Tempo.span("outside-heard").close();
-        s.add(heard, 42);
-        s.close();
+        assertSame(NOOP, Tempo.step("outside-never-interned"));
+        assertNull(Tempo.Name.find("outside-never-interned")); // not looked up, not added
+        assertFalse(NOOP.recording());
         assertSame(NOOP, Tempo.current());
-        assertEquals(5, got.size());
-        assertEquals(42L, (long) got.get(3));
+        NOOP.set(BYTES, 1).fail().phase(LOAD).done(LOAD);   // nothing to record: no-ops
+        NOOP.add(outside, 42);
+        assertSame(NOOP, Tempo.task(LOAD).tryBegin());      // nothing to time
+        Tempo.run(outside, () -> { });
+        assertSame(NOOP, Tempo.current());
     }
 
     @Test
@@ -1517,9 +1506,7 @@ class TempoTest {
     @Test
     void phasesOfFoldedAndUndrawnSpansCountTowardsTheTotals() {
         for (int mode = 0; mode < 2; mode++) {
-            List<Long> heard = new ArrayList<>();
             Trace t = Tempo.trace(SEARCH, opts().budget(0)).records(mode == 0 ? SPAN : STEP); // undrawn, folded
-            t.on(DECODE, heard::add);
             try (Span step = t.step(MATCH)) {
                 Tempo.Phase p = step.phase(DECODE);
                 assertNotSame(Tempo.Phase.NOOP, p);
@@ -1531,7 +1518,6 @@ class TempoTest {
                 step.done(LOAD);                   // a named stretch of no time
             }
             t.close();
-            assertEquals(List.of(3L), heard);
             assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", t.total(DECODE).toString());
             assertEquals(2, t.total(RERANK).sum());
             assertEquals(1, t.total(LOAD).count());
@@ -1585,8 +1571,7 @@ class TempoTest {
 
     @Test
     void aSpanTimedByHand() {
-        List<Long> heard = new ArrayList<>();
-        Trace t = Tempo.trace(SEARCH, strict()).on(LOAD, heard::add);
+        Trace t = Tempo.trace(SEARCH, strict());
         long zero = clock.t;
         clock.add(100);
         t.span(LOAD).phase(DECODE).start(zero + 20).lap(zero + 50).phase(RERANK).stop(zero + 90).close();
@@ -1597,7 +1582,7 @@ class TempoTest {
                 "  load 20+70",
                 "    decode 20+30 phase",
                 "    rerank 50+40 phase"), tree(t));
-        assertEquals(List.of(70L), heard);
+        assertEquals(70, t.total(LOAD).sum());
         assertEquals(30, t.total(DECODE).sum());
         assertEquals(40, t.total(RERANK).sum());
         assertEquals(0, t.misuses());
@@ -1866,7 +1851,6 @@ class TempoTest {
 
     @Test
     void aNestedTraceJoinsTheOuterOneAndRendersItsSubtree() {
-        List<Long> heard = new ArrayList<>();
         Trace outer = Tempo.trace(SEARCH, opts().wallClock(() -> 1794567890123L));
         clock.add(10_000);
         Trace inner;
@@ -1874,7 +1858,6 @@ class TempoTest {
             clock.add(5_000);
             inner = Tempo.trace(RERANK, strict()); // a block: strict in its subtree, on the outer trace's clock
             assertSame(inner, Tempo.current());
-            inner.on(MATCH, heard::add);
             inner.phase(LOAD).label("Load");
             clock.add(3_000);
             Tempo.span(LOAD).close();
@@ -1905,8 +1888,7 @@ class TempoTest {
         assertEquals("load;dur=0.003, total;dur=0.005", inner.toServerTiming());
         assertEquals(5_000, inner.elapsedNanos());
         assertEquals(5_000, inner.snapshot().elapsedNanos());
-        assertEquals(List.of(0L), heard);
-        assertEquals(1, inner.total(MATCH).count()); // the block's own subtree (BlockTest has more)
+        assertEquals("count=1 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", inner.total(MATCH).toString()); // the block's own subtree (BlockTest has more)
         assertEquals(1, outer.total(MATCH).count());
         assertEquals(0, outer.misuses());
         outer.release();
@@ -2934,16 +2916,12 @@ class TempoTest {
         t.close();
     }
 
-    // ---- listeners ------------------------------------------------------------------------------------
-    // Global listeners are global: each test listens to names of its own.
+    // ---- undrawn steps ---------------------------------------------------------------------------------
 
     @Test
-    void globalAndTraceListenersHearUndrawnSteps() {
-        List<Long> global = new ArrayList<>(), local = new ArrayList<>();
+    void undrawnStepsAreTimedIntoTheTotals() {
         Name fetch = Tempo.name("coarse-fetch"), hash = Tempo.name("coarse-hash");
-        Tempo.on(fetch, global::add);
         Trace t = Tempo.trace(SEARCH, opts());
-        t.on(hash, local::add);
         Span s = t;
         assertEquals(SPAN, t.records());
         Span f = s.step(fetch);
@@ -2958,8 +2936,6 @@ class TempoTest {
         h.close();
         assertSame(NOOP, s.tick(hash)); // a tick is not timed while the trace records spans only
         t.close();
-        assertEquals(List.of(7L), global);
-        assertEquals(List.of(3L), local);
         assertEquals(lines("search 0+11"), tree(t)); // undrawn: no rows, no aggregates
         assertEquals("count=1 sum=7 mean=7 min=7 max=7 waitSum=0 waitMax=0", t.total(fetch).toString());
         assertEquals(3, t.total(hash).sum());
@@ -3005,9 +2981,7 @@ class TempoTest {
     @Test
     void aStepIsDrawnWhenTheTraceRecordsStepsAndAnUnrecordedTickIsNotTimed() {
         Name sort = Tempo.name("drawn-sort");
-        List<Long> calls = new ArrayList<>();
         Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
-        t.on(sort, calls::add);
         Span s = t;
         Span a = s.step(sort);
         clock.add(2);
@@ -3017,7 +2991,7 @@ class TempoTest {
         b.close();
         t.close();
         assertEquals(lines("search 0+5", "  drawn-sort 0+2 step"), tree(t));
-        assertEquals(List.of(2L), calls);
+        assertEquals("count=1 sum=2 mean=2 min=2 max=2 waitSum=0 waitMax=0", t.total(sort).toString());
     }
 
     @Test
@@ -3046,130 +3020,8 @@ class TempoTest {
     }
 
     @Test
-    void listenersFireOncePerEndOnTheEndingThread() throws Exception {
-        Name span = Tempo.name("l-span"), phase = Tempo.name("l-phase"), lap = Tempo.name("l-lap"),
-                task = Tempo.name("l-task"), sum = Tempo.name("l-sum");
-        Thread main = Thread.currentThread();
-        List<String> calls = Collections.synchronizedList(new ArrayList<>());
-        Trace t = Tempo.trace(SEARCH, opts());
-        for (Name n : new Name[] {SEARCH, span, phase, lap, task, sum}) {
-            t.on(n, nanos -> calls.add(n + "=" + nanos
-                    + (Thread.currentThread() == main ? "" : "@" + Thread.currentThread().getName())));
-        }
-        Span s = t;
-        s.phase(phase);
-        clock.add(2);
-        s.phase(phase);  // ends the first phase implicitly
-        clock.add(3);
-        s.done(phase);   // ends the open phase
-        Span x = s.span(span);
-        clock.add(1);
-        x.close();
-        clock.add(4);
-        s.done(lap);     // a lap from the last boundary
-        Span z = s.span(span);
-        z.span(span);
-        clock.add(2);
-        z.close();       // heals its child: both end
-        Task h = Tempo.task(task);
-        assertNull(onThread("worker", () -> {
-            Span w = h.tryBegin();
-            clock.add(6);
-            w.close();
-        }));
-        assertNull(onThread("adder", () -> t.add(sum, 9)));
-        clock.add(1);
-        t.close();
-        assertEquals(List.of("l-phase=2", "l-phase=3", "l-span=1", "l-lap=5", "l-span=2", "l-span=2",
-                "l-task=6@worker", "l-sum=9@adder", "search=19"), calls);
-        assertEquals(1, t.misuses());
-    }
-
-    @Test
-    void listenersCanBeAddedAnyTimeOnAnyThreadAndHearWhatEndsAfter() throws Exception {
-        Name late = Tempo.name("late-heard");
-        List<Long> calls = Collections.synchronizedList(new ArrayList<>());
-        Trace t = Tempo.trace(SEARCH, opts());
-        t.on((Name) null, calls::add).on(late, null);
-        assertEquals(2, t.misuses());
-        t.span(late).close();      // before any listener: unheard
-        Span a = t.span(late);
-        clock.add(1);
-        t.on(late, calls::add);    // while one is open: it hears that one end
-        a.close();
-        assertNull(onOtherThread(() -> t.on("late-heard", n -> calls.add(-n))));
-        Span b = t.step(late);
-        clock.add(2);
-        b.close();
-        t.close();
-        assertEquals(List.of(1L, 2L, -2L), calls);
-        assertEquals(2, t.misuses());
-    }
-
-    @Test
-    void aThrowingListenerIsCountedAndTheRecordingStaysConsistent() {
-        Name boom = Tempo.name("boom");
-        LongConsumer throwing = n -> {
-            throw new IllegalStateException("listener");
-        };
-        Trace t = Tempo.trace(SEARCH, opts());
-        t.on(boom, throwing).on(SEARCH, throwing);
-        Span b = t.span(boom);
-        clock.add(2);
-        b.close();
-        t.add(boom, 3);
-        assertSame(t, Tempo.current());
-        t.close();
-        assertSame(NOOP, Tempo.current());
-        assertEquals(3, t.misuses());
-        assertEquals(lines("search 0+2", "  boom 0+2"), tree(t));
-
-        Trace u = Tempo.trace(SEARCH, strict());
-        u.on(boom, throwing).on(SEARCH, throwing);
-        Span c = u.span(boom);
-        AssertionError e = assertThrows(AssertionError.class, c::close);
-        assertInstanceOf(IllegalStateException.class, e.getCause());
-        assertSame(u, Tempo.current());
-        assertThrows(AssertionError.class, () -> u.add(boom, 1));
-        assertThrows(AssertionError.class, u::close); // thrown once the root has closed and the thread let go
-        assertSame(NOOP, Tempo.current());
-        assertEquals(lines("search 0+0", "  boom 0+0"), tree(u));
-    }
-
-    @Test
-    void aThrowingGlobalListenerDoesNotSkipTheListenersAfterIt() {
-        List<Long> got = new ArrayList<>();
-        Name rerank = Tempo.name("sink-isolated");
-        Tempo.on(rerank, n -> {
-            throw new IllegalStateException("first");
-        });
-        Tempo.on(rerank, got::add);
-        Tempo.on("sink-isolated", n -> {
-            throw new IllegalStateException("third");
-        });
-        Tempo.on(rerank, n -> got.add(-n));
-        Tempo.on(rerank, null); // ignored
-        Trace t = Tempo.trace(SEARCH, opts());
-        t.add(rerank, 5);
-        t.close();
-        assertEquals(List.of(5L, -5L), got);
-        assertEquals(2, t.misuses());
-
-        Trace u = Tempo.trace(SEARCH, strict());
-        AssertionError e = assertThrows(AssertionError.class, () -> u.add(rerank, 7));
-        assertEquals("first", e.getCause().getMessage());
-        assertEquals(List.of(5L, -5L, 7L, -7L), got);
-        u.close();
-    }
-
-    @Test
-    void aGlobalListenerHearsEveryThreadWithoutALock() throws Exception {
-        AtomicLong count = new AtomicLong(), total = new AtomicLong();
-        Name n = Tempo.name("threads-heard");
-        Tempo.on(n, v -> {
-            count.incrementAndGet();
-            total.addAndGet(v);
-        });
+    void addCountsEveryThreadWithoutALock() throws Exception {
+        Name n = Tempo.name("threads-added");
         Trace t = Tempo.trace(SEARCH, opts());
         int threads = 8, adds = 50_000;
         CountDownLatch go = new CountDownLatch(1);
@@ -3190,65 +3042,41 @@ class TempoTest {
         }
         long perThread = 0;
         for (int i = 0; i < adds; i++) perThread += i % 7;
-        assertEquals((long) threads * adds, count.get());
-        assertEquals(threads * perThread, total.get());
+        assertEquals((long) threads * adds, t.total(n).count());
+        assertEquals(threads * perThread, t.total(n).sum());
         t.close();
     }
 
     @Test
-    void runAndCallTimeABodyOutsideATraceForAGlobalListener() {
-        List<Long> got = new ArrayList<>();
+    void runAndCallRunTheBodyOutsideATrace() {
         Name timed = Tempo.name("timed-body");
-        Tempo.on(timed, got::add);
         assertEquals(42, (int) Tempo.call(timed, () -> 42));
+        int[] ran = {0};
         Tempo.run(timed, () -> {
-            got.size();
+            ran[0]++;
         });
+        assertEquals(1, ran[0]);
         IOException e = assertThrows(IOException.class, () -> Tempo.run(timed, () -> {
             throw new IOException("unwrapped");
         }));
         assertEquals("unwrapped", e.getMessage());
-        assertEquals(3, got.size());
-        for (long v : got) assertTrue(v >= 0);
-        assertEquals("x", Tempo.call(Tempo.name("timed-unheard"), () -> "x"));
-        assertSame(NOOP, Tempo.current());
-    }
-
-    @Test
-    void aThrowingGlobalListenerOutsideATraceNeverReachesTheCaller() {
-        Name bad = Tempo.name("timed-throwing");
-        Tempo.on(bad, nanos -> {
-            throw new IllegalStateException("listener");
-        });
-        IOException e = assertThrows(IOException.class, () -> Tempo.run(bad, () -> {
-            throw new IOException("body");
-        }));
-        assertEquals("body", e.getMessage());
-        assertEquals(7, (int) Tempo.call(bad, () -> 7));
-        int[] ran = {0};
-        Tempo.run(bad, () -> {
-            ran[0]++;
-        });
-        assertEquals(1, ran[0]);
+        assertEquals("x", Tempo.call("timed-string", () -> "x"));
         assertSame(NOOP, Tempo.current());
     }
 
     @Test
     void spansOutsideATraceAllocateNothingOnceWarm() {
-        Name heard = Tempo.name("outside-alloc");
-        long[] sum = {0};
-        Tempo.on(heard, n -> sum[0]++);
+        Name outside = Tempo.name("outside-alloc");
         Runnable calls = () -> {
             for (int i = 0; i < 10_000; i++) {
-                Tempo.span(heard).close();
-                Tempo.step(heard).close();
-                Tempo.span(LOAD).close();
-                Tempo.tick(heard).close();
+                Tempo.span(outside).close();
+                Tempo.step(outside).close();
+                Tempo.span("outside-alloc").close();
+                Tempo.tick(outside).close();
             }
         };
         for (int i = 0; i < 3; i++) calls.run();
         assertEquals(0, allocatedBy(calls));
-        assertEquals(80_000, sum[0]);
     }
 
     // ---- CPU time -------------------------------------------------------------------------------------
@@ -3348,11 +3176,9 @@ class TempoTest {
     }
 
     @Test
-    void undrawnStepsAndListenersAllocateNothingOnceWarm() {
+    void undrawnStepsAndAddsAllocateNothingOnceWarm() {
         Name agg = Tempo.name("alloc-agg"), heard = Tempo.name("alloc-heard");
-        long[] sum = {0};
         Trace t = Tempo.trace(SEARCH, opts());
-        t.on(heard, n -> sum[0] += n);
         Span s = t;
         Runnable calls = () -> {
             for (int i = 0; i < 10_000; i++) {
@@ -3366,7 +3192,7 @@ class TempoTest {
         for (int i = 0; i < 3; i++) calls.run();
         assertEquals(0, allocatedBy(calls));
         t.close();
-        assertEquals(80_000, sum[0]);
+        assertEquals(80_000, t.total(heard).sum());
     }
 
     // ---- release and memory ---------------------------------------------------------------------------

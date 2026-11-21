@@ -48,7 +48,7 @@ public final class AttributesAndFailures {
     public static void main(String[] args) throws Exception {
         // The parser is shared code: here it runs at startup, outside any trace. Tempo.current() is
         // then Tempo.NOOP, a handle on which every call returns at once and records nothing, and a span
-        // opened there is NOOP too (unless a global listener hears its name, see MetricsAndListeners).
+        // opened there is NOOP too.
         Demo.check(Tempo.current() == Tempo.NOOP, "outside a trace Tempo.current() is Tempo.NOOP");
         Demo.check(Parser.parse("format=png;width=640;height=480") == 3, "the parser works without a trace");
         Demo.check(!Tempo.current().recording() && Tempo.span(PARSE) == Tempo.NOOP,

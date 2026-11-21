@@ -7,7 +7,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A thumbnail renderer that a gallery service uses in two places: a nightly job runs it on its own, and
@@ -18,8 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>It shows a nested trace as a self-contained block. Top-level, the renderer's {@code Tempo.trace} is
  * a trace like any other. Inside the request it joins the request's trace as a subtree, and still works
  * for the renderer exactly as if it were top-level: its {@code total(name)} counts its own subtree only,
- * its tasks on the pool included; its listener ({@code on}) hears only that subtree, also the tasks that
- * end after it closed; its {@code records(STEP)} draws the steps of its own subtree while the request
+ * its tasks on the pool included; its {@code records(STEP)} draws the steps of its own subtree while the request
  * records spans only; its {@code Options} (a sub-budget, strict mode) hold inside it and in its tasks; and
  * {@code printOnClose} logs its own runtime line. The request's totals still count everything, and its
  * header shows the block's steps where they ran. The renderer's settings are one shared, immutable
@@ -85,8 +83,8 @@ public final class SelfContainedBlocks {
         }
         Demo.shutdown(scalePool);
 
-        Demo.check(inside.decodes == alone.decodes && inside.scales == alone.scales && inside.heard == alone.heard,
-                "inside the request the renderer reports what it reports alone: its own totals and listener");
+        Demo.check(inside.decodes == alone.decodes && inside.scales == alone.scales,
+                "inside the request the renderer reports what it reports alone: its own totals");
         Demo.check(inside.records == Tempo.STEP && t.records() == Tempo.SPAN,
                 "the renderer's records(STEP) widened its own subtree; the request still records spans only");
         Demo.check(t.total(DECODE).count() == PICTURES + 1, "the request's totals count its own decode and the renderer's");
@@ -114,18 +112,17 @@ public final class SelfContainedBlocks {
     /** What one run of the renderer reports about itself, read from its own trace. */
     static final class Rendered {
         final long decodes, scales;
-        final int heard, records;
+        final int records;
 
-        Rendered(long decodes, long scales, int heard, int records) {
+        Rendered(long decodes, long scales, int records) {
             this.decodes = decodes;
             this.scales = scales;
-            this.heard = heard;
             this.records = records;
         }
 
         @Override
         public String toString() {
-            return decodes + " decodes, " + scales + " scale tasks, " + heard + " heard by its listener, records "
+            return decodes + " decodes, " + scales + " scale tasks, records "
                     + (records == Tempo.STEP ? "steps" : records == Tempo.TICK ? "ticks" : "spans");
         }
     }
@@ -137,9 +134,7 @@ public final class SelfContainedBlocks {
      */
     static final class Renderer {
         static Rendered render(ExecutorService scale, int pictures, List<String> log) throws Exception {
-            AtomicInteger heard = new AtomicInteger();
             Tempo.Trace in = Tempo.trace(RENDER, RENDERER).records(Tempo.STEP);
-            in.on(SCALE, nanos -> heard.incrementAndGet()); // its scale tasks only, on whichever thread ends them
             in.printOnClose(log::add, "render");
             List<Future<?>> scaled = new ArrayList<>();
             try (in) {
@@ -156,7 +151,7 @@ public final class SelfContainedBlocks {
                 in.phase(WRITE).label("Write");
                 Tempo.run(STORE, () -> Demo.io(1));
             }
-            Rendered r = new Rendered(in.total(DECODE).count(), in.total(SCALE).count(), heard.get(), in.records());
+            Rendered r = new Rendered(in.total(DECODE).count(), in.total(SCALE).count(), in.records());
             in.release(); // returns the buffers when the renderer ran alone; inside a request it does nothing
             return r;
         }

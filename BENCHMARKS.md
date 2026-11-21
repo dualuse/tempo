@@ -53,7 +53,7 @@ their own (`./gradlew jmhGate`, 2026-11-20, after the review fixes, `baselineNan
 | The same, each call reading its block's total when it ends | `blockTotal` | 536 B/op; 140.9 ns at 500 calls = 0.98 x 143.5 ns at 100 | 1.5 x; bytes reported |
 
 A block is its `Trace`: the block's span handle and its scope (level, sub-budget, strictness, CPU
-setting, listeners, lane-less totals and output settings) in one object of 128 B. The lane
+setting, lane-less totals and output settings) in one object of 128 B. The lane
 carries the innermost open block and switches it where a block opens or a task of another block
 begins; without blocks nothing switches, so a span in a block costs what one outside does
 (`spanInBlock` beside `spanStatic`). The first block on a thread sets up two small arrays of its

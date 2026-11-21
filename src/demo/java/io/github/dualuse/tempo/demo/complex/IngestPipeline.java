@@ -27,7 +27,7 @@ import java.util.regex.Pattern;
  * built from {@code t.total(name)} (count, sum, mean and slowest), a size-limited header next to the
  * full trace as JSON in the body, and backpressure as {@code waiting()} steps that show where the
  * pipeline is throttled. The header's aggregates carry count, sum, min and max. It builds on {@code
- * WorkerPool} and {@code MetricsAndListeners}.
+ * WorkerPool} and {@code MetricsAndTotals}.
  *
  * <pre>
  * ./gradlew -q demo -Pdemo=IngestPipeline                      the story, the response and its body
