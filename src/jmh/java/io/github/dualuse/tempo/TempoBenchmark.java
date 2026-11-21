@@ -461,6 +461,16 @@ public class TempoBenchmark {
         return in.total(CHILD);
     }
 
+    /**
+     * Cost promise 3: a span through the static API in a trace whose budget is spent, folded into the
+     * summary row of its name: two clock reads and an aggregate update, 0 B, at most 6.4 times {@link
+     * #baselineNanoTime()}.
+     */
+    @Benchmark
+    public void spanFolded(Folding s) {
+        Tempo.span(CHILD).close();
+    }
+
     /** Explicit handle, a trace over its budget: a folded span (two clock reads, an aggregate update). */
     @Benchmark
     public Tempo.Span folded(Folding s) {

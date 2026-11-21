@@ -18,7 +18,7 @@ import java.util.TreeMap;
 
 /**
  * The cost gate CI runs ({@code ./gradlew jmhGate}): the gated benchmarks of {@link TempoBenchmark} in one
- * JMH run with {@code -prof gc}, checked against the cost promises and the render ceilings. Exits
+ * JMH run with {@code -prof gc}, checked against the four cost promises and the render ceilings. Exits
  * non-zero when one fails.
  *
  * <p>Allocation is {@code gc.alloc.rate.norm}. A cycling benchmark pays a fixed per-trace setup every
@@ -46,14 +46,17 @@ import java.util.TreeMap;
  * submitting thread and, in the {@code across} groups, on a thread of its own, where a group op is half
  * a task. There the worker sets up its lane of each trace once: that per-trace setup is solved out of the
  * per-task figure and held to a ceiling of its own ({@code ACROSS_SETUP}, both threads together).
- * <li value="4">A recorded span through the static API, {@code Tempo.span(name).close()}, costs at most 6.4 times
+ * <li>A span past the budget through the static API, folded into the summary row of its name ({@code
+ * spanFolded}: {@code Tempo.span(name).close()} in a trace whose budget is spent), allocates nothing and
+ * costs at most 6.4 times one clock read, gated as promise 4 is.
+ * <li>A recorded span through the static API, {@code Tempo.span(name).close()}, costs at most 6.4 times
  * one clock read.
  * </ol>
  *
  * <p>Self-contained blocks (nested traces) keep the same promises with a block open: a recorded span
  * inside an open block ({@code spanInBlock}) allocates nothing in steady state, a task in it ({@code
  * taskInBlock}) its one {@code RunnableTask}, and a nested trace ({@code nestedTrace}) one object, its {@code
- * Trace}, which is the block's span handle and its scope at once: 128 B (64-bit JVM, compressed oops). The
+ * Trace}, which is the block's span handle and its scope at once: 112 B (64-bit JVM, compressed oops). The
  * time of a span in a block is reported beside {@code spanStatic}. A block called many times in one trace:
  * {@code blockCallWithTask} (a call with a drawn task) is held to its {@code Trace} and task, and {@code
  * addInBlock} (a call with an {@code add}, an aggregate entry per call) to its {@code Trace}, both at 100
@@ -71,11 +74,11 @@ public final class CostGate {
 
     static final double NOTHING = 0.01;  // B/op: allocates nothing
     static final double TASK = 48, RUNNABLE_TASK = 56; // B per task: exactly one object
-    static final double NESTED = 128;    // B per nested trace: exactly one object, its Trace
+    static final double NESTED = 112;    // B per nested trace: exactly one object, its Trace
     static final double SETUP = 1024;    // B per trace start + close + release
     static final double ACROSS_SETUP = 1024; // B per trace of the across groups: the submitter's trace and the worker's lane
     static final double ENCODE = 6 * 1024, RENDER = 24 * 1024; // B per render of the 300-span trace
-    static final double SPAN_STATIC = 6.4; // times one clock read
+    static final double SPAN_FOLDED = 6.4, SPAN_STATIC = 6.4; // times one clock read
     static final double FLAT = 1.5;      // times: an operation at the longer cycle to the same at the shorter
     static final String BASELINE = "baselineNanoTime";
 
@@ -97,6 +100,7 @@ public final class CostGate {
 
     static final String P1 = "Promise 1: 0 B per recorded span, steady state",
             P2 = "Promise 2: one object per task",
+            P3 = "Promise 3: a static span past the budget allocates nothing and costs at most 6.4 clock reads",
             P4 = "Promise 4: a recorded static span costs at most 6.4 clock reads",
             BLOCKS = "Blocks: in a block, spans and adds allocate nothing, a task itself; a nested trace is one object, its cost flat in the calls",
             REST = "Allocation of the other operations, and the render ceilings";
@@ -120,6 +124,9 @@ public final class CostGate {
             new Gate(P2, "executorCallableTask", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "across", Unit.PER_OP, TASK / 2 + NOTHING),
             new Gate(P2, "across", Unit.SETUP_PER_TRACE, ACROSS_SETUP),
+
+            new Gate(P3, "spanFolded", Unit.PER_OP, NOTHING),
+            new Gate(P3, "spanFolded", Unit.TIMES_BASELINE, SPAN_FOLDED),
 
             new Gate(P4, "spanStatic", Unit.TIMES_BASELINE, SPAN_STATIC),
             new Gate(P4, "span", Unit.TIMES_BASELINE, -1),

@@ -22,19 +22,18 @@ node tests/check_site_headless.mjs   # Tempo Timeline in headless Chrome: sample
 - **Four cost promises.** They are gates, not goals, and `./gradlew jmhGate` (`CostGate.java`)
   checks each one; see [BENCHMARKS.md](BENCHMARKS.md).
   1. A recorded span allocates 0 B once warm: its handle comes from the thread's pool. So do
-     phases, attributes, flags and steps.
+     phases, attributes and flags.
   2. A task allocates one object, itself: the `RunnableTask`, `CallableTask` or supplier task,
      which through `Tempo.executor` is also the `Future`. Running it allocates nothing, on the
      submitting thread or on a thread of its own once that thread has its lane in the trace; the
      lane, set up once per trace and thread, reuses the arrays of the thread's earlier lanes.
-  3. A tick the trace does not record costs about a branch through `s.tick(name)`; the static
-     `Tempo.tick(name)` may add the `ThreadLocal` read. A step the trace does not draw allocates
-     nothing.
+  3. A span past the budget, folded into the summary row of its name, allocates 0 B and costs at
+     most 6.4 times one `System.nanoTime()` through the static API, measured in the same run.
   4. A recorded span through the static API costs at most 6.4 times one `System.nanoTime()`,
      measured in the same run.
 
   The promises hold with a self-contained block (a nested trace) open as well: a recorded span,
-  an undrawn step or an `add` inside a block allocates nothing, a task its one object, and a
+  a folded span or an `add` inside a block allocates nothing, a task its one object, and a
   nested trace one object, its `Trace`, which is both the block's span and its scope. A block
   keeps aggregate entries of its own, and a thread keeps its lane's table of up to 512 entries
   (76 KB) for its next trace, so a block called a few hundred times per trace allocates per call

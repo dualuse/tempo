@@ -21,39 +21,35 @@ were taken on.
 
 ## The four cost promises
 
+From one `./gradlew jmhGate` run on the machine below, 2026-11-21, `baselineNanoTime` 10.1 ns:
+
 | Promise | Benchmarks | Measured | Gate |
 |---|---|---|---|
-| 1. 0 B per recorded span, steady state | `span`, `spanStatic`, `spanNotInlined`, `run`, `stepDrawn`, `phase`, `done`, `setLong` | 0.0000 to 0.0003 B/op | 0.01 B/op |
+| 1. 0 B per recorded span, steady state | `span`, `spanStatic`, `spanNotInlined`, `run`, `phase`, `done`, `setLong` | 0.0000 to 0.0003 B/op | 0.01 B/op |
 | 2. One object per task, plus a one-time lane setup of at most 256 B for each trace and worker thread (248 B measured), gated like `traceLifecycle` | `task`, `supplierInline` | 48.0001, 48.0004 B/op | 48.01 B/op: a `Task` or `SupplierTask` |
-| | `taskInline`, `callableInline`, `taskFolded`, `taskUndrawn` | 56.0004 to 56.0007 B/op | 56.01 B/op: a `RunnableTask` or `CallableTask`, also its future |
-| | `executorSubmit`, `executorCall`, `executorCallableTask` (through `Tempo.executor`) | 56.0005 B/op | 56.01 B/op: the task, which is the future returned |
-| | `across` (a `Task` begun on another thread), per op of either side | 24.0014 B/op, setup 630 B per trace | 24.01 B/op, setup 1,024 B |
-| | `acrossUndrawn` (a `RunnableTask` run on another thread), per op of either side | 28.0001 B/op, setup 630 B per trace | 28.01 B/op, setup 1,024 B |
-| 3. An unrecorded tick costs about a branch | `tickUnrecorded` (`s.tick`) | 1.4 ns = 0.14 x `baselineNanoTime`, 0 B | 0.5 x, 0.01 B/op |
-| | `tickStatic` (`Tempo.tick`, in a trace) | 1.8 ns = 0.18 x, 0 B | 1 x, 0.01 B/op |
-| | `tickNoTrace` (`Tempo.tick`, no trace) | 1.2 ns = 0.12 x, 0 B | 1 x, 0.01 B/op |
-| 3. An undrawn step allocates nothing | `stepUndrawn` | 27.4 ns = 2.74 x, 0.0002 B/op | 0.01 B/op; time reported |
-| 4. A recorded static span costs at most 6.4 clock reads | `spanStatic` | 37.4 ns = 3.73 x `baselineNanoTime` (10.0 ns) | 6.4 x |
+| | `taskInline`, `callableInline`, `taskFolded` | 56.0004 to 56.0005 B/op | 56.01 B/op: a `RunnableTask` or `CallableTask`, also its future |
+| | `executorSubmit`, `executorCall`, `executorCallableTask` (through `Tempo.executor`) | 56.0004, 56.0005 B/op | 56.01 B/op: the task, which is the future returned |
+| | `across` (a `Task` begun on another thread), per op of either side | 24.0021 B/op, setup 631 B per trace | 24.01 B/op, setup 1,024 B |
+| 3. A span past the budget, through the static API, allocates nothing and costs at most 6.4 clock reads | `spanFolded` | 0.0002 B/op; 32.4 ns = 3.22 x `baselineNanoTime` | 0.01 B/op; 6.4 x |
+| 4. A recorded static span costs at most 6.4 clock reads | `spanStatic` | 36.6 ns = 3.64 x `baselineNanoTime` | 6.4 x |
 
 ## Self-contained blocks
 
 A trace started inside another one is a self-contained block (README, "Self-contained blocks").
 The four promises hold with a block open, and the gate checks the block paths in a group of
-their own (`./gradlew jmhGate`, 2026-11-20, after the review fixes, `baselineNanoTime` 9.0 ns):
+their own (the same run):
 
 | Path | Benchmark | Measured | Gate |
 |---|---|---|---|
-| A recorded span inside an open block, static API | `spanInBlock` | 0.0002 B/op (560 B per trace: the trace and its block); 35.6 ns = 3.94 x | 0.01 B/op; time reported |
-| An undrawn step inside an open block | `stepUndrawnInBlock` | 0.0002 B/op; 28.4 ns = 3.14 x | 0.01 B/op; time reported |
+| A recorded span inside an open block, static API | `spanInBlock` | 0.0002 B/op (512 B per trace: the trace and its block); 36.4 ns = 3.61 x | 0.01 B/op; time reported |
 | A drawn task run inline in an open block | `taskInBlock` | 56.0005 B/op | 56.01 B/op: the one `RunnableTask` |
-| An undrawn task run inline in an open block | `taskUndrawnInBlock` | 56.0003 B/op | 56.01 B/op |
-| A nested trace, opened and closed | `nestedTrace` | 128.0003 B/op | 128.01 B/op: the one `Trace` |
-| A block called 100 and 500 times per trace, each call with an undrawn task | `blockCallWithTask` | 184.0009 B/op; 128.6 ns at 500 calls = 1.03 x 124.4 ns at 100 | 184.01 B/op: the `Trace` and the task; 1.5 x |
-| The same, each call with an `add` | `addInBlock` | 128.0005 B/op | 128.01 B/op: the `Trace` |
-| The same, each call reading its block's total when it ends | `blockTotal` | 536 B/op; 140.9 ns at 500 calls = 0.98 x 143.5 ns at 100 | 1.5 x; bytes reported |
+| A nested trace, opened and closed | `nestedTrace` | 112.0003 B/op | 112.01 B/op: the one `Trace` |
+| A block called 100 and 500 times per trace, each call with a drawn task | `blockCallWithTask` | 168.0009 B/op; 130.6 ns at 500 calls = 1.01 x 128.9 ns at 100 | 168.01 B/op: the `Trace` and the task; 1.5 x |
+| The same, each call with an `add` | `addInBlock` | 112.0005 B/op | 112.01 B/op: the `Trace` |
+| The same, each call reading its block's total when it ends | `blockTotal` | 512 B/op; 141.1 ns at 500 calls = 0.98 x 144.1 ns at 100 | 1.5 x; bytes reported |
 
-A block is its `Trace`: the block's span handle and its scope (level, sub-budget, strictness, CPU
-setting, lane-less totals and output settings) in one object of 128 B. The lane
+A block is its `Trace`: the block's span handle and its scope (sub-budget, strictness, CPU
+setting, lane-less totals and output settings) in one object of 112 B. The lane
 carries the innermost open block and switches it where a block opens or a task of another block
 begins; without blocks nothing switches, so a span in a block costs what one outside does
 (`spanInBlock` beside `spanStatic`). The first block on a thread sets up two small arrays of its
@@ -61,7 +57,7 @@ lane's kit (the scopes from before each switch), which the thread's later lanes 
 carries its block in one field (a folded task's block is its aggregate's), so tasks stay 48 and
 56 B.
 
-A block keeps its own aggregate entries (its undrawn steps and tasks, folded spans and `add`s),
+A block keeps its own aggregate entries (its folded spans and tasks, and its `add`s),
 so a block called many times adds entries to its lane's table with each call. The table hashes
 an entry's block with its key, so finding one costs the same at any count, and a thread keeps a
 table of up to 512 entries (152 B each, 76 KB per lane a thread has open at once) for its next
@@ -77,7 +73,7 @@ undercount.
 
 A block's `total` reads the block, not the trace: its rows, events and aggregates on its own
 lane from its start to its end, and the lanes its tasks ran on, with one bit per row read
-(`blockTotal`: 536 B per call with the read, the `Trace` included, at any count). Read after
+(`blockTotal`: 512 B per call with the read, the `Trace` included, at any count). Read after
 each of 1,000 and 4,000 calls of a block of three spans, it took 0.7 and 0.6 µs per call,
 against 6.6 and 24.4 µs when it read every lane of the trace.
 
@@ -88,8 +84,8 @@ with the cycle length and show in the per-op figure (see below).
 Promise 2: sizes are for a 64-bit JVM with compressed oops. A task carries its lane, name,
 submit time, state, queue wait and its scope, 48 B; a supplier task adds its body within the same 48 B. A
 runnable or callable task also holds its body, its outcome and the thread that runs it, as a
-`FutureTask` does, 56 B. Running a task allocates nothing, drawn, folded or undrawn, on the
-submitting thread or on another one. The `across` groups run the task on a thread of their own,
+`FutureTask` does, 56 B. Running a task allocates nothing, drawn or folded, on the submitting
+thread or on another one. The `across` groups run the task on a thread of their own,
 as a pool thread would; a group op is one of either side, so the gate is half the task's size.
 That thread sets up its lane of each trace once, at its first task of the trace: the lane
 object and a weak reference to it for the thread's slot (248 B). Its arrays come from the
@@ -97,17 +93,17 @@ thread's lanes of earlier traces, which hand them back when their trace is relea
 solves this per-trace setup out of the per-task figure, from two cycle lengths, and holds the
 setup of both threads (the submitter's trace and the worker's lane) to 1,024 B per trace.
 
-Promise 3: a tick costs less than half a clock read, so it reads no clock. The static form adds
-the `ThreadLocal` read. Each tick benchmark opens and closes its tick, so a tick that opened a
-frame by mistake would show its clock reads. A step is always timed, so a step the trace does not draw costs its two
-clock reads and an update of its totals, and nothing else.
+Promise 3: a span past the budget is timed like any other, so it costs its two clock reads and an
+update of the summary row of its name, which exists after the first such span: no row, no
+allocation. `spanFolded` measures it through the static API in a trace whose budget is spent;
+`folded` does the same through a span handle (allocation gated, time reported below).
 
 Promise 4: `span` (through a span handle) is reported beside `spanStatic`; the `ThreadLocal`
 read of the static form is within the noise.
 
 ## Allocation gate
 
-`gc.alloc.rate.norm` per operation, from one `./gradlew jmhGate` run on the machine below. The
+`gc.alloc.rate.norm` per operation, from the `./gradlew jmhGate` run above. The
 cycling benchmarks start a new trace every `cycle` operations; the gate solves the
 per-operation bytes from two cycle lengths and reports the per-trace setup apart. A trace's
 setup is its `Trace`, its context and its root lane; the lane's arrays come from the thread's
@@ -116,36 +112,30 @@ lanes of earlier traces.
 | Benchmark | Measured | Gate |
 |---|---|---|
 | `span`, `spanStatic`, `spanNotInlined`, `run` | 0.0002 to 0.0003 B/op (400 B per trace) | 0.01 B/op |
-| `stepDrawn` | 0.0003 B/op (400 B per trace) | 0.01 B/op |
+| `spanFolded` | 0.0002 B/op | 0.01 B/op |
 | `phase` | 0.0002 B/op (400 B per trace) | 0.01 B/op |
 | `done` | 0.0001 B/op (400 B per trace) | 0.01 B/op |
 | `setLong` | 0.0000 B/op (400 B per trace) | 0.01 B/op |
-| `tickUnrecorded`, `tickStatic`, `tickNoTrace` | 0.0000 B/op | 0.01 B/op |
-| `stepUndrawn` | 0.0002 B/op | 0.01 B/op |
-| `folded` | 0.0003 B/op | 0.01 B/op |
+| `folded` | 0.0002 B/op | 0.01 B/op |
 | `add` | 0.0000 B/op | 0.01 B/op |
 | `task` | 48.0001 B/op (400 B per trace) | 48.01 B/op: the one `Task` |
 | `supplierInline` | 48.0004 B/op (400 B per trace) | 48.01 B/op: the one `SupplierTask` |
-| `taskInline` | 56.0004 B/op (400 B per trace) | 56.01 B/op: the one `RunnableTask` |
+| `taskInline` | 56.0005 B/op (400 B per trace) | 56.01 B/op: the one `RunnableTask` |
 | `callableInline` | 56.0005 B/op (400 B per trace) | 56.01 B/op: the one `CallableTask` |
-| `taskFolded` | 56.0007 B/op | 56.01 B/op |
-| `taskUndrawn` | 56.0005 B/op | 56.01 B/op |
-| `executorSubmit` | 56.0005 B/op (400 B per trace) | 56.01 B/op |
+| `taskFolded` | 56.0004 B/op | 56.01 B/op |
+| `executorSubmit` | 56.0004 B/op (400 B per trace) | 56.01 B/op |
 | `executorCall` | 56.0005 B/op (400 B per trace) | 56.01 B/op |
 | `executorCallableTask` | 56.0005 B/op (400 B per trace) | 56.01 B/op: the `CallableTask` itself |
-| `across` | 24.0014 B/op (630 B per trace, both threads) | 24.01 B/op; 1,024 B per trace |
-| `acrossUndrawn` | 28.0001 B/op (630 B per trace, both threads) | 28.01 B/op; 1,024 B per trace |
-| `traceLifecycle` | 432 B per trace (2026-11-20: the root `Trace` holds the trace's scope, the context its block counts) | 1,024 B |
-| `spanInBlock` | 0.0002 B/op (560 B per trace) | 0.01 B/op |
-| `stepUndrawnInBlock` | 0.0002 B/op | 0.01 B/op |
-| `nestedTrace` | 128.0003 B/op (432 B per trace) | 128.01 B/op: the one `Trace` |
-| `taskInBlock` | 56.0005 B/op (560 B per trace) | 56.01 B/op: the one `RunnableTask` |
-| `taskUndrawnInBlock` | 56.0003 B/op | 56.01 B/op |
-| `blockCallWithTask` | 184.0009 B/op (432 B per trace) | 184.01 B/op: the `Trace` and the `RunnableTask` |
-| `addInBlock` | 128.0005 B/op (432 B per trace) | 128.01 B/op: the `Trace` |
-| `blockTotal` | 536.0009 B/op (432 B per trace) | reported |
-| `snapshotToHeader` (300 spans) | 5,304 B per render | 6,144 B |
-| `toHeader` (300 spans) | 22,712 B per render | 24,576 B |
+| `across` | 24.0021 B/op (631 B per trace, both threads) | 24.01 B/op; 1,024 B per trace |
+| `traceLifecycle` | 400 B per trace (the root `Trace` holds the trace's scope, the context its block counts) | 1,024 B |
+| `spanInBlock` | 0.0002 B/op (512 B per trace) | 0.01 B/op |
+| `nestedTrace` | 112.0003 B/op (400 B per trace) | 112.01 B/op: the one `Trace` |
+| `taskInBlock` | 56.0005 B/op (512 B per trace) | 56.01 B/op: the one `RunnableTask` |
+| `blockCallWithTask` | 168.0009 B/op (400 B per trace) | 168.01 B/op: the `Trace` and the `RunnableTask` |
+| `addInBlock` | 112.0005 B/op (400 B per trace) | 112.01 B/op: the `Trace` |
+| `blockTotal` | 512.0010 B/op (400 B per trace) | reported |
+| `snapshotToHeader` (300 spans) | 5,312 B per render | 6,144 B |
+| `toHeader` (300 spans) | 22,688 B per render | 24,576 B |
 | `snapshotToHeaderLadder` (300 spans, 1,000 bytes) | 57,745 B per render | reported |
 
 The 300-span render writes a value of about 3,440 characters (its times vary by run). The encoder alone
@@ -167,10 +157,10 @@ into the same builder. It is not gated: only a value over its limit pays.
 
 Apple M3 Max, macOS, Amazon Corretto 24.0.2, JMH 1.37, one fork, 3 × 1 s warm-up,
 5 × 1 s measurement, `cycle=1000`, 2026-11-19. The rows `baselineNanoTime`, `span`,
-`spanStatic`, the ticks, `phase`, `done`, `setLong`, `executorCall`, `executorCallableTask`,
-`across`, `acrossUndrawn` and `traceLifecycle` are from a later run of the same day, after the
-review fixes. The ratios in the promise table above come from the `./gradlew jmhGate` run of
-that day (`baselineNanoTime` 10.0 ns there).
+`spanStatic`, `phase`, `done`, `setLong`, `executorCall`, `executorCallableTask`, `across` and
+`traceLifecycle` are from a later run of the same day, after the review fixes; `spanFolded` and
+`folded` from a run on 2026-11-21. The ratios in the promise table above come from the
+`./gradlew jmhGate` run of 2026-11-21.
 
 | Benchmark | ns/op | Note |
 |---|---|---|
@@ -179,12 +169,8 @@ that day (`baselineNanoTime` 10.0 ns there).
 | `spanStatic` | 37.4 ± 2.6 | `Tempo.span(name).close()`: the same, parent found through the `ThreadLocal` |
 | `spanNotInlined` | 36.4 ± 3.3 | `span` with the open call kept out of line |
 | `run` | 36.4 ± 5.6 | `Tempo.run(name, body)` around an empty body |
-| `stepDrawn` | 36.4 ± 3.5 | a step in a trace that records steps: a row, like a span |
-| `stepUndrawn` | 27.8 ± 4.3 | a step in a trace of spans only: two clock reads and its totals, no row |
-| `folded` | 28.9 ± 1.3 | a step past the budget: two clock reads and an aggregate update |
-| `tickUnrecorded` | 1.40 ± 0.06 | `s.tick(name)` in a trace of spans only, opened and closed: a branch |
-| `tickStatic` | 1.87 ± 0.06 | `Tempo.tick(name)` in a trace of spans only, opened and closed: the `ThreadLocal` read and the branch |
-| `tickNoTrace` | 1.26 ± 0.02 | `Tempo.tick(name)` without a trace, opened and closed |
+| `spanFolded` | 29.3 ± 0.4 | `Tempo.span(name).close()` past the budget: two clock reads and an aggregate update |
+| `folded` | 28.3 ± 0.9 | the same through a span handle |
 | `phase` | 23.1 ± 1.2 | one boundary: the open phase ends and the next starts at one clock read |
 | `done` | 17.5 ± 0.3 | a phase named after the fact, from the last boundary to now |
 | `setLong` | 3.9 ± 0.3 | a long attribute |
@@ -194,12 +180,10 @@ that day (`baselineNanoTime` 10.0 ns there).
 | `callableInline` | 68.1 ± 3.7 | the same for a `CallableTask` |
 | `supplierInline` | 66.2 ± 7.2 | the same for a `SupplierTask` |
 | `taskFolded` | 65.5 ± 15.0 | the same past the budget: no row, the task folded |
-| `taskUndrawn` | 49.5 ± 11.9 | the same in a trace of spans only: no record at the submit, its totals |
 | `executorSubmit` | 68.9 ± 4.7 | `submit(Runnable)` to `Tempo.executor` over a pool that runs it at once |
 | `executorCall` | 71.6 ± 3.2 | `submit(Callable)` to the same |
 | `executorCallableTask` | 69.9 ± 7.1 | `submit` of a `Tempo.callable` task to the same: the task itself goes to the pool |
 | `across` | 156 ± 40 | a drawn task submitted on one thread and begun and closed on another, through a ring; per op of either side |
-| `acrossUndrawn` | 152 ± 47 | an undrawn `RunnableTask` submitted on one thread and run on another, through a ring; per op of either side |
 | `cpuTime` | 474 ± 47 | one read of the thread's CPU time, as taken at lane roots and by `Span.cpu()` |
 | `traceLifecycle` | 99 ± 7 | start, close, release; the root starts as `trace` is entered, so its time includes this setup |
 | `snapshotToHeader` | 14,829 ± 1,761 | encoder alone, 300 spans |
