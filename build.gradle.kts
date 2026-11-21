@@ -57,8 +57,8 @@ dependencies {
 //   GITHUB_REPOSITORY=owner/repo    as GitHub Actions sets it: https://<owner>.github.io/<repo>/
 //   git remote origin on github.com the same, for builds outside GitHub Actions
 //   https://dualuse.github.io/tempo/
-// Options.linkBase and -Dtempo.linkBase override it at run time; a copy of Tempo.java without the
-// resource uses the same literal (Tempo.Link.DEFAULT_LINK_BASE).
+// -Dtempo.linkBase overrides it at run time; a copy of Tempo.java without the resource uses the
+// same literal (Tempo.Link.DEFAULT_LINK_BASE).
 val upstreamLinkBase = "https://dualuse.github.io/tempo/"
 
 /** The GitHub Pages site of owner/repo (owner lower-cased; owner.github.io is the site root); null for anything else. */

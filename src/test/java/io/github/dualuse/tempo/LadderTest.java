@@ -105,11 +105,7 @@ class LadderTest {
             String value = snap.toHeader(limit);
             GoldenTest.assertHeader(vector, GoldenTest.golden(vector), value);
             assertTrue(value.length() <= limit, vector);
-            // a link as long as this value's carries it, or a step before it whose link is no longer
-            int room = Tempo.Link.of(BASE, value).length();
-            String link = snap.toLink(BASE, room);
-            assertTrue(link.length() <= room, vector);
-            assertTrue(tried.indexOf(LinkTest.unpack(link, BASE)) <= tried.indexOf(value), vector);
+            assertTrue(tried.contains(value), vector); // a step of the ladder
         }
     }
 
@@ -152,24 +148,6 @@ class LadderTest {
         }
     }
 
-    /** Links keep their limit, base included, once it leaves 256 bytes besides the base; they carry a value that decodes. */
-    @Test
-    void everyLinkLimitIsKept() throws Exception {
-        SplittableRandom rnd = new SplittableRandom(20261115);
-        String[] bases = {BASE, "http://127.0.0.1/v/", "https://viewer.example/a/rather/long/path/to/the/tempo/timeline/index.html"};
-        for (int round = 0; round < 60; round++) {
-            Snapshot snap = HeaderTest.randomSnapshot(rnd, round, new HashSet<>());
-            String base = bases[round % bases.length], whole = snap.toLink(base, Integer.MAX_VALUE);
-            assertEquals(snap.toHeader(Integer.MAX_VALUE), LinkTest.unpack(whole, base));
-            for (int i = 0; i < 12; i++) {
-                int limit = base.length() + 256 + rnd.nextInt(Math.max(1, whole.length() - base.length() - 255));
-                String link = snap.toLink(base, limit);
-                assertTrue(link.length() <= limit, () -> limit + ": " + link);
-                assertFalse((Boolean) WireDecoder.decode(LinkTest.unpack(link, base)).get("truncated"), link);
-            }
-        }
-    }
-
     /**
      * A sample of values and links from random recordings, checked outside the JVM: the reference ladder
      * of {@code tools/tempo_ref.py} fits each value to the same bytes, its link decoder and the viewer's
@@ -202,8 +180,8 @@ class LadderTest {
                 int limit = 256 + rnd.nextInt(Math.max(1, length - 255));
                 line(corpus, "header", limit, snap, snap.toHeader(limit));
             }
-            int limit = BASE.length() + 256 + rnd.nextInt(Math.max(1, length - 200));
-            line(corpus, "link", limit, snap, snap.toLink(BASE, limit));
+            String link = snap.toLink(BASE); // the whole value: a link has no limit of its own
+            line(corpus, "link", link.length(), snap, link);
         }
         return corpus.toString();
     }

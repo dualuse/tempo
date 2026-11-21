@@ -147,7 +147,6 @@ lanes of earlier traces.
 | `snapshotToHeader` (300 spans) | 5,304 B per render | 6,144 B |
 | `toHeader` (300 spans) | 22,712 B per render | 24,576 B |
 | `snapshotToHeaderLadder` (300 spans, 1,000 bytes) | 57,745 B per render | reported |
-| `snapshotToLinkLadder` (300 spans, 1,000-byte link) | 64,332 B per render | reported |
 
 The 300-span render writes a value of about 3,440 characters (its times vary by run). The encoder alone
 (`snapshotToHeader`) allocates the output `String` (about 3.5 KB) and about 1.8 KB of
@@ -162,8 +161,7 @@ and its ceiling is the 24,576 B gate above. The recording path stays at 0 B per 
 
 A value over its limit goes down the ladder of FORMAT.md §7.1, which reads the whole value
 back into per-record arrays (about 40 KB for 300 records) and re-encodes after every step
-into the same builder; a link limited as a whole also compresses each step with one
-`Deflater`, ended after the render. Neither is gated: only a value over its limit pays.
+into the same builder. It is not gated: only a value over its limit pays.
 
 ## Times
 
@@ -206,7 +204,6 @@ that day (`baselineNanoTime` 10.0 ns there).
 | `traceLifecycle` | 99 ± 7 | start, close, release; the root starts as `trace` is entered, so its time includes this setup |
 | `snapshotToHeader` | 14,829 ± 1,761 | encoder alone, 300 spans |
 | `snapshotToHeaderLadder` | 47,118 ± 894 | the same under 1,000 bytes: the value read back, the largest group (the root's 30 children) folded, re-encoded |
-| `snapshotToLinkLadder` | 90,054 ± 7,929 | a link of at most 1,000 bytes: each step also compressed |
 | `toHeader` | 16,691 ± 1,055 | snapshot and encoder, 300 spans |
 
 The load average of the machine was high during these runs (other builds ran beside them), so

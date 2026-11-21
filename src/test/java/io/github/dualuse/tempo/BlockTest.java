@@ -627,12 +627,11 @@ class BlockTest {
         req.release();
     }
 
-    /** What a block's Options leave unset comes from the request; what they set applies, a null link base too. */
+    /** What a block's Options leave unset comes from the request; what they set applies. */
     @Test
     void aBlockInheritsWhatItsOptionsLeaveUnset() {
         TempoTest.Clock cpu = new TempoTest.Clock();
-        Trace req = Tempo.trace(SEARCH, opts().cpuClock(cpu).cpu(true).budget(600).headerBytes(256)
-                .linkBase("https://viewer.example.org/request/")).records(STEP);
+        Trace req = Tempo.trace(SEARCH, opts().cpuClock(cpu).cpu(true).budget(600).headerBytes(256)).records(STEP);
         Trace in = Tempo.trace(RERANK, new Options());
         for (int i = 0; i < 550; i++) step(LOAD, 1); // no sub-budget: the request's 600, not a default 512
         in.close();
@@ -640,9 +639,8 @@ class BlockTest {
         assertEquals(50, req.ctx.unspent());
         assertTrue(in.measuresCpu());
         assertTrue(in.toHeader().length() <= 256 && in.toHeader().contains("x="), in.toHeader());
-        assertTrue(in.toLink().startsWith("https://viewer.example.org/request/#"), in.toLink());
 
-        Trace own = Tempo.trace(INDEX, new Options().budget(2).headerBytes(3000).linkBase(null).cpu(false));
+        Trace own = Tempo.trace(INDEX, new Options().budget(2).headerBytes(3000).cpu(false));
         for (int i = 0; i < 4; i++) step(MATCH, 1);
         for (int i = 0; i < 40; i++) span(LOAD, 1);
         own.close();
@@ -651,7 +649,6 @@ class BlockTest {
         assertEquals(48, req.ctx.unspent());
         assertFalse(own.measuresCpu());
         assertTrue(own.toHeader().length() > 256 && own.toHeader().contains(";x=2.0;"), own.toHeader()); // its own limit: no ladder
-        assertFalse(own.toLink().startsWith("https://viewer.example.org/"), own.toLink());
         req.release();
 
         Trace strict = Tempo.trace(SEARCH, opts().strict(true));
@@ -708,17 +705,15 @@ class BlockTest {
     }
 
     @Test
-    void aBlockWritesItsOutputWithItsOwnLimitAndViewer() {
+    void aBlockWritesItsOutputWithItsOwnLimit() {
         Trace req = Tempo.trace(SEARCH, opts().wallClock(() -> 1794567890123L));
-        Trace in = Tempo.trace(RERANK, new Options().headerBytes(256).linkBase("https://viewer.example.org/blocks/"));
+        Trace in = Tempo.trace(RERANK, new Options().headerBytes(256));
         for (int i = 0; i < 40; i++) span(LOAD, 1);
         in.close();
         req.close();
         assertTrue(in.toHeader().length() <= 256, in.toHeader());
         assertTrue(in.toHeader().contains("x="), in.toHeader());           // past its limit: the ladder
         assertTrue(req.toHeader().length() > 256 && !req.toHeader().contains("x="), req.toHeader());
-        assertTrue(in.toLink().startsWith("https://viewer.example.org/blocks/#"), in.toLink());
-        assertFalse(req.toLink().startsWith("https://viewer.example.org/"), req.toLink());
         assertEquals(in.toHeader(), in.snapshot().toHeader());
         req.release();
     }
@@ -928,13 +923,12 @@ class BlockTest {
         Options base = Options.DEFAULTS;
         Options[] derived = {
                 base.budget(64), base.cpu(true), base.cpuClock(() -> 1), base.wallClock(() -> 1), base.headerBytes(1),
-                base.linkBase("https://viewer.example.org/"), base.clock(() -> 1), base.lanes(1), base.strict(true)};
+                base.clock(() -> 1), base.lanes(1), base.strict(true)};
         for (Options o : derived) assertNotSame(base, o);
         assertEquals(512, base.budget);
         assertEquals(Tempo.CPU_AUTO, base.cpu);
         assertNull(base.cpuClock);
         assertEquals(3000, base.headerBytes);
-        assertNull(base.linkBase);
         assertSame(Tempo.SYSTEM_CLOCK, base.clock);
         assertEquals(256, base.lanes);
         assertFalse(base.strict);

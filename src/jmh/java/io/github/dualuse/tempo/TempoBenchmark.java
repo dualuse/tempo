@@ -729,12 +729,6 @@ public class TempoBenchmark {
         return s.snapshot.toHeader(1000);
     }
 
-    /** A Tempo-Link of at most 1,000 bytes: the ladder, each step compressed until the link fits. Reported, not gated. */
-    @Benchmark
-    public String snapshotToLinkLadder(Rendered s) {
-        return s.snapshot.toLink("https://dualuse.github.io/tempo/", 1000);
-    }
-
     @Benchmark
     public void traceLifecycle() {
         Tempo.Trace t = Tempo.trace(ROOT, UNBUDGETED);

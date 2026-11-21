@@ -128,8 +128,7 @@ public final class Tempo {
      * instead, as a self-contained block: it opens a span under the innermost one, and the returned {@code
      * Trace} works for that span's subtree as if it were top-level. Its {@link Trace#total} and {@link
      * Trace#records(int)} cover the subtree, its tasks on other threads included; its
-     * renders are of the subtree, with the block's {@link Options#headerBytes} and {@link
-     * Options#linkBase}; its {@link Options#strict}, {@link Options#cpu} and {@link Options#budget} (a
+     * renders are of the subtree, with the block's {@link Options#headerBytes}; its {@link Options#strict}, {@link Options#cpu} and {@link Options#budget} (a
      * sub-budget, taken from what the outer trace has left) hold in the subtree and its tasks. What it
      * takes from the outer trace, its clock and lanes and whatever its options leave unset, {@link Options}
      * says; {@link Trace#release()} leaves the buffers to it. Blocks nest. The call allocates the one
@@ -474,7 +473,7 @@ public final class Tempo {
      * A trace started inside another one, a self-contained block (see {@link Tempo#trace(Name, Options)}),
      * takes {@code clock} and {@code lanes} from the outer trace and honours the rest for its own subtree.
      * What its {@code Options} leave unset it inherits from the outer trace: {@code headerBytes}, {@code
-     * linkBase}, {@code cpu} and {@code strict} as the outer trace has them, and without a {@code budget}
+     * cpu} and {@code strict} as the outer trace has them, and without a {@code budget}
      * of its own it has no sub-budget and draws from what the outer trace has left. What is set applies as
      * each setter says. A top-level trace takes the defaults for what is unset.
      */
@@ -482,22 +481,21 @@ public final class Tempo {
         /** The defaults, what a trace takes without {@code Options}: derive a configuration from it. */
         public static final Options DEFAULTS = new Options();
         // Bits of `set`: the settings given by a setter, which a block takes instead of the outer trace's.
-        static final int BUDGET = 1, HEADER_BYTES = 1 << 1, LINK_BASE = 1 << 2;
+        static final int BUDGET = 1, HEADER_BYTES = 1 << 1;
 
         final int budget, headerBytes, lanes, cpu;
         final boolean strict;
         final LongSupplier clock, cpuClock; // cpuClock: tests only; null reads the thread's CPU time
         final LongSupplier wallClock;       // tests only
-        final String linkBase;              // null: Link.base()
-        final int set;                      // BUDGET, HEADER_BYTES, LINK_BASE: given by a setter (cpu: not CPU_AUTO)
+        final int set;                      // BUDGET, HEADER_BYTES: given by a setter (cpu: not CPU_AUTO)
 
         /** The defaults: a budget of 512, 3,000 header bytes, 256 lanes, CPU time as the level decides, lenient. */
         public Options() {
-            this(512, 3000, 256, CPU_AUTO, false, SYSTEM_CLOCK, null, System::currentTimeMillis, null, 0);
+            this(512, 3000, 256, CPU_AUTO, false, SYSTEM_CLOCK, null, System::currentTimeMillis, 0);
         }
 
         private Options(int budget, int headerBytes, int lanes, int cpu, boolean strict, LongSupplier clock,
-                LongSupplier cpuClock, LongSupplier wallClock, String linkBase, int set) {
+                LongSupplier cpuClock, LongSupplier wallClock, int set) {
             this.budget = budget;
             this.headerBytes = headerBytes;
             this.lanes = lanes;
@@ -506,7 +504,6 @@ public final class Tempo {
             this.clock = clock;
             this.cpuClock = cpuClock;
             this.wallClock = wallClock;
-            this.linkBase = linkBase;
             this.set = set;
         }
 
@@ -524,7 +521,7 @@ public final class Tempo {
          * draws from what the outer trace has left, in the outer trace's blocks. Returns a copy.
          */
         public Options budget(int spans) {
-            return new Options(Math.max(0, spans), headerBytes, lanes, cpu, strict, clock, cpuClock, wallClock, linkBase,
+            return new Options(Math.max(0, spans), headerBytes, lanes, cpu, strict, clock, cpuClock, wallClock,
                     set | BUDGET);
         }
 
@@ -540,17 +537,17 @@ public final class Tempo {
          * Returns a copy.
          */
         public Options cpu(boolean on) {
-            return new Options(budget, headerBytes, lanes, on ? CPU_ON : CPU_OFF, strict, clock, cpuClock, wallClock, linkBase, set);
+            return new Options(budget, headerBytes, lanes, on ? CPU_ON : CPU_OFF, strict, clock, cpuClock, wallClock, set);
         }
 
         /** A fake CPU clock for tests, read on the calling thread like the real one; -1 is "not measured". A copy. */
         Options cpuClock(LongSupplier cpuNanos) {
-            return new Options(budget, headerBytes, lanes, cpu, strict, clock, cpuNanos, wallClock, linkBase, set);
+            return new Options(budget, headerBytes, lanes, cpu, strict, clock, cpuNanos, wallClock, set);
         }
 
         /** A fake wall clock in epoch milliseconds for tests, read once when the trace starts. A copy. */
         Options wallClock(LongSupplier millis) {
-            return new Options(budget, headerBytes, lanes, cpu, strict, clock, cpuClock, millis, linkBase, set);
+            return new Options(budget, headerBytes, lanes, cpu, strict, clock, cpuClock, millis, set);
         }
 
         /**
@@ -559,25 +556,8 @@ public final class Tempo {
          * that leaves it unset writes with the outer trace's limit. Returns a copy.
          */
         public Options headerBytes(int max) {
-            return new Options(budget, Math.max(0, max), lanes, cpu, strict, clock, cpuClock, wallClock, linkBase,
+            return new Options(budget, Math.max(0, max), lanes, cpu, strict, clock, cpuClock, wallClock,
                     set | HEADER_BYTES);
-        }
-
-        /**
-         * The viewer that {@link Trace#toLink()} points at. By default the system property {@code
-         * tempo.linkBase}, else the base the library was built with: {@code -PlinkBase}, else the GitHub
-         * Pages site of the repository it was built from ({@code GITHUB_REPOSITORY} in GitHub Actions,
-         * else the git remote {@code origin}), {@code https://dualuse.github.io/tempo/} for this one. A
-         * copy of this file built elsewhere uses that address. Null restores the default. A self-contained
-         * block that leaves it unset links to the outer trace's viewer; one given null, to the default.
-         * Returns a copy.
-         *
-         * @throws IllegalArgumentException if {@code base} is not an absolute URL, or has a {@code #},
-         *                                  a {@code ,}, whitespace or a non-ASCII character
-         */
-        public Options linkBase(String base) {
-            if (base != null && !Link.valid(base)) throw new IllegalArgumentException("not a Tempo-Link base: " + base);
-            return new Options(budget, headerBytes, lanes, cpu, strict, clock, cpuClock, wallClock, base, set | LINK_BASE);
         }
 
         /**
@@ -586,7 +566,7 @@ public final class Tempo {
          */
         public Options clock(LongSupplier nanoClock) {
             return new Options(budget, headerBytes, lanes, cpu, strict, nanoClock == null ? SYSTEM_CLOCK : nanoClock,
-                    cpuClock, wallClock, linkBase, set);
+                    cpuClock, wallClock, set);
         }
 
         /**
@@ -599,7 +579,7 @@ public final class Tempo {
          * self-contained block keeps the outer trace's lanes. Returns a copy.
          */
         public Options lanes(int max) {
-            return new Options(budget, headerBytes, Math.max(1, max), cpu, strict, clock, cpuClock, wallClock, linkBase, set);
+            return new Options(budget, headerBytes, Math.max(1, max), cpu, strict, clock, cpuClock, wallClock, set);
         }
 
         /**
@@ -609,7 +589,7 @@ public final class Tempo {
          * the outer trace. Returns a copy.
          */
         public Options strict(boolean on) {
-            return new Options(budget, headerBytes, lanes, cpu, on, clock, cpuClock, wallClock, linkBase, set);
+            return new Options(budget, headerBytes, lanes, cpu, on, clock, cpuClock, wallClock, set);
         }
     }
 
@@ -3367,7 +3347,6 @@ public final class Tempo {
         private final long now;
         final long wall;
         final int headerBytes;
-        private final String linkBase;
         private final int dropped, folded;
         // The record rendered as the root: lane 0, row 0 for a trace; a nested trace's row, whose subtree
         // alone is rendered, its start (base) the zero point of every time and its thread the first.
@@ -3381,7 +3360,6 @@ public final class Tempo {
             totals = null;
             now = wall = base = 0;
             dropped = folded = headerBytes = rootLane = rootRow = 0;
-            linkBase = null;
             subtree = false;
         }
 
@@ -3415,7 +3393,6 @@ public final class Tempo {
             now = ctx.now();
             Trace own = block != null ? block : ctx.root;
             headerBytes = own.headerBytes;
-            linkBase = own.linkBase;
             Lane[] lanes = ctx.lanesById();
             shapes = new Shape[lanes.length];
             // A block's: its own lane and those where a task of it began or was cancelled, as Reach#of reads them
@@ -3764,12 +3741,7 @@ public final class Tempo {
 
         /** Like {@link Trace#toLink(String)}; empty if taken after release. */
         public String toLink(String base) {
-            return Link.of(Link.base(base, linkBase), toHeader());
-        }
-
-        /** Like {@link Trace#toLink(String, int)}: at most {@code maxBytes} long; empty if taken after release. */
-        public String toLink(String base, int maxBytes) {
-            return Header.link(this, Link.base(base, linkBase), maxBytes);
+            return Link.of(Link.base(base), toHeader());
         }
 
         /** Like {@link Trace#forEachTop}, as the snapshot was taken. */
@@ -3947,7 +3919,7 @@ public final class Tempo {
         static final char[] DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz".toCharArray();
         static final char[] HEX = "0123456789ABCDEF".toCharArray(); // upper case, as percent-encoding has it
 
-        /** Whether a value is short enough: its length, or the length of the link that carries it. */
+        /** Whether a value is short enough. */
         interface Fit {
             boolean fits(CharSequence value);
         }
@@ -3984,23 +3956,6 @@ public final class Tempo {
             StringBuilder b = borrow(maxBytes);
             try {
                 return value(s, b, v -> v.length() <= maxBytes, maxBytes >= MIN_BYTES);
-            } finally {
-                giveBack(b);
-            }
-        }
-
-        /**
-         * The {@code Tempo-Link} to {@code base} carrying the value of {@code s}, at most {@code maxBytes}
-         * long when {@code maxBytes - base.length() >= 256}: the ladder applies to the value until the
-         * compressed link fits. Empty without a root.
-         */
-        static String link(Snapshot s, String base, int maxBytes) {
-            StringBuilder b = borrow(maxBytes);
-            try (Link.Packer p = new Link.Packer()) {
-                String v = value(s, b, x -> base.length() + p.pack(x) <= maxBytes, (long) maxBytes - base.length() >= MIN_BYTES);
-                if (v.isEmpty()) return "";
-                if (!p.holds(v)) p.pack(v); // the fallback; a value that fit was packed last
-                return p.link(base);
             } finally {
                 giveBack(b);
             }
@@ -4703,8 +4658,7 @@ public final class Tempo {
      * <p>A trace started inside another one ({@link Tempo#trace(Name, Options)}) joins it as a subtree and
      * works as a self-contained block: for the block it behaves as if it were top-level. Its {@link
      * #total} and {@link #records(int)} cover its own subtree, its tasks on other threads
-     * included; it renders that subtree with its own {@link Options#headerBytes} and {@link
-     * Options#linkBase}; its {@link Options#strict}, {@link Options#cpu} and {@link Options#budget} (a
+     * included; it renders that subtree with its own {@link Options#headerBytes}; its {@link Options#strict}, {@link Options#cpu} and {@link Options#budget} (a
      * sub-budget) hold inside it and in its tasks. What its options leave unset comes from the outer trace
      * (see {@link Options}). A task belongs, with everything in it, to the block it was submitted from,
      * wherever it runs. The outer trace still counts and draws everything, the block's spans with the rest.
@@ -4737,7 +4691,6 @@ public final class Tempo {
         final boolean strict;         // strict here: its own, or any enclosing scope's
         final int cpu, block;         // CPU_ON, CPU_OFF or CPU_AUTO; budget handed to a lane at a time
         final int headerBytes;        // of its own output
-        final String linkBase;        // of its own output; null: Link.base()
         volatile int mode;            // (level + 1) << 1 | SEEN; once seen, the effective level, fixed
         private volatile int credits; // budget of steps, ticks and tasks not handed out to a lane
         volatile Totals totals;       // lane-less: Span#add and the queue waits of lost tasks
@@ -4753,7 +4706,6 @@ public final class Tempo {
             credits = o.budget;
             block = Math.max(1, o.budget / 64);
             headerBytes = o.headerBytes;
-            linkBase = o.linkBase;
             mode = (SPAN + 1) << 1;
         }
 
@@ -4765,7 +4717,6 @@ public final class Tempo {
             strict = false;
             cpu = CPU_OFF;
             credits = block = headerBytes = 0;
-            linkBase = null;
             mode = (level + 1) << 1;
         }
 
@@ -4780,7 +4731,6 @@ public final class Tempo {
             credits = own ? o.budget : Integer.MAX_VALUE;
             block = own ? Math.max(1, o.budget / 64) : up.block;
             headerBytes = o.isSet(Options.HEADER_BYTES) ? o.headerBytes : up.headerBytes;
-            linkBase = o.isSet(Options.LINK_BASE) ? o.linkBase : up.linkBase;
             mode = (SPAN + 1) << 1;
         }
 
@@ -5114,8 +5064,12 @@ public final class Tempo {
 
         /**
          * The {@code Tempo-Link} header value, as specified in {@code FORMAT.md} section 9: a URL of the web
-         * viewer (see {@link Options#linkBase}) whose fragment carries {@link #toHeader()} compressed, so
-         * one click opens the trace and the trace never reaches the viewer's server. Empty after release.
+         * viewer whose fragment carries {@link #toHeader()} compressed, so one click opens the trace and the
+         * trace never reaches the viewer's server. The viewer is the system property {@code tempo.linkBase},
+         * else the base the library was built with: {@code -PlinkBase}, else the GitHub Pages site of the
+         * repository it was built from ({@code GITHUB_REPOSITORY} in GitHub Actions, else the git remote
+         * {@code origin}), {@code https://dualuse.github.io/tempo/} for this one. A copy of this file built
+         * elsewhere uses that address. Empty after release.
          */
         public String toLink() {
             return snapshot().toLink();
@@ -5124,22 +5078,11 @@ public final class Tempo {
         /**
          * Like {@link #toLink()}, to the viewer at {@code base}; null for the default.
          *
-         * @throws IllegalArgumentException if {@code base} is not a valid base, see {@link Options#linkBase}
+         * @throws IllegalArgumentException if {@code base} is not an absolute URL, or has a {@code #}, a
+         *                                  {@code ,}, whitespace or a non-ASCII character
          */
         public String toLink(String base) {
             return snapshot().toLink(base);
-        }
-
-        /**
-         * Like {@link #toLink(String)}, at most {@code maxBytes} long in all, base included: the value goes
-         * down the same ladder as {@link #toHeader(int)} until the compressed link fits. Below 256 bytes
-         * besides the base, or if no step fits, it carries the fallback value. Compresses once per step
-         * tried. Empty after release.
-         *
-         * @throws IllegalArgumentException if {@code base} is not a valid base, see {@link Options#linkBase}
-         */
-        public String toLink(String base, int maxBytes) {
-            return snapshot().toLink(base, maxBytes);
         }
 
         /**
@@ -7012,9 +6955,10 @@ public final class Tempo {
      * {@link #DEFAULT_LINK_BASE}.
      */
     static final class Link {
-        /** The viewer a link points at when neither the build, the options nor {@code -Dtempo.linkBase} name one. */
+        /** The viewer a link points at when neither the build nor {@code -Dtempo.linkBase} name one. */
         static final String DEFAULT_LINK_BASE = "https://dualuse.github.io/tempo/";
         static final String RESOURCE = "link-base.txt"; // next to Tempo.class
+        private static final Base64.Encoder BASE64 = Base64.getUrlEncoder().withoutPadding();
 
         /** The base the library was built with, read once when a link first needs it. */
         static final class Built {
@@ -7038,8 +6982,8 @@ public final class Tempo {
         }
 
         /** {@code base}, or the default for null. */
-        static String base(String base, String fallback) {
-            if (base == null) return fallback != null ? fallback : base();
+        static String base(String base) {
+            if (base == null) return base();
             if (!valid(base)) throw new IllegalArgumentException("not a Tempo-Link base: " + base);
             return base;
         }
@@ -7060,55 +7004,24 @@ public final class Tempo {
             return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z';
         }
 
-        /** The link to {@code value} at {@code base}; empty for an empty value. */
+        /** The link to {@code value} (ASCII) at {@code base}, one raw DEFLATE stream at level 9; empty for an empty value. */
         static String of(String base, String value) {
             if (value.isEmpty()) return "";
-            try (Packer p = new Packer()) {
-                p.pack(value);
-                return p.link(base);
-            }
-        }
-
-        /** Packs values with one raw DEFLATE stream at level 9, reset for each; ended on close. */
-        static final class Packer implements AutoCloseable {
-            private final Deflater deflater = new Deflater(Deflater.BEST_COMPRESSION, true);
-            private static final Base64.Encoder BASE64 = Base64.getUrlEncoder().withoutPadding();
-            private byte[] in = new byte[0], out = new byte[256];
-            private int len = -1, n; // chars last packed (-1: none yet); bytes in out
-
-            /** Compresses {@code value} (ASCII); returns the length of {@code #t=z.} and the payload. */
-            int pack(CharSequence value) {
-                int len = this.len = value.length();
-                if (in.length < len) in = new byte[Math.max(len, 2 * in.length)];
-                for (int i = 0; i < len; i++) in[i] = (byte) value.charAt(i);
-                deflater.reset();
-                deflater.setInput(in, 0, len);
+            byte[] in = value.getBytes(StandardCharsets.ISO_8859_1), out = new byte[256];
+            Deflater deflater = new Deflater(Deflater.BEST_COMPRESSION, true);
+            int n = 0;
+            try {
+                deflater.setInput(in);
                 deflater.finish();
-                n = 0;
                 while (!deflater.finished()) {
                     if (n == out.length) out = Arrays.copyOf(out, 2 * n);
                     n += deflater.deflate(out, n, out.length - n);
                 }
-                return 5 + (4 * n + 2) / 3; // base64 without padding
-            }
-
-            /** Whether {@code value} is the value last packed. */
-            boolean holds(CharSequence value) {
-                if (value.length() != len) return false;
-                for (int i = 0; i < len; i++) if (in[i] != (byte) value.charAt(i)) return false;
-                return true;
-            }
-
-            /** {@code base} with the value last packed. */
-            String link(String base) {
-                ByteBuffer z = BASE64.encode(ByteBuffer.wrap(out, 0, n));
-                return base + "#t=z." + new String(z.array(), 0, z.remaining(), StandardCharsets.ISO_8859_1);
-            }
-
-            @Override
-            public void close() {
+            } finally {
                 deflater.end();
             }
+            ByteBuffer z = BASE64.encode(ByteBuffer.wrap(out, 0, n));
+            return base + "#t=z." + new String(z.array(), 0, z.remaining(), StandardCharsets.ISO_8859_1);
         }
     }
 

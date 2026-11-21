@@ -19,10 +19,9 @@ import java.util.concurrent.ThreadPoolExecutor;
  * <p>It shows
  * <ul>
  * <li>one limit for all timing headers: render {@code Runtime} and {@code Server-Timing} first, give {@code toHeader(left)} the rest,
- * and the link what is left after that;</li>
+ * and count the link against what is left after that;</li>
  * <li>the ladder: one large trace at three limits, and {@code x=folded.dropped} counting what was left out;</li>
- * <li>{@code toLink(base, maxBytes)} under a byte limit: a null base opens the viewer of
- * {@code Options.linkBase}, a base given per call opens another one;</li>
+ * <li>{@code toLink(base)}: a link to a viewer given per call, here a self-hosted one;</li>
  * <li>a response object that holds a {@code Snapshot}, which still renders and reads after the trace is released;</li>
  * <li>reading a trace in code: {@code forEachSpan} for the tree, {@code forEachTop} for the labelled phases.</li>
  * </ul>
@@ -107,8 +106,7 @@ public final class ResponseHeaders {
     }
 
     static Response search(ExecutorService matcher) throws Exception {
-        // linkBase: every Tempo-Link of this trace opens our own viewer instead of the public one.
-        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.linkBase(VIEWER).strict(true)).records(Tempo.STEP);
+        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true)).records(Tempo.STEP);
         List<String> hits = new ArrayList<>();
         try (t) {
             // Labelled phases of the root are what Runtime and Server-Timing print.
@@ -142,12 +140,12 @@ public final class ResponseHeaders {
         String runtime = snap.toRuntime(3), serverTiming = snap.toServerTiming();
         int left = HEADER_LIMIT - Demo.bytes(runtime) - Demo.bytes(serverTiming);
         String tempoTiming = snap.toHeader(left);
-        // The link carries the same value again (FORMAT.md §9.4), so a shared limit must cover it too:
-        // it gets what Tempo-Timing left. A null base means Options.linkBase, our own viewer.
-        // The trace travels in the link's fragment (after '#'), which a browser never sends to a
+        // The link carries the value again (FORMAT.md §9.4), compressed, so a shared limit must cover it
+        // too: it has to fit what Tempo-Timing left. The base names our own viewer instead of the public
+        // one. The trace travels in the link's fragment (after '#'), which a browser never sends to a
         // server: the viewer's host serves the page and learns nothing of the trace.
         int linkLeft = left - Demo.bytes(tempoTiming);
-        String tempoLink = snap.toLink(null, linkLeft);
+        String tempoLink = snap.toLink(VIEWER);
 
         // The response holds the snapshot, never the trace, so it can be read at any time.
         Response response = new Response(runtime, serverTiming, tempoTiming, tempoLink, hits, snap);
@@ -165,7 +163,7 @@ public final class ResponseHeaders {
         Demo.check(Demo.bytes(tempoLink) <= linkLeft, "Tempo-Link fits what Tempo-Timing left");
         Demo.check(Demo.field(tempoTiming, "x") == null, "the small search trace fits whole: no x=, nothing folded or dropped");
         Demo.check(tempoLink.startsWith(VIEWER) && tempoLink.contains("#t="),
-                "Tempo-Link opens the viewer of Options.linkBase and carries the trace after #t=");
+                "Tempo-Link opens the viewer given to toLink and carries the trace after #t=");
         Demo.check(t.toHeader().isEmpty(), "a released trace renders empty");
         Demo.check(response.tempo.toHeader().equals(timingBefore), "the snapshot renders the same header after release");
         return response;
@@ -255,11 +253,11 @@ public final class ResponseHeaders {
         Demo.say("x=folded.dropped: spans inside aggregates, and spans not on the wire at all; with the");
         Demo.say("records that are not aggregates they add up to every span recorded, at every limit");
 
-        // A link with a limit of its own, base included, to a viewer given per call.
-        String link = snap.toLink(VIEWER, 1_000);
-        Demo.say(String.format(Locale.ROOT, "toLink(VIEWER, 1000): %d bytes, %s...", Demo.bytes(link), link.substring(0, VIEWER.length() + 8)));
-        Demo.check(Demo.bytes(link) <= 1_000, "toLink(base, 1000) is at most 1,000 bytes, base included");
-        Demo.check(link.startsWith(VIEWER) && link.contains("#t="), "toLink(base, maxBytes) opens the given viewer");
+        // A link carries the value at the trace's own limit (Options.headerBytes, 3,000 bytes), compressed.
+        String link = snap.toLink(VIEWER);
+        Demo.say(String.format(Locale.ROOT, "toLink(VIEWER): %d bytes, %s...", Demo.bytes(link), link.substring(0, VIEWER.length() + 8)));
+        Demo.check(Demo.bytes(link) < VIEWER.length() + 6 + HEADER_LIMIT, "the link carries the value at the trace's limit, compressed");
+        Demo.check(link.startsWith(VIEWER) && link.contains("#t="), "toLink(base) opens the given viewer");
     }
 
     // ------------------------------------------------------------------ 4. sending it

@@ -21,7 +21,7 @@ import java.util.zip.Inflater;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** {@code Tempo-Link}: the base baked in at build time, its overrides, and the packing of FORMAT.md section 9. */
+/** {@code Tempo-Link}: the base baked in at build time, its override, and the packing of FORMAT.md section 9. */
 class LinkTest {
 
     @AfterEach
@@ -80,16 +80,13 @@ class LinkTest {
     }
 
     @Test
-    void optionsWinOverTheSystemPropertyWhichWinsOverTheBakedBase() {
+    void theSystemPropertyWinsOverTheBakedBase() {
         Trace t = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock));
-        t.close(); // one at a time: a trace started inside another joins it
-        Trace u = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock).linkBase("file:///opt/viewer/index.html"));
-        u.close();
+        t.close();
         String saved = System.getProperty("tempo.linkBase");
         try {
             System.setProperty("tempo.linkBase", "https://viewer.example/tempo/");
             assertTrue(t.toLink().startsWith("https://viewer.example/tempo/#t=z."), t.toLink());
-            assertTrue(u.toLink().startsWith("file:///opt/viewer/index.html#t=z."), u.toLink());
             System.setProperty("tempo.linkBase", "not a base");                      // ignored
             assertTrue(t.toLink().startsWith(Tempo.Link.Built.BASE + "#t=z."), t.toLink());
         } finally {
@@ -99,30 +96,33 @@ class LinkTest {
     }
 
     @Test
-    void aBaseIsAnAbsoluteUrlWithoutFragmentCommaOrWhitespace() {
+    void aBaseIsAnAbsoluteUrlWithoutFragmentCommaOrWhitespace() throws Exception {
+        Trace t = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock));
+        t.close();
         for (String ok : new String[]{"https://dualuse.github.io/tempo/", "file:///tmp/index.html", "http://127.0.0.1/viewer/?x=1"}) {
-            assertEquals(ok, new Options().linkBase(ok).linkBase);
+            assertEquals(t.toHeader(), unpack(t.toLink(ok), ok));
         }
         for (String bad : new String[]{"", "tempo/", "//host/", "1http://x/", "https://x/#", "https://x/a,b", "https://x /",
                 "https://x/\t", "https://über/"}) {
-            assertThrows(IllegalArgumentException.class, () -> new Options().linkBase(bad), bad);
+            assertThrows(IllegalArgumentException.class, () -> t.toLink(bad), bad);
         }
-        assertNull(new Options().linkBase("https://x/").linkBase(null).linkBase);
+        t.release();
     }
 
     /** The fragment inflates to the header value; after release both are empty. */
     @Test
     void theLinkCarriesTheHeaderValue() throws Exception {
-        Trace t = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock).wallClock(() -> 1794567890123L)
-                .linkBase("https://viewer.example/tempo/"));
+        Trace t = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock).wallClock(() -> 1794567890123L));
         Span s = t.span(TempoTest.DECODE);
         clock.add(3_000_000);
         s.close();
         clock.add(1_000_000);
         t.close();
-        String header = t.toHeader(), link = t.toLink();
+        String header = t.toHeader(), link = t.toLink("https://viewer.example/tempo/");
         assertEquals(header, unpack(link, "https://viewer.example/tempo/"));
-        assertEquals(t.snapshot().toLink(), link);
+        assertEquals(link, Tempo.Link.of("https://viewer.example/tempo/", header));
+        assertEquals(t.snapshot().toLink("https://viewer.example/tempo/"), link);
+        assertEquals(t.snapshot().toLink(), t.toLink());
         t.release();
         assertEquals("", t.toLink());
     }
@@ -166,20 +166,17 @@ class LinkTest {
                 Tempo.Link.read(new ByteArrayInputStream("https://someone.github.io/fork/\n".getBytes(StandardCharsets.UTF_8))));
     }
 
-    /** An explicit base wins over the options, which win over the default; a bad one is refused. */
+    /** An explicit base wins over the default, and null is the default; a bad one is refused. */
     @Test
     void anExplicitBaseWins() throws Exception {
-        Trace t = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock).linkBase("https://viewer.example/tempo/"));
+        Trace t = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock));
         clock.add(1_000_000);
         t.close();
-        assertTrue(t.toLink().startsWith("https://viewer.example/tempo/#t=z."), t.toLink());
-        assertTrue(t.toLink(null).startsWith("https://viewer.example/tempo/#t=z."));
+        assertEquals(t.toLink(), t.toLink(null));
         assertEquals(t.toHeader(), unpack(t.toLink("file:///v/index.html"), "file:///v/index.html"));
-        assertEquals(t.toHeader(), unpack(t.toLink("file:///v/index.html", 1000), "file:///v/index.html"));
         assertThrows(IllegalArgumentException.class, () -> t.toLink("https://x/#"));
-        assertThrows(IllegalArgumentException.class, () -> t.toLink("relative/", 1000));
         t.release();
-        assertEquals("", t.toLink(null, 1000));
+        assertEquals("", t.toLink(null));
     }
 
     /** The value of a {@code <base>#t=z.<payload>} link, by raw INFLATE; fails on anything else. */

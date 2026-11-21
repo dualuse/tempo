@@ -372,11 +372,11 @@ in.release();                                        // does nothing inside a re
   block's holds, also in the block's tasks. The request's level is untouched, and its tree shows
   what the block drew. A step in a block fixes the request's level too, as it is in its subtree.
 - **Options.** `clock` and `lanes` stay the request's: one timeline, one lane registry. The block
-  honours `headerBytes` and `linkBase` for its own output; `strict` for its subtree (strictness
+  honours `headerBytes` for its own output; `strict` for its subtree (strictness
   only widens: a strict request stays strict inside a lenient block); `cpu` for its subtree; and
   `budget` as a sub-budget: the block draws at most that many steps, ticks and tasks, taken from
   what the request has left, never more. What the block's `Options` leave unset it inherits from
-  the request: the header limit, viewer, CPU setting and strictness as the request has them, and
+  the request: the header limit, CPU setting and strictness as the request has them, and
   without a budget of its own it has no sub-budget and draws from what the request has left. So
   `Tempo.trace("render")` inside a request writes with the request's settings, while a top-level
   trace takes the defaults. All of these carry into the block's tasks.
@@ -436,7 +436,6 @@ its subtree; what it leaves unset it inherits from the outer trace (see
 | `budget(n)` | 512 | Steps, ticks and tasks drawn individually before they fold; of a block, its sub-budget (unset: none, it draws from what the outer trace has left). |
 | `cpu(on)` | when the trace records steps | Whether lane roots measure thread CPU time; a block left unset follows the outer trace. |
 | `headerBytes(n)` | 3,000 | Byte limit of `toHeader()` and of the value `toLink()` carries; a block left unset takes the outer trace's. |
-| `linkBase(url)` | the build's base | The viewer `toLink()` points at; a block left unset takes the outer trace's. |
 | `clock(supplier)` | `System::nanoTime` | The nanosecond clock of every timestamp; for tests. A block keeps the outer trace's. |
 | `lanes(n)` | 256 | Lanes (one per thread) of one trace. A block keeps the outer trace's. |
 | `strict(on)` | off | `AssertionError` on misuse, no pooled handles; in a block, for its subtree, only ever widening (unset: as strict as the outer trace). |
@@ -471,7 +470,7 @@ trace. See [src/demo/README.md](src/demo/README.md) for the reading order.
 | `Runtime` | `toRuntime(digits)` | `0.032s = 0.020s (Decode Input) + 0.012s (Rerank)`: the labelled phases of the root, in seconds |
 | `Server-Timing` | `toServerTiming()` | `decode;dur=20.000, rerank;dur=11.600, total;dur=31.600`: the same phases by name, W3C, in milliseconds, shown by browser dev tools |
 | `Tempo-Timing` | `toHeader()`, `toHeader(maxBytes)` | the whole tree, see below |
-| `Tempo-Link` | `toLink()`, `toLink(base, maxBytes)` | a URL that opens the trace in Tempo Timeline |
+| `Tempo-Link` | `toLink()`, `toLink(base)` | a URL that opens the trace in Tempo Timeline |
 
 The `Tempo-Timing` value of the quick-start request:
 
@@ -494,7 +493,7 @@ headers share one limit, render the others first and pass on what is left, in by
 ```java
 String runtime = t.toRuntime(3), timing = t.toServerTiming();
 int left = 3000 - runtime.getBytes(UTF_8).length - timing.getBytes(UTF_8).length;
-response.setHeader("Tempo-Timing", t.toHeader(left));    // or t.toLink(null, left) for a Tempo-Link
+response.setHeader("Tempo-Timing", t.toHeader(left));
 ```
 
 **Tempo-Link.** `toLink()` gives
@@ -516,8 +515,8 @@ delivers it: a pushed tag `v<version>` attaches it to a GitHub release, and ever
 as a workflow artifact. It names no owner, so a fork's release links to the fork's own viewer
 without any change. The viewer is there once the fork turns on Pages (Settings → Pages,
 Source: GitHub Actions) and pushes to `master` or runs the `Pages` workflow by hand. At run time,
-`-Dtempo.linkBase=URL` sets the base for a JVM, `Options.linkBase(url)` for one trace and
-`toLink(base)` for one link, for instance a self-hosted copy of `site/index.html`.
+`-Dtempo.linkBase=URL` sets the base for a JVM and `toLink(base)` for one link, for instance a
+self-hosted copy of `site/index.html`.
 
 ## Command-line viewer: `tools/tempo`
 
@@ -663,7 +662,7 @@ usage error.
 - **Demo traces** from `samples/` are built in.
 
 To host it yourself, serve `site/index.html` anywhere and point the library at it with
-`-PlinkBase`, `-Dtempo.linkBase` or `Options.linkBase`. The `Pages` workflow
+`-PlinkBase`, `-Dtempo.linkBase` or `toLink(base)`. The `Pages` workflow
 (`.github/workflows/pages.yml`) deploys `site/` to the repository's GitHub Pages on every push
 to `master`; it names no owner or domain, so a fork deploys its own copy unchanged.
 
