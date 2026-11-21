@@ -92,6 +92,40 @@ public class TempoBenchmark {
     }
 
     /**
+     * Like {@link Cycling} with traces of 10,000 and 100,000 spans, whose lane grows its chunk directory
+     * past the 64 chunks of 256 rows it starts with. The thread keeps the grown directory for its next
+     * lane (up to {@code Kit.KEEP_CHUNKS} entries) and the pool the chunks, so the next trace grows nothing.
+     */
+    @State(Scope.Thread)
+    public static class Large {
+        @Param({"10000", "100000"})
+        int cycle;
+        Tempo.Trace trace;
+        int used;
+
+        @Setup(Level.Trial)
+        public void setUp() {
+            trace = Tempo.trace(ROOT, UNBUDGETED);
+        }
+
+        @TearDown(Level.Trial)
+        public void tearDown() {
+            trace.close();
+            trace.release();
+        }
+
+        Tempo.Trace cycled() {
+            if (++used == cycle) {
+                trace.close();
+                trace.release();
+                trace = Tempo.trace(ROOT, UNBUDGETED);
+                used = 0;
+            }
+            return trace;
+        }
+    }
+
+    /**
      * Like {@link Cycling} for an operation that takes two rows and two events, so 8000 fit a lane: a task
      * run inline takes its record at the submit and its run, and a link and its queue wait.
      */
@@ -278,6 +312,13 @@ public class TempoBenchmark {
     @Benchmark
     public void spanStatic(Cycling s) {
         s.cycled(); // cycles the trace like the others
+        Tempo.span(CHILD).close();
+    }
+
+    /** {@link #spanStatic} in traces of 10,000 and 100,000 spans: a lane that grows allocates nothing per span once warm. */
+    @Benchmark
+    public void spanLarge(Large s) {
+        s.cycled();
         Tempo.span(CHILD).close();
     }
 

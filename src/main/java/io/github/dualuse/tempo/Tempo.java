@@ -642,8 +642,10 @@ public final class Tempo {
                     if (l.retired()) continue;
                     long commit = l.committed();
                     int rows = (int) (commit >>> 32), events = (int) commit;
+                    Rows[] rs = l.rowChunks();
+                    Events[] es = l.eventChunks();
                     for (int r = 0; r < rows; r++) {
-                        long d = Lane.counted(l.rows[r >>> Lane.CHUNK_BITS], r & Lane.MASK, id);
+                        long d = Lane.counted(rs[r >>> Lane.CHUNK_BITS], r & Lane.MASK, id);
                         if (d == Lane.OPEN) continue;
                         count++;
                         sum += d;
@@ -651,9 +653,9 @@ public final class Tempo {
                         max = Math.max(max, d);
                     }
                     for (int e = 0; e < events; e++) { // every task row, begun or cancelled, has one QWAIT
-                        Events c = l.events[e >>> Lane.CHUNK_BITS];
+                        Events c = es[e >>> Lane.CHUNK_BITS];
                         int i = e & Lane.MASK;
-                        if ((c.key[i] & KIND_MASK) != QWAIT || l.nameOf(c.row[i]) != id) continue;
+                        if ((c.key[i] & KIND_MASK) != QWAIT || Lane.nameOf(rs, c.row[i]) != id) continue;
                         long w = c.value[i];
                         waitSum += w;
                         waitMax = Math.max(waitMax, w);
@@ -861,12 +863,14 @@ public final class Tempo {
             boolean again = false;
             for (int k = 0; k < n; k++) {
                 Lane l = lane[k];
+                Rows[] rs = l.rowChunks(); // after the commit, read in of()
+                Events[] es = l.eventChunks();
                 long[] b = in[k];
                 int lo = from[k], hi = to[k], e = events[k], eEnd = eventsTo[k];
                 for (int r = lo; r < hi; r++) {
                     long link = -1;
                     for (; e < eEnd; e++) {
-                        Events c = l.events[e >>> Lane.CHUNK_BITS];
+                        Events c = es[e >>> Lane.CHUNK_BITS];
                         int i = e & Lane.MASK;
                         if ((c.key[i] & KIND_MASK) != XPARENT) continue;
                         if (c.row[i] > r) break;
@@ -881,7 +885,7 @@ public final class Tempo {
                         y = j >= 0 && has(j, t);
                         if (!y && j > k && t >= from[j] && t < to[j]) again = true;
                     } else {
-                        int p = l.rows[r >>> Lane.CHUNK_BITS].parent[r & Lane.MASK];
+                        int p = rs[r >>> Lane.CHUNK_BITS].parent[r & Lane.MASK];
                         y = p >= lo && p < r && (b[(p - lo) >>> 6] & 1L << (p - lo)) != 0;
                     }
                     if (y) b[(r - lo) >>> 6] |= 1L << (r - lo);
@@ -904,9 +908,11 @@ public final class Tempo {
         void sum(int id, long[] sum) {
             for (int k = 0; k < n; k++) {
                 Lane l = lane[k];
+                Rows[] rs = l.rowChunks(); // after the commit, read in of()
+                Events[] es = l.eventChunks();
                 for (int r = from[k]; r < to[k]; r++) {
                     if (!has(k, r)) continue;
-                    long d = Lane.counted(l.rows[r >>> Lane.CHUNK_BITS], r & Lane.MASK, id);
+                    long d = Lane.counted(rs[r >>> Lane.CHUNK_BITS], r & Lane.MASK, id);
                     if (d == Lane.OPEN) continue;
                     sum[0]++;
                     sum[1] += d;
@@ -914,9 +920,9 @@ public final class Tempo {
                     sum[3] = Math.max(sum[3], d);
                 }
                 for (int e = events[k]; e < eventsTo[k]; e++) { // every task row, begun or cancelled, has one QWAIT
-                    Events c = l.events[e >>> Lane.CHUNK_BITS];
+                    Events c = es[e >>> Lane.CHUNK_BITS];
                     int i = e & Lane.MASK, r = c.row[i];
-                    if ((c.key[i] & KIND_MASK) != QWAIT || !has(k, r) || l.nameOf(r) != id) continue;
+                    if ((c.key[i] & KIND_MASK) != QWAIT || !has(k, r) || Lane.nameOf(rs, r) != id) continue;
                     long w = c.value[i];
                     sum[4] += w;
                     sum[5] = Math.max(sum[5], w);
@@ -1156,11 +1162,13 @@ public final class Tempo {
     static final class Kit {
         /** Aggregates up to this many entries (152 B each) are pooled with the kit; a larger table goes to the GC. */
         static final int KEEP_AGGS = 512;
+        /** Chunk directories up to this many entries (131,072 rows or events) are pooled with the kit; a larger one goes to the GC. */
+        static final int KEEP_CHUNKS = 512;
 
-        final Rows[] rows = new Rows[Lane.CHUNKS];
+        Rows[] rows;     // null: a new one of Lane.CHUNKS entries
+        Events[] events; // null: a new one with the lane's first event
         final int[] rowAt = new int[Lane.MAX_DEPTH];
         final Span[] handles = new Span[Lane.MAX_DEPTH];
-        Events[] events;
         Span[] frames;
         Aggs aggs;
         long[] times, cpuAt;
@@ -1171,6 +1179,15 @@ public final class Tempo {
         Lane[] crossLane;
         int[] crossRow;
         Kit link; // the next kit in its slot's pool
+
+        Kit() {
+        }
+
+        /** Tests: directories of {@code chunks} entries to begin with, so that a few rows and events grow them. */
+        Kit(int chunks) {
+            rows = new Rows[chunks];
+            events = new Events[chunks];
+        }
     }
 
     /** Row columns for {@link Lane#CHUNK} rows; pooled globally, never referenced by callers. */
@@ -1262,8 +1279,10 @@ public final class Tempo {
      * threads see rows and events below the counts packed into {@code commit}.
      */
     static final class Lane {
+        // CHUNKS: the entries a chunk directory starts with; it doubles as the rows or events need. The caps
+        // keep a lane's rows + 1 and events within the 21 bits each that Trace#closed packs them in.
         static final int CHUNK_BITS = 8, CHUNK = 1 << CHUNK_BITS, MASK = CHUNK - 1, CHUNKS = 64,
-                MAX_ROWS = CHUNK * CHUNKS, MAX_EVENTS = CHUNK * CHUNKS, MAX_DEPTH = 35;
+                MAX_ROWS = 1 << 20, MAX_EVENTS = 1 << 20, MAX_DEPTH = 35;
         // state = epoch * EPOCH + kind; the epoch counts the owner's IDLE -> ACTIVE moves, so a reader that
         // finds the same IDLE state before and after its reads knows nothing was written in between.
         static final int IDLE = 0, ACTIVE = 1, RETIRED = 2, KIND = 3, EPOCH = 4, FRAME = -1;
@@ -1276,6 +1295,8 @@ public final class Tempo {
         private static final VarHandle COMMIT = Handles.field(Lane.class, "commit", long.class),
                 STATE = Handles.field(Lane.class, "state", int.class),
                 LABELS = Handles.field(Lane.class, "labels", String[].class),
+                ROWS = Handles.field(Lane.class, "rows", Rows[].class),
+                EVENTS = Handles.field(Lane.class, "events", Events[].class),
                 AGGS = Handles.field(Lane.class, "aggs", Aggs.class),
                 DUR = Handles.LONGS;
 
@@ -1292,11 +1313,15 @@ public final class Tempo {
         int id;
         Lane next; // trace registry link, set before the lane is published
 
-        // Chunk tables never reallocate; a chunk is stored before the commit that exposes its first element.
-        // The tables and the arrays below come from the kit, the owner thread's arrays of an earlier lane.
+        // Chunk directories: a chunk is stored in its directory before the commit that exposes its first
+        // element. A full directory grows into a copy of twice the entries, stored via ROWS or EVENTS
+        // .setRelease before that commit, like a new one: a reader on another thread acquires the commit
+        // first, then the directory, once (rowChunks, eventChunks), which then holds every chunk the commit
+        // exposes. The owner reads the fields plainly. The directories and the arrays below come from the
+        // kit, the owner thread's arrays of an earlier lane.
         private final Kit kit;
         private WeakReference<Lane> ref; // this lane in its owner's slot, made once
-        final Rows[] rows;
+        Rows[] rows;
         Events[] events;
 
         // Open stack: rowAt[d] is the open row at depth d < depth (or NO_ROW, CROSS), handles[d] its handle:
@@ -1361,7 +1386,7 @@ public final class Tempo {
             this.slot = slot;
             Kit k = slot == null ? null : slot.takeKit();
             kit = k = k == null ? new Kit() : k;
-            rows = k.rows;
+            rows = k.rows != null ? k.rows : new Rows[CHUNKS];
             rowAt = k.rowAt;
             handles = k.handles;
             events = k.events;
@@ -1948,8 +1973,11 @@ public final class Tempo {
                 dropped++;
                 return -1;
             }
-            Rows c = rows[r >>> CHUNK_BITS];
-            if (c == null) rows[r >>> CHUNK_BITS] = c = ROW_POOL.take();
+            Rows[] t = rows;
+            int k = r >>> CHUNK_BITS;
+            if (k == t.length) ROWS.setRelease(this, t = Arrays.copyOf(t, 2 * k));
+            Rows c = t[k];
+            if (c == null) t[k] = c = ROW_POOL.take();
             int i = r & MASK;
             c.name[i] = n.id;
             c.parent[i] = parent;
@@ -2185,13 +2213,15 @@ public final class Tempo {
             return c.name[i] != id || (c.flags[i] & (HANDOFF | UNRUN)) != 0 ? OPEN : (long) DUR.getOpaque(c.dur, i);
         }
 
-        int nameOf(int r) {
+        /** The name id of row {@code r} in directory {@code rows}, read after a commit that exposes the row. */
+        static int nameOf(Rows[] rows, int r) {
             return rows[r >>> CHUNK_BITS].name[r & MASK];
         }
 
-        /** {@link #nameOf} from any thread: -1 once the lane is retired and its chunks are gone. */
+        /** The name id of row {@code r} from any thread: -1 past the commit, or once the lane is retired and its chunks are gone. */
         int nameAt(int r) {
-            Rows c = rows[r >>> CHUNK_BITS];
+            long commit = committed();
+            Rows c = r < (int) (commit >>> 32) ? rowChunks()[r >>> CHUNK_BITS] : null;
             return c == null ? -1 : c.name[r & MASK];
         }
 
@@ -2261,9 +2291,11 @@ public final class Tempo {
                 return;
             }
             Events[] t = events;
-            if (t == null) events = t = new Events[CHUNKS];
-            Events c = t[e >>> CHUNK_BITS];
-            if (c == null) t[e >>> CHUNK_BITS] = c = EVENT_POOL.take();
+            int k = e >>> CHUNK_BITS;
+            if (t == null) EVENTS.setRelease(this, t = new Events[CHUNKS]);
+            else if (k == t.length) EVENTS.setRelease(this, t = Arrays.copyOf(t, 2 * k));
+            Events c = t[k];
+            if (c == null) t[k] = c = EVENT_POOL.take();
             int i = e & MASK;
             c.row[i] = r;
             c.key[i] = key;
@@ -2321,13 +2353,14 @@ public final class Tempo {
                 slot.givePhases(p, issuedPhasesTail);
                 issuedPhases = issuedPhasesTail = null;
             }
-            for (int i = 0; i < CHUNKS && rows[i] != null; i++) {
-                Rows c = rows[i];
-                rows[i] = null;
+            Rows[] rs = rows;
+            for (int i = 0; i < rs.length && rs[i] != null; i++) {
+                Rows c = rs[i];
+                rs[i] = null;
                 ROW_POOL.give(c);
             }
             Events[] t = events;
-            for (int i = 0; t != null && i < CHUNKS && t[i] != null; i++) {
+            for (int i = 0; t != null && i < t.length && t[i] != null; i++) {
                 Events c = t[i];
                 t[i] = null;
                 EVENT_POOL.give(c);
@@ -2338,7 +2371,8 @@ public final class Tempo {
             labels = null;
             if (slot == null) return;
             Kit k = kit;
-            k.events = events;
+            k.rows = rs.length <= Kit.KEEP_CHUNKS ? rs : null;
+            k.events = t == null || t.length <= Kit.KEEP_CHUNKS ? t : null;
             k.frames = frames;
             k.rowless = rowless;
             k.times = times;
@@ -2361,6 +2395,16 @@ public final class Tempo {
 
         long committed() {
             return (long) COMMIT.getAcquire(this);
+        }
+
+        /** The row directory for a reader on any thread, read after {@link #committed()}: it holds every chunk that commit exposes. */
+        Rows[] rowChunks() {
+            return (Rows[]) ROWS.getAcquire(this);
+        }
+
+        /** The event directory, as {@link #rowChunks()}; null before the lane's first event. */
+        Events[] eventChunks() {
+            return (Events[]) EVENTS.getAcquire(this);
         }
 
         /** Duration of row {@code r}, or its age while open; 0 once released. Safe from any thread. */
@@ -2397,7 +2441,7 @@ public final class Tempo {
             if (ctx.released || retired()) return null;
             long c = committed();
             if (r < 0 || r >= (int) (c >>> 32)) return null;
-            return rows[r >>> CHUNK_BITS];
+            return rowChunks()[r >>> CHUNK_BITS];
         }
 
         /**
@@ -2409,10 +2453,12 @@ public final class Tempo {
             try {
                 long c = committed();
                 int n = (int) (c >>> 32), nEvents = (int) c;
+                Rows[] rs = rowChunks();
+                Events[] es = eventChunks();
                 long now = ctx.now(), base = 0; // the root's start: 0 for a trace's, a nested trace's own
                 Tops t = new Tops();
                 for (int r = root; r < n; r++) {
-                    Rows k = rows[r >>> CHUNK_BITS];
+                    Rows k = rs[r >>> CHUNK_BITS];
                     int i = r & MASK;
                     if (r != root && (k.parent[i] != root || (k.flags[i] & LABELED) == 0)) continue;
                     long d = (long) DUR.getOpaque(k.dur, i), s = k.start[i];
@@ -2426,7 +2472,7 @@ public final class Tempo {
                 }
                 String[] text = t.n == 0 ? null : (String[]) LABELS.getAcquire(this);
                 for (int e = fromEvent; text != null && e < nEvents; e++) {
-                    Events k = events[e >>> CHUNK_BITS];
+                    Events k = es[e >>> CHUNK_BITS];
                     int i = e & MASK;
                     if ((k.key[i] & KIND_MASK) == LABEL) t.label(k.row[i], text[(int) k.value[i]]);
                 }
@@ -2682,8 +2728,9 @@ public final class Tempo {
             name = new int[rows];
             parent = new int[rows];
             flags = new short[rows];
+            Rows[] rs = l.rowChunks(); // after the commit, read in of()
             for (int o = 0; o < rows; o += Lane.CHUNK) {
-                Rows c = l.rows[o >>> Lane.CHUNK_BITS];
+                Rows c = rs[o >>> Lane.CHUNK_BITS];
                 int n = Math.min(Lane.CHUNK, rows - o);
                 System.arraycopy(c.start, 0, start, o, n);
                 System.arraycopy(c.name, 0, name, o, n);
@@ -2692,7 +2739,7 @@ public final class Tempo {
                 for (int i = 0; i < n; i++) dur[o + i] = (long) Lane.DUR.getOpaque(c.dur, i);
             }
 
-            Events[] events = l.events;
+            Events[] events = l.eventChunks();
             int[] labelOf = null;
             from = new int[rows + 1];
             for (int e = 0; e < nEvents; e++) {

@@ -38,7 +38,8 @@ import java.util.TreeMap;
  * <li>0 B per recorded span in steady state. A recorded span takes a handle from its thread's pool, which
  * a released trace refills; a handle allocated per span, in one trace or in every trace, grows with the
  * cycle and shows in {@code perOp}. Gated: {@code span}, {@code spanStatic}, {@code spanNotInlined},
- * {@code run}, {@code phase}, {@code done}, {@code setLong}.
+ * {@code run}, {@code phase}, {@code done}, {@code setLong}; and {@code spanLarge} in traces of 10,000 and
+ * 100,000 spans, whose lane grows its chunk directory, which its thread keeps for the next trace.
  * <li>One object per task: the task is the one allocation of its submit, drawn or folded, and through
  * {@code Tempo.executor}, where it is also the future. Gated at the size of that object
  * (64-bit JVM, compressed oops): a {@code Task} without a body or a {@code SupplierTask}, 48 B; a
@@ -113,6 +114,7 @@ public final class CostGate {
             new Gate(P1, "phase", Unit.PER_OP, NOTHING),
             new Gate(P1, "done", Unit.PER_OP, NOTHING),
             new Gate(P1, "setLong", Unit.PER_OP, NOTHING),
+            new Gate(P1, "spanLarge", Unit.PER_OP, NOTHING),
 
             new Gate(P2, "task", Unit.PER_OP, TASK + NOTHING),
             new Gate(P2, "supplierInline", Unit.PER_OP, TASK + NOTHING),

@@ -61,7 +61,7 @@ class TaskTest {
     /**
      * A task submitted at the row cap is undrawn: nothing is written at the submit, but its run time and
      * queue wait are counted, and the spans opened inside it are drawn under the span it was submitted
-     * from, on the thread that ran it.
+     * from, on the thread that ran it. The lane is filled with phases, about a million rows.
      */
     @Test
     void anUndrawnTaskAtTheRowCapIsCountedAndItsSpansHangFromItsSubmitter() throws Exception {
@@ -91,8 +91,9 @@ class TaskTest {
             assertEquals(lines(
                     "search 0+69",
                     "  rerank 0+69",
-                    "    load 45+20 @worker-1 bytes=7"), tree(t).lines().filter(l -> !l.contains(" phase"))
-                    .map(l -> l + "\n").collect(java.util.stream.Collectors.joining()));
+                    "    load 45+20 @worker-1 bytes=7"), tree(v -> t.forEachSpan(s -> { // the million phases left out
+                        if (!s.phase()) v.visit(s);
+                    })));
             assertEquals("count=1 sum=25 mean=25 min=25 max=25 waitSum=34 waitMax=30", t.total(MATCH).toString());
             assertEquals(t.total(MATCH).toString(), t.snapshot().total(MATCH).toString());
             assertEquals(2, t.dropped()); // the two submits, at the cap

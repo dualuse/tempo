@@ -5,6 +5,7 @@ import org.openjdk.jcstress.annotations.Arbiter;
 import org.openjdk.jcstress.annotations.JCStressTest;
 import org.openjdk.jcstress.annotations.Outcome;
 import org.openjdk.jcstress.annotations.State;
+import org.openjdk.jcstress.infra.results.IIII_Result;
 import org.openjdk.jcstress.infra.results.III_Result;
 import org.openjdk.jcstress.infra.results.II_Result;
 
@@ -22,6 +23,20 @@ public final class LaneStress {
 
     static Tempo.Lane lane(Tempo.Context ctx) {
         return ctx.register(new Tempo.Lane(ctx, new Tempo.ThreadSlot()));
+    }
+
+    /** A lane whose chunk directories start with one entry, so its 257th row and event grow them. */
+    static Tempo.Lane small(Tempo.Context ctx) {
+        Tempo.ThreadSlot slot = new Tempo.ThreadSlot();
+        slot.giveKit(new Tempo.Kit(1));
+        return ctx.register(new Tempo.Lane(ctx, slot));
+    }
+
+    /** The owner opens a span of {@code n} under the root, with {@code attributes} attributes of value {@code row - 1}, and closes it. */
+    static void span(Tempo.Lane lane, Tempo.Name n, int attributes) {
+        int r = lane.openSpan(n, 0).row;
+        for (int i = 0; i < attributes; i++) lane.event(r, K.id << Tempo.KIND_BITS | Tempo.ATTR_LONG, r - 1);
+        lane.close(1);
     }
 
     /**
@@ -183,6 +198,82 @@ public final class LaneStress {
         public void arbiter(III_Result r) {
             r.r2 = (int) second.total(N.id).count();
             r.r3 = b.rows == a.rows ? 1 : 0;
+        }
+    }
+
+    /**
+     * The owner records a root and 257 spans with an attribute each in a lane whose directories start
+     * with one chunk, so both grow into a copy as the 257th row and event need a second chunk, while a
+     * reader copies the lane. The reader acquires the commit, then the directory: every row and event the
+     * commit exposes is in it, and an idle copy holds nothing or everything. Result: live (1) or not,
+     * rows, attributes, and whether every row copied is a span of N and every attribute is on its row (1).
+     */
+    @JCStressTest
+    @Outcome(id = "0, 0, 0, 1", expect = ACCEPTABLE, desc = "Idle before the spans")
+    @Outcome(id = "0, 258, 257, 1", expect = ACCEPTABLE, desc = "Idle after the spans, complete")
+    @Outcome(id = "1, \\d+, \\d+, 1", expect = ACCEPTABLE_INTERESTING, desc = "Copied while recording and growing: marked live")
+    @Outcome(expect = FORBIDDEN, desc = "A row or event lost to the growth, or an idle copy of part of the spans")
+    @State
+    public static class Grow {
+        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options());
+        final Tempo.Lane lane = small(ctx);
+
+        @Actor
+        public void owner() {
+            lane.openRoot(N, 0, -1);
+            for (int i = 0; i < Tempo.Lane.CHUNK + 1; i++) span(lane, N, 1);
+            lane.close(0);
+        }
+
+        @Actor
+        public void reader(IIII_Result r) {
+            Tempo.Shape s = Tempo.Shape.of(lane);
+            r.r1 = s.live ? 1 : 0;
+            r.r2 = s.rows;
+            r.r3 = s.attrKey.length;
+            boolean ok = true;
+            for (int i = 0; i < s.rows; i++) ok &= s.name[i] == N.id;
+            for (int i = 0; i < s.rows; i++) {
+                for (int a = s.from[i]; a < s.from[i + 1]; a++) ok &= s.attrValue[a] == i - 1;
+            }
+            r.r4 = ok ? 1 : 0;
+        }
+    }
+
+    /**
+     * A reader totals N in place while the owner records 2 more spans of N, each with 2 attributes, in a
+     * lane of 255 rows and 254 events whose directories start with one chunk: the rows and the events
+     * grow into a second chunk under the read. Result: the reader's count, and the count afterwards.
+     */
+    @JCStressTest
+    @Outcome(id = {"254, 256", "256, 256"}, expect = ACCEPTABLE, desc = "Before or after the spans")
+    @Outcome(id = "255, 256", expect = ACCEPTABLE_INTERESTING, desc = "Between the spans, the first chunks grown")
+    @Outcome(expect = FORBIDDEN, desc = "A span lost or counted twice in the growth")
+    @State
+    public static class GrowTotal {
+        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options());
+        final Tempo.Lane lane = small(ctx);
+
+        {
+            lane.openRoot(K, 0, -1);
+            for (int i = 0; i < Tempo.Lane.CHUNK - 2; i++) span(lane, N, 1);
+        }
+
+        @Actor
+        public void owner() {
+            span(lane, N, 2);
+            span(lane, N, 2);
+            lane.close(0);
+        }
+
+        @Actor
+        public void reader(II_Result r) {
+            r.r1 = (int) ctx.total(N.id).count();
+        }
+
+        @Arbiter
+        public void arbiter(II_Result r) {
+            r.r2 = (int) ctx.total(N.id).count();
         }
     }
 }

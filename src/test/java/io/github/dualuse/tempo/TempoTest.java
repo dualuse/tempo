@@ -19,8 +19,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -549,18 +551,77 @@ class TempoTest {
         }
     }
 
+    /**
+     * A lane grows past the 64 chunks of 256 rows its directories start with: 50,000 spans with an
+     * attribute each are 50,001 rows and 50,000 events, all drawn and counted, and the header keeps its
+     * limit. Released, the chunks go back to the pools, and a second trace on the thread takes the same
+     * chunks and the same directories again.
+     */
     @Test
-    void rowsAreCappedPerLane() {
-        try (Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE))) {
-            Span root = t;
-            for (int i = 1; i < Tempo.Lane.MAX_ROWS; i++) root.span(LOAD).close();
-            assertFalse(t.span(LOAD).recording());
-            assertEquals(1, t.dropped());
-            t.close();
-            int[] n = {0};
-            t.forEachSpan(v -> n[0]++);
-            assertEquals(Tempo.Lane.MAX_ROWS, n[0]);
+    void aLaneGrowsPastItsFirstChunks() {
+        int n = 50_000, chunks = (n + 1 + Tempo.Lane.MASK) >>> Tempo.Lane.CHUNK_BITS; // 196 of rows, as of events
+        int rowsBefore = Tempo.ROW_POOL.size(), eventsBefore = Tempo.EVENT_POOL.size();
+        Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE));
+        long sum = record(t, n);
+        Tempo.Lane lane = t.ctx.lanesById()[0];
+        assertEquals((long) (n + 1) << 32 | n, lane.committed());
+        assertTrue(lane.rows.length > Tempo.Lane.CHUNKS && lane.events.length > Tempo.Lane.CHUNKS);
+        assertEquals(0, t.dropped() + t.folded() + t.misuses());
+        assertEquals(new Tempo.Total(n, sum, 1000, 7000, 0, 0).toString(), t.total(LOAD).toString());
+        assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
+        long[] seen = {0, 0, 0}; // spans, of them load, their attributes
+        t.forEachSpan(v -> {
+            seen[0]++;
+            if (v.name() == LOAD) {
+                seen[1]++;
+                seen[2] += v.longAttribute(0);
+            }
+        });
+        assertArrayEquals(new long[] {n + 1, n, (long) n * (n - 1) / 2}, seen);
+        String h = t.toHeader();
+        assertTrue(h.length() <= 3000, h);
+        assertFalse((Boolean) WireDecoder.decode(h).get("truncated"), h);
+
+        Tempo.Rows[] rowDirectory = lane.rows;
+        Tempo.Events[] eventDirectory = lane.events;
+        Set<Object> rowChunks = identities(rowDirectory), eventChunks = identities(eventDirectory);
+        assertEquals(chunks, rowChunks.size());
+        assertEquals(chunks, eventChunks.size());
+        t.release();
+        assertEquals(Math.max(rowsBefore, chunks), Tempo.ROW_POOL.size());
+        assertEquals(Math.max(eventsBefore, chunks), Tempo.EVENT_POOL.size());
+
+        Trace second = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE));
+        assertEquals(sum, record(second, n));
+        Tempo.Lane again = second.ctx.lanesById()[0];
+        assertSame(rowDirectory, again.rows);
+        assertSame(eventDirectory, again.events);
+        assertEquals(rowChunks, identities(again.rows));
+        assertEquals(eventChunks, identities(again.events));
+        assertEquals(0, t.total(LOAD).count()); // released
+        assertEquals(new Tempo.Total(n, sum, 1000, 7000, 0, 0).toString(), second.total(LOAD).toString());
+        second.release();
+    }
+
+    /** Records {@code n} load spans of 1 to 7 µs with attribute {@code bytes=i} in {@code t} and closes it; their sum. */
+    private long record(Trace t, int n) {
+        long sum = 0;
+        for (int i = 0; i < n; i++) {
+            Span s = t.span(LOAD).set(BYTES, i);
+            long d = 1000 * (1 + i % 7);
+            clock.add(d);
+            sum += d;
+            s.close();
         }
+        t.close();
+        return sum;
+    }
+
+    /** The chunks of a directory, by identity. */
+    private static Set<Object> identities(Object[] directory) {
+        Set<Object> s = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Object c : directory) if (c != null) s.add(c);
+        return s;
     }
 
     // ---- misuse, strict -------------------------------------------------------------------------------
