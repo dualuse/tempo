@@ -421,13 +421,9 @@ in.release();                                        // does nothing inside a re
 - **Blocks nest.** A block inside a block is a scope of its own; the outer block's totals and
   listeners include the inner one's.
 
-A block that opens inside a task the request folded past its budget unfolds that task: the task
-becomes the drawn handoff record of its submit, with its queue wait and thread, so the block's
-report is complete and the request's tree shows where it ran. A trace unfolds at most
-`max(8, budget / 8)` tasks, so the overrun of its budget stays bounded however many folded tasks
-open blocks. Past that the task stays folded and the block's row hangs from the span the task was
-submitted from: the block's own report is still complete, and the request's tree only leaves out
-the task between them.
+A block that opens inside a task the request folded past its budget hangs from the span the task
+was submitted from: the block's own report is complete, and the request's tree leaves out the task
+between them, whose time still counts in its summary row.
 
 A block keeps its undrawn steps and tasks, folded spans and `add`s in aggregate entries of its
 own, so each call of a block adds entries to its lane's table. A thread keeps a table of up to

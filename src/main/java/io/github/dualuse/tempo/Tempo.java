@@ -685,7 +685,6 @@ public final class Tempo {
         private static final AtomicLong IDS = new AtomicLong();
         private static final VarHandle LANES = Handles.field(Context.class, "lanes", Lane.class),
                 DROPPED = Handles.field(Context.class, "dropped", int.class),
-                UNFOLDS = Handles.field(Context.class, "unfolds", int.class),
                 UNATTRIBUTED = Handles.field(Context.class, "unattributed", int.class);
 
         static final Context NONE = new Context(-1, false); // below SPAN and never seen: a tick through NOOP or a pooled handle takes Span.unrecorded
@@ -695,8 +694,6 @@ public final class Tempo {
         final long id, epoch, wall; // wall: epoch milliseconds at the start
         final LongSupplier clock, cpuClock;
         final int maxLanes;
-        final int unfoldCap;            // folded tasks a block may unfold, past the budget (Lane#unfold)
-        @SuppressWarnings("unused") private volatile int unfolds; // via UNFOLDS
         private volatile int unattributed; // occurrences of blocks kept in an enclosing scope's entry (Lane#aggregate)
         final AtomicInteger misuses = new AtomicInteger();
         // The level and whether a step, tick or task was seen, in one word of each scope (Trace#mode), so a
@@ -727,7 +724,7 @@ public final class Tempo {
             // or Tempo.NOOP would be built while Context.NONE is still null.
             clock = System::nanoTime;
             cpuClock = null;
-            maxLanes = unfoldCap = 0;
+            maxLanes = 0;
             this.listening = listening;
             root = new Trace(this, level);
         }
@@ -748,7 +745,6 @@ public final class Tempo {
             clock = o.clock;
             cpuClock = o.cpuClock;
             maxLanes = o.lanes;
-            unfoldCap = Math.max(8, o.budget / 8);
             listening = Name.anySink;
             root = new Trace(this, o);
         }
@@ -812,15 +808,6 @@ public final class Tempo {
         boolean full() {
             Lane head = lanes;
             return head != null && head.id + 1 >= maxLanes;
-        }
-
-        /** Takes one of the {@link #unfoldCap} unfolds of the trace; false once they are spent. */
-        boolean unfold() {
-            int n;
-            do {
-                if ((n = unfolds) >= unfoldCap) return false;
-            } while (!UNFOLDS.compareAndSet(this, n, n + 1));
-            return true;
         }
 
         /** Adds a lane to the registry; null when the trace has its maximum of lanes. */
@@ -948,19 +935,14 @@ public final class Tempo {
          * as the block, not the trace: on the block's own lane it reads the rows, events and aggregates from
          * its open to its end, and further lanes only where a task of the block began or was cancelled (on
          * its own lane after it ended too), whole. It allocates one bit per row read and one {@link Total}.
-         * A block that is a frame has no rows: its aggregates, on every lane. A read racing {@link
-         * #release()} is thrown away, as in {@link #total(int)}.
+         * A read racing {@link #release()} is thrown away, as in {@link #total(int)}.
          */
         Total total(int id, Trace block) {
             if (released) return Total.EMPTY;
             long[] sum = {0, 0, Long.MAX_VALUE, 0, 0, 0}; // count, sum, min, max, waitSum, waitMax
             try {
-                if (block.row == Lane.FRAME) {
-                    for (Lane l = lanes; l != null; l = l.next) if (!l.retired()) aggregates(l, 0, -1, id, block, sum);
-                } else {
-                    Reach in = Reach.of(block);
-                    if (in != null) in.sum(id, sum);
-                }
+                Reach in = Reach.of(block);
+                if (in != null) in.sum(id, sum);
             } catch (RuntimeException e) {
                 VarHandle.acquireFence();
                 if (released) return Total.EMPTY;
@@ -972,13 +954,12 @@ public final class Tempo {
 
         /**
          * Adds to {@code sum} the aggregate entries of {@code id} of lane {@code l} from {@code from} up to {@code
-         * to} (-1: all published) whose scope is {@code block} or in it, read as {@link #total(int)} reads them.
+         * to} whose scope is {@code block} or in it, read as {@link #total(int)} reads them.
          */
         static void aggregates(Lane l, int from, int to, int id, Trace block, long[] sum) {
             Aggs a = (Aggs) Lane.AGGS.getAcquire(l);
             if (a == null) return;
-            int rows = (int) (l.committed() >>> 32), n = a.size();
-            if (to >= 0) n = Math.min(n, to);
+            int rows = (int) (l.committed() >>> 32), n = Math.min(a.size(), to);
             for (int e = from; e < n; e++) {
                 if (!Aggs.counts(a.keys, a.cells, e, id, rows) || !Trace.within(a.scopes[e], block)) continue;
                 int b = e * Aggs.CELLS, kind = a.keys[e * Aggs.KEY + Aggs.KIND];
@@ -1000,8 +981,8 @@ public final class Tempo {
          * rows linked into it ({@code laneId << 32 | row}, -1 for none), and the rows without a link whose
          * parent is in it. A link decides first, so a task belongs with everything in it to where it was
          * submitted, wherever it ran: a task's run or cancel links to its record at the submit, a span of an
-         * undrawn task or of a task begun inline in another scope to the span it was submitted from, an
-         * unfolded task to that span. Iterated until nothing changes, as a link may point to a lane of any id.
+         * undrawn task or of a task begun inline in another scope, and a block opened in a folded task, to
+         * the span the task was submitted from. Iterated until nothing changes, as a link may point to a lane of any id.
          * By lane id, empty for a lane not read or a root that is not a row.
          */
         static boolean[][] subtree(int rootLane, int rootRow, int[] rows, int[][] parent, long[][] link) {
@@ -1067,7 +1048,7 @@ public final class Tempo {
     }
 
     /**
-     * The rows of a drawn block's subtree, read for its totals ({@link Context#total(int, Trace)}) on the lanes
+     * The rows of a block's subtree, read for its totals ({@link Context#total(int, Trace)}) on the lanes
      * they can be on: its own lane from its row to where it ended (to the commit while it is open, or once a
      * task of it ran there after it ended), and each lane where a task of it began or was cancelled, whole
      * ({@link Trace#lanesRan}). A row is in it as {@link Context#subtree} decides: by its link if it has
@@ -1094,7 +1075,7 @@ public final class Tempo {
             in = new long[lanes][];
         }
 
-        /** The subtree of drawn block {@code block}, its rows decided; null if its row is not published yet. */
+        /** The subtree of block {@code block}, its rows decided; null if its row is not published yet. */
         static Reach of(Trace block) {
             Lane own = block.lane;
             Context ctx = own.ctx;
@@ -1740,13 +1721,13 @@ public final class Tempo {
         }
 
         /**
-         * Tells every drawn block opened at depth {@code d} or above, which has just ended, where its rows,
+         * Tells every block opened at depth {@code d} or above, which has just ended, where its rows,
          * events and aggregates on this lane end ({@link Trace#closed}); before {@link #leaveScopes}.
          */
         private void closeBlocks(int d) {
             for (int at = scopeAt; at >= d; at = outerAt[at]) {
                 Span h = handles[at];
-                if (h instanceof Trace && ((Trace) h).up != null && h.row != FRAME) ((Trace) h).closed(rowCount, eventCount, aggregates());
+                if (h instanceof Trace && ((Trace) h).up != null) ((Trace) h).closed(rowCount, eventCount, aggregates());
             }
         }
 
@@ -1757,7 +1738,7 @@ public final class Tempo {
          */
         private void ran(Trace sc) {
             for (Trace s = sc; s.up != null; s = s.up) {
-                if (s.row == FRAME || s.lane == this && s.depth < depth && handles[s.depth] == s) continue;
+                if (s.lane == this && s.depth < depth && handles[s.depth] == s) continue;
                 s.ran(id);
             }
         }
@@ -1979,7 +1960,7 @@ public final class Tempo {
             }
             boolean foreign = sc != scope;
             if (foreign) enterScope(sc, d);
-            Span s = openFrame(Name.byId(id), e, wait, now, null);
+            Span s = openFrame(Name.byId(id), e, wait, now);
             s.folded = true;
             int anchor = t.keys[target * Aggs.KEY + Aggs.ANCHOR];
             if (foreign && !root && anchor >= 0) cross(d, h.lane, anchor); // inline in another scope: under its submit
@@ -2019,7 +2000,7 @@ public final class Tempo {
             if (root && sc.measuresCpu()) sampleCpu(0);
             boolean foreign = sc != scope;
             if (foreign) enterScope(sc, d);
-            Span s = openFrame(h.name, e, wait, now, null);
+            Span s = openFrame(h.name, e, wait, now);
             s.hidden = true;
             int r = h.row();
             if (r >= 0 && (root || foreign)) cross(d, h.lane, r);
@@ -2132,10 +2113,8 @@ public final class Tempo {
         /**
          * A nested trace, a self-contained block: a span at the top of this lane, with {@code t} as its handle,
          * which renders its subtree, and {@code t} the lane's scope until it closes. In a folded task, which
-         * has no row to hang it from, the task is unfolded first ({@link #unfold}); once the trace's unfolds
-         * are spent the task stays folded and the block's row hangs, linked, from the span the task was
-         * submitted from (a lane root if it has none), so the block's own report is still complete. At the
-         * row cap the block is a frame.
+         * has no row to hang it from, the block's row hangs, linked, from the span the task was submitted
+         * from (a lane root if it has none), so the block's own report is complete; the task stays folded.
          * Its CPU time is measured from its start when its scope measures CPU. Null at a cap.
          */
         Span nest(Trace t, Name n, int flags) {
@@ -2144,17 +2123,8 @@ public final class Tempo {
                 dropped++;
                 return null;
             }
-            boolean hang = rowAt[d - 1] == NO_ROW && !unfold() && rowCount < MAX_ROWS; // a row, the task still folded
-            long under = hang ? submitter() : -1;
-            boolean frame = rowAt[d - 1] == NO_ROW && !hang;
-            if (frame) t.row = FRAME; // before it is a scope: its entries hash by it (Aggs#scopeKey)
+            long under = rowAt[d - 1] == NO_ROW ? submitter() : -1;
             enterScope(t, d);
-            if (frame) {
-                Span h = openFrame(n, entry(n, Aggs.SPANS), 0, 0, t);
-                if (t.measuresCpu()) sampleCpu(d);
-                h.time = ctx.now();
-                return h;
-            }
             t.opened(eventCount, aggregates());
             Span h = stack(n, flags, t);
             if (h == NOOP) {
@@ -2165,35 +2135,6 @@ public final class Tempo {
             if (t.measuresCpu()) sampleCpu(d);
             start(h);
             return h;
-        }
-
-        /**
-         * The folded task at the root of this lane, which has no row, becomes a drawn task: a row past the
-         * budget, with its start, queue wait, flags and CPU time so far, linked to the span it was submitted
-         * from, so a block opening in it has a row to hang from and the trace shows where it ran. Its
-         * occurrence leaves its aggregate, which keeps it as begun. The folded spans open above it stay
-         * folded; what opens from now on hangs from its row. A trace unfolds at most {@link
-         * Context#unfoldCap} tasks, {@code max(8, budget / 8)}, so the overrun stays bounded however many
-         * folded tasks open blocks; past that, and at the row cap, the task stays folded. Returns whether
-         * it was unfolded.
-         */
-        private boolean unfold() {
-            Span h = handles[0];
-            if (!foldedRoot(h) || rowCount == MAX_ROWS || !ctx.unfold()) return false;
-            int r = row(h.frame, TASK | h.flags, NO_ROW);
-            if (r < 0) return false;
-            Rows c = rows[r >>> CHUNK_BITS];
-            c.start[r & MASK] = h.time;
-            DUR.setOpaque(c.dur, r & MASK, OPEN);
-            long under = submitter(); // before h.agg goes
-            if (under >= 0) append(r, XPARENT, under);
-            append(r, QWAIT, h.wait);
-            h.row = r;
-            h.agg = -1;
-            h.folded = false;
-            for (int x = 0; x < depth && rowAt[x] == NO_ROW; x++) rowAt[x] = r;
-            publish();
-            return true;
         }
 
         /**
@@ -2233,7 +2174,7 @@ public final class Tempo {
         /** A frame of the free lane: no row and no aggregate, timed for its name's global listeners. */
         Span freeFrame(Name n) {
             if (depth == MAX_DEPTH) return NOOP;
-            Span h = openFrame(n, -1, 0, 0, null);
+            Span h = openFrame(n, -1, 0, 0);
             h.time = ctx.now(); // read last: the bookkeeping is not timed
             return h;
         }
@@ -2248,7 +2189,7 @@ public final class Tempo {
                 dropped++;
                 return NOOP;
             }
-            Span h = openFrame(n, aggregate(-1, 0, -1, n.id, Aggs.HIDDEN), 0, 0, null);
+            Span h = openFrame(n, aggregate(-1, 0, -1, n.id, Aggs.HIDDEN), 0, 0);
             h.hidden = true;
             h.time = ctx.now(); // read last: the bookkeeping is not timed
             return h;
@@ -2296,24 +2237,24 @@ public final class Tempo {
                 dropped++;
                 return NOOP;
             }
-            Span h = openFrame(n, entry(n, Aggs.SPANS), 0, 0, null);
+            Span h = openFrame(n, entry(n, Aggs.SPANS), 0, 0);
             h.time = ctx.now(); // read last: the bookkeeping is not timed
             return h;
         }
 
         /**
-         * Pushes frame {@code n} into aggregate {@code agg} (-1: none) with handle {@code t}, or the depth's
-         * frame handle if null; it started at {@code now}, after a queue wait of {@code wait}.
+         * Pushes frame {@code n} into aggregate {@code agg} (-1: none) with the depth's frame handle; it
+         * started at {@code now}, after a queue wait of {@code wait}.
          */
-        private Span openFrame(Name n, int agg, long wait, long now, Trace t) {
+        private Span openFrame(Name n, int agg, long wait, long now) {
             int d = depth;
             int p = rowAt[d] = d == 0 ? NO_ROW : rowAt[d - 1]; // NO_ROW: a folded task's root, no row below
             if (p == CROSS) cross(d, crossLane[d - 1], crossRow[d - 1]);
             depth = d + 1;
             timed &= ~(1L << d);
-            Span h = t != null ? t : frameHandle(d);
+            Span h = frameHandle(d);
             handles[d] = h;
-            if (t == null) h.scope = scope;
+            h.scope = scope;
             h.row = FRAME;
             h.frame = n;
             h.agg = agg;
@@ -2532,7 +2473,7 @@ public final class Tempo {
             publish();
             if (ctx.listening) fire(d, top); // before exitRoot, which may return the rows to the pool
             Span h = handles[d];
-            if (h instanceof Trace && ((Trace) h).printer != null && h.row != FRAME) {
+            if (h instanceof Trace && ((Trace) h).printer != null) {
                 Throwable t = print(((Trace) h).printer, h.row, ((Trace) h).labelsFrom());
                 if (t != null && ((Trace) h).strict && thrown == null) thrown = t;
             }
@@ -3429,11 +3370,10 @@ public final class Tempo {
 
         /**
          * A stable number for a scope: the row of its span, unique in its lane and set before it is a scope
-         * anywhere (the trace's root is row 0); a block that is a frame, which has no row, its identity hash.
+         * anywhere (the trace's root is row 0).
          */
         static int scopeKey(Trace s) {
-            int r = s.row;
-            return r != Lane.FRAME ? r : System.identityHashCode(s);
+            return s.row;
         }
 
         /** Tests: the index slots a find of the key probes, the one that answers included. */
@@ -3473,7 +3413,6 @@ public final class Tempo {
         final long[] waitingSince;  // by TASKS entry: the earliest submit of a task not begun nor cancelled; null if none
         int[] bodyLane, bodyRow;    // by handoff row: the task row linked to it, or -1
         boolean[] hidden;           // not in its parent's child list: a task drawn at its handoff, or a lost handoff
-        boolean[] unfolded;         // a task row linked to the span it was submitted from (Lane#unfold): drawn as a handoff
         boolean[] aggIn;            // of a block's snapshot: the aggregate entries in the block's scope or one nested in it
         // Child lists over the nodes: rows, a virtual parent of the lane roots, aggregates. Entries are nodes
         // of any lane, numbered across the snapshot from each lane's base (Snapshot#nodeOf), -1 for none: a
@@ -3642,18 +3581,10 @@ public final class Tempo {
             }
         }
 
-        /**
-         * Start of a row (of an inline handoff, its task's; of an unfolded task, its submit), or the first start
-         * of an aggregate node.
-         */
+        /** Start of a row (of an inline handoff, its task's), or the first start of an aggregate node. */
         long startOf(int x) {
             if (x >= rows) return aggCell[(x - rows - 1) * Aggs.CELLS + Aggs.FIRST];
-            return unfolded(x) ? start[x] - wait[x] : start[inline(x) ? x + 1 : x];
-        }
-
-        /** Whether row {@code r} is a task unfolded for a block, drawn as the handoff record of its submit. */
-        boolean unfolded(int r) {
-            return unfolded != null && r < rows && unfolded[r];
+            return start[inline(x) ? x + 1 : x];
         }
 
         /**
@@ -3887,12 +3818,7 @@ public final class Tempo {
                     s.hide(r);
                     Shape t = shape(x);
                     int h = (int) x;
-                    if (t != null && h < t.rows && (t.flags[h] & HANDOFF) != 0) {
-                        t.link(h, s.lane, r);
-                    } else if ((s.flags[r] & TASK) != 0 && s.wait != null) { // unfolded (Lane#unfold): a handoff from that span
-                        if (s.unfolded == null) s.unfolded = new boolean[s.rows];
-                        s.unfolded[r] = true;
-                    }
+                    if (t != null && h < t.rows && (t.flags[h] & HANDOFF) != 0) t.link(h, s.lane, r);
                 }
             }
             // The tasks of folded handoffs, kept where they ran or were cancelled, join their TASKS entry.
@@ -3915,7 +3841,7 @@ public final class Tempo {
                 s.settle(now);
                 s.tree();
             }
-            // A span opened in an undrawn task on another thread, or a folded task unfolded for a block (Lane#unfold),
+            // A span opened in an undrawn task on another thread, or a block opened in a folded task (Lane#nest),
             // joins the children of the span the task was submitted from; left out while that span is not visible.
             for (Shape s : shapes) {
                 if (s == null || s.link == null) continue;
@@ -4087,21 +4013,21 @@ public final class Tempo {
                 return;
             }
             int flags = s.flags[r];
-            boolean handoff = (flags & HANDOFF) != 0, begun = handoff && s.begun(r), unfolded = s.unfolded(r);
+            boolean handoff = (flags & HANDOFF) != 0, begun = handoff && s.begun(r);
             Shape b = begun ? shapes[s.bodyLane[r]] : s;
             int br = begun ? s.bodyRow[r] : r;
-            long dur = b.dur[br], waited = unfolded ? s.wait[r] : 0; // an unfolded task: the record of its submit
+            long dur = b.dur[br];
             v.shape = b;
             v.live = b.live;
             v.name = Name.byId(b.name[br]);
-            v.start = s.start[r] - waited;
+            v.start = s.start[r];
             v.open = dur == Lane.OPEN;
             v.duration = Lane.duration(dur, b.start[br], now);
             v.flags = begun ? flags | b.flags[br] : flags;
-            v.handoff = handoff || unfolded;
-            v.begun = begun || unfolded;
+            v.handoff = handoff;
+            v.begun = begun;
             v.inline = begun && s.inline(r);
-            v.wait = v.waitMax = begun ? (b.wait == null ? 0 : b.wait[br]) : unfolded ? waited : handoff ? Math.max(0, now - v.start) : 0;
+            v.wait = v.waitMax = begun ? (b.wait == null ? 0 : b.wait[br]) : handoff ? Math.max(0, now - v.start) : 0;
             v.cpu = b.cpu == null || handoff && !begun ? -1 : b.cpu[br];
             v.label = b.label == null ? null : b.label[br];
             v.attrFrom = b.from[br];
@@ -5644,23 +5570,23 @@ public final class Tempo {
             return t == null ? null : t.copy();
         }
 
-        // A drawn block's place on its lane, for its totals (Context#total(int, Trace)), kept in three fields of
-        // its handle that only a frame uses (a block that is a frame has no rows): `time`, written as it opens,
+        // A block's place on its lane, for its totals (Context#total(int, Trace)), kept in three fields of its
+        // handle that only a frame uses (a block always has a row): `time`, written as it opens,
         // the lane's events and aggregates before it; `wait`, written as it ends, the lane's rows + 1, events
         // and aggregates then (0 while open); `flags`, the lanes besides its own open span where a task of it,
         // or of a block in it, began or was cancelled, by bit: the lane's id, 31 for any id from 31 on.
 
-        /** Lane, as a drawn block opens: what its lane had of events and aggregates before it. */
+        /** Lane, as a block opens: what its lane had of events and aggregates before it. */
         void opened(int events, int aggs) {
             time = (long) aggs << 32 | events;
         }
 
-        /** Lane, as a drawn block ends: what its lane has of rows, events and aggregates now. */
+        /** Lane, as a block ends: what its lane has of rows, events and aggregates now. */
         void closed(int rows, int events, int aggs) {
             CLOSED.setRelease(this, (long) aggs << 42 | (long) events << 21 | rows + 1);
         }
 
-        /** Any thread: a task of this drawn block began or was cancelled on lane {@code laneId}. */
+        /** Any thread: a task of this block began or was cancelled on lane {@code laneId}. */
         void ran(int laneId) {
             int bit = 1 << Math.min(laneId, 31);
             if (((int) RAN.getOpaque(this) & bit) == 0) RAN.getAndBitwiseOr(this, bit);
@@ -5777,7 +5703,7 @@ public final class Tempo {
             } else if (cpuOn) {
                 long cpu = ctx.cpuNow(); // the first read of a JVM sets the clock up, on this thread
                 Lane l = lane;
-                if (Thread.currentThread() == owner && depth < l.depth && l.handles[depth] == this && row != Lane.FRAME
+                if (Thread.currentThread() == owner && depth < l.depth && l.handles[depth] == this
                         && (l.cpuMask >>> depth & 1) == 0) l.startCpu(depth, cpu);
             }
             return this;
@@ -5930,7 +5856,7 @@ public final class Tempo {
          * start, its totals and its output settings. Empty after release.
          */
         public Snapshot snapshot() {
-            if (lane == null || row == Lane.FRAME) return Snapshot.EMPTY;
+            if (lane == null) return Snapshot.EMPTY;
             return Snapshot.of(ctx, lane.id, row, up != null ? this : null);
         }
 
@@ -5970,7 +5896,7 @@ public final class Tempo {
         }
 
         private Tops tops() {
-            return lane == null || row == Lane.FRAME ? Tops.EMPTY : lane.tops(row, labelsFrom());
+            return lane == null ? Tops.EMPTY : lane.tops(row, labelsFrom());
         }
 
         /** The first event of its lane that can label one of its phases: {@link #eventsBefore} of a block, 0 for a trace's root. */
@@ -5993,7 +5919,7 @@ public final class Tempo {
                 Consumer<String> p = label == null ? out : line -> out.accept(label + ": " + line);
                 if (depth < lane.depth && lane.handles[depth] == this) {
                     printer = p;
-                } else if (row != Lane.FRAME) {
+                } else {
                     Throwable t = lane.print(p, row, labelsFrom());
                     if (t != null && strict) throw Context.listenerThrew(t);
                 }
