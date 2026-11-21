@@ -3,10 +3,9 @@
 Tempo is a small phase-profiling library for Java. It records where the time of one request
 or job goes (nested spans, the phases of a span, work handed to thread pools with its queue
 wait) cheaply enough to stay switched on in production. It renders the result as response
-headers, as JSON, or as a link that opens the trace in a web viewer.
+headers or as a link that opens the trace in a web viewer.
 
-- **One source file**, `Tempo.java`, Java 11 or newer, no runtime dependencies. An optional
-  second file, `TempoJackson.java`, serializes traces with Jackson.
+- **One source file**, `Tempo.java`, Java 11 or newer, no runtime dependencies.
 - **No allocation while recording.** Spans go into per-thread primitive buffers, and their
   handles are pooled per thread. A recorded span costs about 37 ns (two clock reads), a tick
   the trace does not record about a branch, and a task allocates one object: itself. See
@@ -519,32 +518,6 @@ without any change. The viewer is there once the fork turns on Pages (Settings โ
 Source: GitHub Actions) and pushes to `master` or runs the `Pages` workflow by hand. At run time,
 `-Dtempo.linkBase=URL` sets the base for a JVM, `Options.linkBase(url)` for one trace and
 `toLink(base)` for one link, for instance a self-hosted copy of `site/index.html`.
-
-## JSON in a response body
-
-`writeJson(appendable)` writes the JSON form of [FORMAT.md ยง8](FORMAT.md#8-json-form): what
-the whole `Tempo-Timing` value decodes to, with no size limit, as one line. A response
-object holds a `Snapshot`, taken while the response is built, never the `Trace`, which may be
-released before the body is serialized.
-
-```java
-StringBuilder body = new StringBuilder();
-t.snapshot().writeJson(body);       // {"v":1,"unit":"us",...,"threads":["main","cpu-1"],"spans":[...]}
-```
-
-With Jackson (2.x, `compileOnly` here, so bring your own), add `TempoJackson.java` and
-register its module, or annotate the field. It writes the same structure through
-`JsonGenerator`, so CBOR, Smile and MessagePack work too:
-
-```java
-class SearchResponse { public List<Hit> hits; public Tempo.Snapshot tempo; }
-
-response.tempo = t.snapshot();
-new ObjectMapper().registerModule(TempoJackson.module()).writeValueAsString(response);
-// or: @JsonSerialize(using = TempoJackson.SnapshotSerializer.class) public Tempo.Snapshot tempo;
-```
-
-Both viewers read a tempo object anywhere in a JSON document, such as a whole response body.
 
 ## Command-line viewer: `tools/tempo`
 

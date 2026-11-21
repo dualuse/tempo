@@ -18,8 +18,7 @@ node tests/test_parser.mjs && node tests/test_analysis.mjs && node tests/check_s
 node tests/check_site_headless.mjs   # Tempo Timeline in headless Chrome: samples, themes, phone and desktop
 ```
 
-- **One file.** The library is `Tempo.java`, plus the optional `TempoJackson.java`. It targets
-  Java 11 and has no runtime dependencies.
+- **One file.** The library is `Tempo.java`. It targets Java 11 and has no runtime dependencies.
 - **Four cost promises.** They are gates, not goals, and `./gradlew jmhGate` (`CostGate.java`)
   checks each one; see [BENCHMARKS.md](BENCHMARKS.md).
   1. A recorded span allocates 0 B once warm: its handle comes from the thread's pool. So do
@@ -51,8 +50,8 @@ node tests/check_site_headless.mjs   # Tempo Timeline in headless Chrome: sample
 - **Misuse heals.** Outside strict mode the library never throws into the caller: misuse is
   healed and counted. In strict mode (`Options.strict`) every misuse is an `AssertionError`.
 - **The format is a contract.** [FORMAT.md](FORMAT.md) is normative. A change to the wire or
-  JSON form changes FORMAT.md, the vectors in `testdata/`, `tools/tempo_ref.py`, the Java
-  encoder and both viewers in one pull request.
+  JSON form changes FORMAT.md, the vectors in `testdata/`, `tools/tempo_ref.py` and both
+  viewers in one pull request, and a change to the wire form the Java encoder too.
 - **Demos are checked.** Each demo in `src/demo` checks what it claims about its own trace, and
   `./gradlew demos` (part of `check`) runs them all. A change to the API or its behaviour updates
   the demos that show it; see [src/demo/README.md](src/demo/README.md).

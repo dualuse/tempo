@@ -165,22 +165,16 @@ class GoldenTest {
         }
 
         /**
-         * {@link Trace#toHeader()} on thread 0 at {@code us}; the trace's {@link Trace#toLink(String)} decodes
-         * to the same value, and its JSON form (see {@link JsonTest#check}) is what the whole value decodes
-         * to: the vector's JSON when the value is the vector's and no ladder step or fallback.
+         * {@link Trace#toHeader()} on thread 0 at {@code us}; the trace's {@link Trace#toLink(String)} and its
+         * snapshot render the same value.
          */
         String render(long us, Trace t) {
             Object[] r = on(0, us, () -> new Object[] {t.toHeader(), t.toLink(Tempo.Link.DEFAULT_LINK_BASE), t.snapshot()});
             String header = (String) r[0];
             try {
                 assertEquals(header, LinkTest.unpack((String) r[1], Tempo.Link.DEFAULT_LINK_BASE));
-                Tempo.Snapshot snap = (Tempo.Snapshot) r[2];
-                assertEquals(header, snap.toHeader());
-                String json = JsonTest.check(snap);
-                if (vector != null && header.equals(golden(vector)) && header.equals(snap.toHeader(Integer.MAX_VALUE))) {
-                    assertTrue(Json.same(Json.parse(read("golden/" + vector + ".json")), Json.parse(json)), vector + ": " + json);
-                }
-            } catch (java.util.zip.DataFormatException | IOException e) {
+                assertEquals(header, ((Tempo.Snapshot) r[2]).toHeader());
+            } catch (java.util.zip.DataFormatException e) {
                 throw new AssertionError(String.valueOf(r[1]), e);
             }
             return header;

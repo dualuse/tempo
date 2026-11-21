@@ -10,8 +10,6 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * {@code PUT /upload} of a video-like stream of 120 frames, processed by a staged pipeline: the request
@@ -24,8 +22,8 @@ import java.util.regex.Pattern;
  * worker begins it with {@code tryBegin()}, which ends the queue wait and joins the request's trace, so
  * each worker records one lane. It also shows per-frame steps that run past the trace's budget and fold
  * into one aggregate per stage lane, end of stream with poison pills, a summary for the response body
- * built from {@code t.total(name)} (count, sum, mean and slowest), a size-limited header next to the
- * full trace as JSON in the body, and backpressure as {@code waiting()} steps that show where the
+ * built from {@code t.total(name)} (count, sum, mean and slowest), a header kept to its byte limit by
+ * folding, and backpressure as {@code waiting()} steps that show where the
  * pipeline is throttled. The header's aggregates carry count, sum, min and max. It builds on {@code
  * WorkerPool} and {@code MetricsAndTotals}.
  *
@@ -65,7 +63,7 @@ public final class IngestPipeline {
 
     /**
      * Steps drawn one by one; the rest fold. 120 frames make over 480 of them, so the budget
-     * keeps the trace, and its JSON, bounded however long the stream is. It still records more than a
+     * keeps the trace bounded however long the stream is. It still records more than a
      * header of {@link #HEADER_BYTES} can hold, so the header folds further.
      */
     static final int BUDGET = 320, HEADER_BYTES = 3_000;
@@ -226,25 +224,24 @@ public final class IngestPipeline {
         Demo.say(String.format(Locale.ROOT, "flush     %d batches, %s ms; backpressure: %d blocked puts, %s ms",
                 flushes.count(), ms(flushes.sum()), pressure.count(), ms(pressure.sum())));
 
-        // A response holds a snapshot, never the trace. The header keeps to its byte limit; the body has none.
-        Tempo.Snapshot snap = t.snapshot();
-        body.append("\"tempo\":");
-        snap.writeJson(body);
+        body.setLength(body.length() - 1); // the last comma
         body.append('}');
+
+        // A response holds a snapshot, never the trace. The header keeps to its byte limit.
+        Tempo.Snapshot snap = t.snapshot();
         String header = snap.toHeader();
 
         int headerBytes = Demo.bytes(header);
-        int headerSpans = Integer.parseInt(Demo.field(header, "e"), 36);
-        int jsonSpans = Demo.countOf(body.toString(), "{\"id\":"); // one per span
+        int headerSpans = Integer.parseInt(Demo.field(header, "e"), 36), recorded = Demo.count(t, v -> true);
         Demo.say("describe is the slowest stage: the queues in front of it stay full, and every full put waits");
         Demo.say("  (backpressure, flag w) on the decode threads and on main, the request thread.");
-        Demo.say(String.format(Locale.ROOT, "Tempo-Timing: %d spans in %d bytes, folded per stage; the body: %d spans in %d bytes of JSON.",
-                headerSpans, headerBytes, jsonSpans, body.length()));
+        Demo.say(String.format(Locale.ROOT, "Tempo-Timing: %d of the %d spans recorded in %d bytes, folded per stage.",
+                headerSpans, recorded, headerBytes));
         Demo.respond(snap.toRuntime(3), snap.toServerTiming(), header, snap.toLink());
         Demo.body(body);
 
-        check(t, body.toString(), header, headerBytes, headerSpans, jsonSpans);
-        t.release(); // the snapshot stays readable, for a body serialized later
+        check(t, header, headerBytes, headerSpans, recorded);
+        t.release(); // the snapshot stays readable
     }
 
     /**
@@ -312,7 +309,7 @@ public final class IngestPipeline {
 
     // ------------------------------------------------------------------ the claims
 
-    static void check(Tempo.Trace t, String body, String header, int headerBytes, int headerSpans, int jsonSpans) {
+    static void check(Tempo.Trace t, String header, int headerBytes, int headerSpans, int recorded) {
         for (Tempo.Name n : new Tempo.Name[] {DECODE, DESCRIBE, STORE}) {
             Tempo.Total a = t.total(n);
             Demo.check(a.count() == FRAME_COUNT, n + ": total(" + n + ") counts every frame");
@@ -347,10 +344,9 @@ public final class IngestPipeline {
 
         Demo.check(headerBytes <= HEADER_BYTES, "the header keeps to its byte limit");
         Demo.check(header.matches(".*;S=.*\\+.*"), "the header carries aggregates");
-        Demo.check(jsonSpans > headerSpans && jsonSpans == Demo.count(t, v -> true),
-                "the JSON body holds every recorded span, more than the header");
-        Matcher folded = Pattern.compile("\"folded\":(\\d+)").matcher(body);
-        Demo.check(folded.find() && Long.parseLong(folded.group(1)) > 0, "the JSON counts the spans folded for want of budget");
+        Demo.check(headerSpans < recorded, "the trace records more spans than the header holds: the header folds further");
+        String x = Demo.field(header, "x");
+        Demo.check(x != null && Long.parseLong(x.substring(0, x.indexOf('.')), 36) > 0, "the header counts the spans it folded (x=)");
     }
 
     // ------------------------------------------------------------------ small helpers

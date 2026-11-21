@@ -3,7 +3,6 @@ package io.github.dualuse.tempo.demo.complex;
 import io.github.dualuse.tempo.Tempo;
 import io.github.dualuse.tempo.demo.Demo;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -33,13 +32,13 @@ import java.util.concurrent.TimeoutException;
  * the I/O thread, and items that had not started by the deadline ({@code Task.cancel()}): an I/O thread
  * that takes one too late drops it, and at the deadline the request thread cancels the rest. Both cancel
  * the same task, and only one of them wins, so the two never both handle an item. Each item is a {@code
- * Tempo.callable} task, which is also the item's {@code Future}. The body carries the per-item results
- * and the whole trace as JSON. It builds on {@code WorkerPool} (tasks, rejection, cancel) and {@code
+ * Tempo.callable} task, which is also the item's {@code Future}. The body carries the per-item results.
+ * It builds on {@code WorkerPool} (tasks, rejection, cancel) and {@code
  * AttributesAndFailures} (failures).
  *
  * <pre>
  * ./gradlew -q demo -Pdemo=BatchUpload                  the story, the response and its body
- * ./gradlew -q demo -Pdemo=BatchUpload | tools/tempo    lanes: main, io-1..4, cpu-1..2 (read from the body)
+ * ./gradlew -q demo -Pdemo=BatchUpload | tools/tempo    lanes: main, io-1..4, cpu-1..2
  * ./gradlew -q demo -Pdemo=BatchUpload | tools/tempo --tree
  * </pre>
  *
@@ -140,13 +139,13 @@ public final class BatchUpload {
                 + " ms: cancelled (^c), no thread ever ran them.");
 
         Tempo.Snapshot snap = t.snapshot();
-        String body = body(items, snap);
-        Demo.say("the body, " + body.length() + " bytes, follows the headers: the item results and every span of the trace.");
+        String body = body(items);
+        Demo.say("the body, " + body.length() + " bytes, follows the headers: the item results.");
         Demo.respond(snap.toRuntime(3), snap.toServerTiming(), snap.toHeader(), snap.toLink());
         Demo.body(body);
 
         check(t, items, body, cpu, io);
-        t.release(); // the snapshot stays readable, for a body serialized later
+        t.release(); // the snapshot stays readable
     }
 
     /** One item of the batch, as the request thread tracks it. */
@@ -252,8 +251,8 @@ public final class BatchUpload {
 
     // ------------------------------------------------------------------ the response body
 
-    /** {"items":[...],"tempo":{...}}: per-item results, then the whole trace, not size-limited like the header. */
-    static String body(List<Item> items, Tempo.Snapshot snap) throws IOException {
+    /** {"items":[...]}: the per-item results. */
+    static String body(List<Item> items) {
         StringBuilder b = new StringBuilder("{\"items\":[");
         for (Item it : items) {
             b.append(it.index == 0 ? "" : ",").append("{\"index\":").append(it.index).append(",\"status\":\"")
@@ -262,9 +261,7 @@ public final class BatchUpload {
             else b.append(",\"error\":\"").append(it.error).append('"');
             b.append('}');
         }
-        b.append("],\"tempo\":");
-        snap.writeJson(b);
-        return b.append('}').toString();
+        return b.append("]}").toString();
     }
 
     // ------------------------------------------------------------------ what the demo claims
@@ -326,9 +323,7 @@ public final class BatchUpload {
         }
         Demo.check(chains >= 1, "tasks ran on cpu-* inside items on io-* inside the request on " + main);
 
-        // the body: unlike the header, it has no byte limit
         Demo.check(Demo.countOf(body, "\"status\":") == ITEMS, "the body reports every item's status");
-        Demo.check(Demo.countOf(body, "{\"id\":") == Demo.count(t, v -> true), "the body holds every span of the trace");
 
         Demo.check(io.isTerminated() && cpu.isTerminated(), "both pools shut down cleanly");
     }

@@ -70,9 +70,7 @@ import java.util.TreeMap;
  * snapshotToHeader}) to its one output String (3,440 characters, 3.5 KB) plus about 2 KB of per-render
  * tables and walk state; {@code toHeader} adds the copy of the trace that {@code snapshot()} takes. That
  * copy is an accepted deviation from "one output String": a render runs once per request, and avoiding
- * it would need a second walker over the live lanes. Its JSON form into a reused builder ({@code
- * snapshotWriteJson}) has no output String, only the tables and walk state. BENCHMARKS.md records the
- * numbers.
+ * it would need a second walker over the live lanes. BENCHMARKS.md records the numbers.
  */
 public final class CostGate {
 
@@ -81,7 +79,7 @@ public final class CostGate {
     static final double NESTED = 128;    // B per nested trace: exactly one object, its Trace
     static final double SETUP = 1024;    // B per trace start + close + release
     static final double ACROSS_SETUP = 1024; // B per trace of the across groups: the submitter's trace and the worker's lane
-    static final double ENCODE = 6 * 1024, RENDER = 24 * 1024, JSON = 2560; // B per render of the 300-span trace
+    static final double ENCODE = 6 * 1024, RENDER = 24 * 1024; // B per render of the 300-span trace
     static final double TICK = 0.5, TICK_STATIC = 1.0, SPAN_STATIC = 6.4; // times one clock read
     static final double FLAT = 1.5;      // times: an operation at the longer cycle to the same at the shorter
     static final String BASELINE = "baselineNanoTime";
@@ -162,8 +160,7 @@ public final class CostGate {
             new Gate(REST, "add", Unit.PER_OP, NOTHING),
             new Gate(REST, "traceLifecycle", Unit.PER_TRACE, SETUP),
             new Gate(REST, "snapshotToHeader", Unit.PER_RENDER, ENCODE),
-            new Gate(REST, "toHeader", Unit.PER_RENDER, RENDER),
-            new Gate(REST, "snapshotWriteJson", Unit.PER_RENDER, JSON));
+            new Gate(REST, "toHeader", Unit.PER_RENDER, RENDER));
 
     public static void main(String[] args) throws RunnerException {
         StringJoiner include = new StringJoiner("|", TempoBenchmark.class.getName() + "\\.(", ")$");

@@ -26,8 +26,7 @@ drift away from what Tempo does.
 `tools/tempo` needs Python 3.8 or newer and nothing else; `--agg`, `--pools`, `--findings` and
 `--critical` are other views worth trying on the larger demos. Instead of `tools/tempo`, open
 the printed `Tempo-Link` in a browser: it opens Tempo Timeline with the trace in the URL
-fragment, which the browser never sends, so nothing is uploaded. When a demo also prints a
-response body holding the trace as JSON, both viewers read the body, which has no byte limit.
+fragment, which the browser never sends, so nothing is uploaded.
 
 The source of each demo starts with a comment in four parts: the scenario, what it shows,
 how to run it, and what to look for in the output.
@@ -85,7 +84,7 @@ into a service.
 | `LevelsAndOptIn` | Spans for every request, steps and ticks when the client asks for them, a hot loop folded into one aggregate once the budget is spent, and totals that count every step whatever the trace drew. | `Tempo.step` / `tick`, `SPAN` / `STEP` / `TICK`, `Trace.records`, `Options.budget`, `Trace.total`, `Total.mean`, aggregates |
 | `WorkerPool` | Work submitted to thread pools: queue wait, CPU time per task, a blocking join, and the ways a task ends without running on the pool (caller-runs, rejected, cancelled through its future by an early exit). | `Tempo.executor`, `Future.cancel`, `waiting`, `Tempo.current` in a task, CPU time at `STEP` |
 | `MetricsAndTotals` | Spans that also feed a service's metrics once the trace is done, totals of steps and of pool tasks that the trace does not draw, with the tasks' queue wait, and a measurement taken elsewhere. | `Trace.forEachSpan`, `Trace.total` (`count`, `mean`, `waitSum`, `waitMax`), `Span.add`, `Trace.elapsedNanos` |
-| `ResponseHeaders` | Getting a trace out of a service: four headers under one byte limit, a link to a self-hosted viewer, JSON in the body, reading a trace in code. | `toHeader(maxBytes)`, `toLink(base, maxBytes)`, `Options.linkBase`, `snapshot`, `Snapshot.writeJson`, `x=folded.dropped` |
+| `ResponseHeaders` | Getting a trace out of a service: four headers under one byte limit, a link to a self-hosted viewer, reading a trace in code. | `toHeader(maxBytes)`, `toLink(base, maxBytes)`, `Options.linkBase`, `snapshot`, `x=folded.dropped` |
 | `SelfContainedBlocks` | A component that starts its own trace, run alone by a nightly job and inside a request: as a block of the request it keeps its own totals, level (`records(STEP)` while the request records spans) and settings, its tasks on a pool included, and logs the same report either way. | nested `Tempo.trace` as a block, block `total` / `records`, a shared immutable `Options` constant (sub-budget, `strict`), `printOnClose` |
 
 ### Complex: a service

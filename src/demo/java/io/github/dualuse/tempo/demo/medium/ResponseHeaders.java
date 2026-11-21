@@ -3,7 +3,6 @@ package io.github.dualuse.tempo.demo.medium;
 import io.github.dualuse.tempo.Tempo;
 import io.github.dualuse.tempo.demo.Demo;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -14,7 +13,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 /**
  * Getting a trace out of a service. A search request is recorded and turned into what its response
  * carries: {@code Runtime}, {@code Server-Timing} and {@code Tempo-Timing} under one shared byte limit,
- * a {@code Tempo-Link} to a self-hosted viewer, and the trace as JSON in the body. A second request,
+ * and a {@code Tempo-Link} to a self-hosted viewer. A second request,
  * an index update of 2,000 spans, shows what a byte limit does to a trace that does not fit.
  *
  * <p>It shows
@@ -24,13 +23,13 @@ import java.util.concurrent.ThreadPoolExecutor;
  * <li>the ladder: one large trace at three limits, and {@code x=folded.dropped} counting what was left out;</li>
  * <li>{@code toLink(base, maxBytes)} under a byte limit: a null base opens the viewer of
  * {@code Options.linkBase}, a base given per call opens another one;</li>
- * <li>a response object that holds a {@code Snapshot}, so its body renders after the trace is released;</li>
+ * <li>a response object that holds a {@code Snapshot}, which still renders and reads after the trace is released;</li>
  * <li>reading a trace in code: {@code forEachSpan} for the tree, {@code forEachTop} for the labelled phases.</li>
  * </ul>
  *
  * <pre>
- * ./gradlew -q demo -Pdemo=ResponseHeaders                  the story, then the search response and its body
- * ./gradlew -q demo -Pdemo=ResponseHeaders | tools/tempo    the search request drawn as lanes, from the body
+ * ./gradlew -q demo -Pdemo=ResponseHeaders                  the story, then the search response
+ * ./gradlew -q demo -Pdemo=ResponseHeaders | tools/tempo    the search request drawn as lanes
  * </pre>
  *
  * Look for: the four header sizes adding up to less than 3,000 bytes; the tree read back from the
@@ -81,8 +80,8 @@ public final class ResponseHeaders {
     // ------------------------------------------------------------------ 1. a request and its response
 
     /**
-     * What the service sends. It holds a {@link Tempo.Snapshot}, never the {@link Tempo.Trace}: the
-     * framework serializes the body later, when the request has long released its trace.
+     * What the service sends. It holds a {@link Tempo.Snapshot}, never the {@link Tempo.Trace}: whatever
+     * reads the trace later does so when the request has long released it.
      */
     static final class Response {
         final String runtime, serverTiming, tempoTiming, tempoLink;
@@ -99,13 +98,11 @@ public final class ResponseHeaders {
             this.tempo = tempo;
         }
 
-        /** {"hits":[...],"tempo":{...}}, written by hand: Tempo needs no JSON library for its part. */
-        String body() throws IOException {
+        /** {"hits":[...]}: the service's own body. */
+        String body() {
             StringBuilder b = new StringBuilder("{\"hits\":[");
             for (int i = 0; i < hits.size(); i++) b.append(i == 0 ? "\"" : ",\"").append(hits.get(i)).append('"');
-            b.append("],\"tempo\":");
-            tempo.writeJson(b);
-            return b.append('}').toString();
+            return b.append("]}").toString();
         }
     }
 
@@ -137,7 +134,7 @@ public final class ResponseHeaders {
         }
 
         // Every render of a Trace copies it first. The response renders it four times and keeps it for
-        // the body, so it copies once, while the response is built, and renders everything from that.
+        // later reads, so it copies once, while the response is built, and renders everything from that.
         Tempo.Snapshot snap = t.snapshot();
 
         // One limit for the timing headers: Runtime and Server-Timing are short and come first, the whole tree
@@ -152,9 +149,9 @@ public final class ResponseHeaders {
         int linkLeft = left - Demo.bytes(tempoTiming);
         String tempoLink = snap.toLink(null, linkLeft);
 
-        // The response holds the snapshot, never the trace, so the body can be written at any time.
+        // The response holds the snapshot, never the trace, so it can be read at any time.
         Response response = new Response(runtime, serverTiming, tempoTiming, tempoLink, hits, snap);
-        String timingBefore = response.tempo.toHeader(), bodyBefore = response.body();
+        String timingBefore = response.tempo.toHeader();
         t.release(); // the buffers go back to the pool; the trace reads empty from now on
 
         int total = Demo.bytes(runtime) + Demo.bytes(serverTiming) + Demo.bytes(tempoTiming) + Demo.bytes(tempoLink);
@@ -169,13 +166,8 @@ public final class ResponseHeaders {
         Demo.check(Demo.field(tempoTiming, "x") == null, "the small search trace fits whole: no x=, nothing folded or dropped");
         Demo.check(tempoLink.startsWith(VIEWER) && tempoLink.contains("#t="),
                 "Tempo-Link opens the viewer of Options.linkBase and carries the trace after #t=");
-        StringBuilder json = new StringBuilder();
-        response.tempo.writeJson(json);
-        Demo.check(json.toString().startsWith("{\"v\":1"), "the JSON form starts with {\"v\":1");
-        Demo.check(balanced(bodyBefore), "the hand-built body is one balanced JSON object");
         Demo.check(t.toHeader().isEmpty(), "a released trace renders empty");
         Demo.check(response.tempo.toHeader().equals(timingBefore), "the snapshot renders the same header after release");
-        Demo.check(response.body().equals(bodyBefore), "the snapshot writes the same JSON after release");
         return response;
     }
 
@@ -216,7 +208,7 @@ public final class ResponseHeaders {
 
     static void ladder(ExecutorService indexer) throws Exception {
         // A large budget records all 2,000 spans as rows, so that rendering, not recording, decides what
-        // to fold: the same trace can then go out whole as JSON and trimmed in a header.
+        // to fold: the same trace can then go out whole and trimmed in a header.
         Tempo.Trace t = Tempo.trace(UPDATE, Tempo.Options.DEFAULTS.budget(4_096).strict(true)).records(Tempo.STEP);
         try (t) {
             List<Future<?>> shards = new ArrayList<>();
@@ -272,10 +264,9 @@ public final class ResponseHeaders {
 
     // ------------------------------------------------------------------ 4. sending it
 
-    static void send(Response response) throws IOException {
-        String body = response.body(); // long after release: the snapshot needs no trace
-        Demo.say(String.format(Locale.ROOT, "the body, %d bytes, follows the headers: the hits and the whole trace as JSON",
-                Demo.bytes(body)));
+    static void send(Response response) {
+        String body = response.body();
+        Demo.say(String.format(Locale.ROOT, "the body, %d bytes, follows the headers: the hits", Demo.bytes(body)));
         Demo.respond(response.runtime, response.serverTiming, response.tempoTiming, response.tempoLink);
         Demo.body(body);
     }
@@ -291,27 +282,5 @@ public final class ResponseHeaders {
         int n = 0;
         for (String record : Demo.field(value, "S").split("/")) if (record.indexOf('+') >= 0) n++;
         return n;
-    }
-
-    /** Braces and brackets pair up outside strings: enough to tell one JSON value, without a parser. */
-    static boolean balanced(String json) {
-        StringBuilder open = new StringBuilder();
-        boolean inString = false;
-        for (int i = 0; i < json.length(); i++) {
-            char c = json.charAt(i);
-            if (inString) {
-                if (c == '\\') i++;
-                else if (c == '"') inString = false;
-            } else if (c == '"') {
-                inString = true;
-            } else if (c == '{' || c == '[') {
-                open.append(c == '{' ? '}' : ']');
-            } else if (c == '}' || c == ']') {
-                if (open.length() == 0 || open.charAt(open.length() - 1) != c) return false;
-                open.setLength(open.length() - 1);
-                if (open.length() == 0 && i != json.length() - 1) return false;
-            }
-        }
-        return open.length() == 0 && !inString && json.startsWith("{");
     }
 }

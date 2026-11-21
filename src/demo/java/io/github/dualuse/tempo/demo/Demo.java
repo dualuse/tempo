@@ -122,11 +122,7 @@ public final class Demo {
         System.out.println();
     }
 
-    /**
-     * Prints a response body after the headers, the way {@code curl -i} shows it. When the body holds
-     * the trace as JSON ({@code Snapshot.writeJson}), {@code tools/tempo} reads it in preference to the
-     * header: the body has no byte limit, so it holds every span recorded.
-     */
+    /** Prints a response body after the headers, the way {@code curl -i} shows it. */
     public static void body(CharSequence body) {
         if (!quiet) System.out.println(body);
     }
@@ -234,7 +230,7 @@ public final class Demo {
         return s.getBytes(StandardCharsets.UTF_8).length;
     }
 
-    /** How often {@code part} occurs in {@code text}, e.g. {@code {"id":} in a JSON body: one per span. */
+    /** How often {@code part} occurs in {@code text}. */
     public static int countOf(String text, String part) {
         int n = 0;
         for (int i = text.indexOf(part); i >= 0; i = text.indexOf(part, i + 1)) n++;

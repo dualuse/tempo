@@ -146,7 +146,6 @@ lanes of earlier traces.
 | `blockTotal` | 536.0009 B/op (432 B per trace) | reported |
 | `snapshotToHeader` (300 spans) | 5,304 B per render | 6,144 B |
 | `toHeader` (300 spans) | 22,712 B per render | 24,576 B |
-| `snapshotWriteJson` (300 spans, into a reused builder) | 1,960 B per render | 2,560 B |
 | `snapshotToHeaderLadder` (300 spans, 1,000 bytes) | 57,745 B per render | reported |
 | `snapshotToLinkLadder` (300 spans, 1,000-byte link) | 64,332 B per render | reported |
 
@@ -160,10 +159,6 @@ snapshot's consistency handling, including its race with `release()`.
 
 This is an accepted deviation (2026-11-14): a render happens once per request, not per span,
 and its ceiling is the 24,576 B gate above. The recording path stays at 0 B per span.
-
-`snapshotWriteJson` writes the JSON form into the caller's builder, so it allocates no
-output at all: only the encoder's tables and walk state (the same two walks as the header).
-Any other `Appendable` receives the text in pieces from the thread's reused builder.
 
 A value over its limit goes down the ladder of FORMAT.md §7.1, which reads the whole value
 back into per-record arrays (about 40 KB for 300 records) and re-encodes after every step
@@ -213,7 +208,6 @@ that day (`baselineNanoTime` 10.0 ns there).
 | `snapshotToHeaderLadder` | 47,118 ± 894 | the same under 1,000 bytes: the value read back, the largest group (the root's 30 children) folded, re-encoded |
 | `snapshotToLinkLadder` | 90,054 ± 7,929 | a link of at most 1,000 bytes: each step also compressed |
 | `toHeader` | 16,691 ± 1,055 | snapshot and encoder, 300 spans |
-| `snapshotWriteJson` | 50,500 ± 10,109 | the JSON form of the same snapshot: about 24,200 characters, seven times the header value |
 
 The load average of the machine was high during these runs (other builds ran beside them), so
 the errors are wider than on an idle machine; the gated ratios use medians for that reason.

@@ -1688,7 +1688,7 @@ class TempoTest {
                 "rerank 0+5000",
                 "  load 0+3000 phase 'Load'",
                 "  load 3000+0"), tree(inner));
-        String main = Tempo.Header.text(Thread.currentThread().getName());
+        String main = Thread.currentThread().getName();
         assertEquals(Map.of("name", "rerank", "start", 0L, "dur", 5L, "thread", 0L, "id", 0L, "parent", -1L),
                 ((List<?>) WireDecoder.decode(inner.toHeader()).get("spans")).get(0));
         assertEquals(1794567890123L, WireDecoder.decode(inner.toHeader()).get("wall")); // 15 µs later: the same millisecond
