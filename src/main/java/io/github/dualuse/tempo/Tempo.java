@@ -8,12 +8,12 @@ import java.lang.invoke.VarHandle;
 import java.lang.ref.WeakReference;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.AbstractExecutorService;
@@ -2537,7 +2537,7 @@ public final class Tempo {
             if (ctx.listening) fire(d, top); // before exitRoot, which may return the rows to the pool
             Span h = handles[d];
             if (h instanceof Trace && ((Trace) h).printer != null && h.row != FRAME) {
-                Throwable t = print(((Trace) h).printer, h.row);
+                Throwable t = print(((Trace) h).printer, h.row, ((Trace) h).labelsFrom());
                 if (t != null && ((Trace) h).strict && thrown == null) thrown = t;
             }
             Trace sc = scope;
@@ -2615,10 +2615,13 @@ public final class Tempo {
             if (t != null && sc.strict && thrown == null) thrown = t;
         }
 
-        /** Passes the {@code Runtime} text of the trace at {@code row} to {@code out}; returns what it threw, counted as misuse. */
-        Throwable print(Consumer<String> out, int row) {
+        /**
+         * Passes the {@code Runtime} text of the trace at {@code row}, its labels from event {@code fromEvent}
+         * on ({@link #tops}), to {@code out}; returns what it threw, counted as misuse.
+         */
+        Throwable print(Consumer<String> out, int row, int fromEvent) {
             try {
-                out.accept(tops(row).runtime(-1));
+                out.accept(tops(row, fromEvent).runtime(-1));
                 return null;
             } catch (Throwable t) {
                 ctx.misuses.incrementAndGet();
@@ -2658,10 +2661,10 @@ public final class Tempo {
             return h.row == FRAME ? h.time : rows[h.row >>> CHUNK_BITS].start[h.row & MASK];
         }
 
-        /** Whether the span at depth {@code d} was stopped; misuse if so, for a call that must come before. */
-        private boolean stoppedAlready(int d, String call) {
+        /** Whether the span at depth {@code d} was stopped; misuse {@code what} if so, for a call that must come before. */
+        private boolean stoppedAlready(int d, String what) {
             if ((phaseAt[d << 2 | MODE] & STOPPED) == 0) return false;
-            scopeOf(d).misuse(call + " after stop");
+            scopeOf(d).misuse(what);
             return true;
         }
 
@@ -2677,7 +2680,7 @@ public final class Tempo {
          */
         Phase phase(int d, Name n, int flags) {
             timing(d);
-            if (stoppedAlready(d, "phase()")) return Phase.NOOP;
+            if (stoppedAlready(d, "phase() after stop")) return Phase.NOOP;
             boolean open = phaseAt[d << 2 | ROW] != NO_PHASE;
             long at = open || (phaseAt[d << 2 | MODE] & MANUAL) == 0 ? ctx.now() : times[d << 2 | MARK];
             if (open) endPhase(d, at, 0);
@@ -2763,11 +2766,14 @@ public final class Tempo {
         void done(int d, Name n, int flags) {
             if (n == null && (timed >>> d & 1) == 0) return; // nothing open, nothing to name
             timing(d);
-            if (stoppedAlready(d, "done()")) return;
+            if (stoppedAlready(d, "done() after stop")) return;
             long now = ctx.now();
             if (phaseAt[d << 2 | ROW] != NO_PHASE) {
                 boolean mismatch = n != null && (flags & MISUSE) == 0 && n.id != phaseAt[d << 2 | NAME];
-                if (mismatch) scopeOf(d).misuse("done(" + n + ") while phase " + Name.byId(phaseAt[d << 2 | NAME]) + " is open");
+                if (mismatch) {
+                    Trace sc = scopeOf(d);
+                    sc.misuse(sc.misuseThrows() ? "done(" + n + ") while phase " + Name.byId(phaseAt[d << 2 | NAME]) + " is open" : null);
+                }
                 endPhase(d, now, mismatch ? MISUSE : 0);
             } else if (n != null) {
                 long from = times[d << 2 | MARK], dur = Math.max(0, now - from);
@@ -2786,7 +2792,7 @@ public final class Tempo {
         /** Ends the open phase of the span at depth {@code d} at clock reading {@code t}: a boundary there. */
         void lap(int d, long t) {
             timing(d);
-            if (stoppedAlready(d, "lap(nanos)")) return;
+            if (stoppedAlready(d, "lap(nanos) after stop")) return;
             long now = ctx.now(), want = relative(t), at = clamp(want, times[d << 2 | MARK], now);
             phaseAt[d << 2 | MODE] |= MANUAL;
             boolean clamped = at != want;
@@ -2806,7 +2812,7 @@ public final class Tempo {
          */
         void start(int d, long t) {
             timing(d);
-            if (stoppedAlready(d, "start(nanos)")) return;
+            if (stoppedAlready(d, "start(nanos) after stop")) return;
             Span h = handles[d];
             long now = ctx.now(), want = relative(t), lo, hi = now;
             boolean task = h.row != FRAME ? (rows[h.row >>> CHUNK_BITS].flags[h.row & MASK] & TASK) != 0
@@ -2841,7 +2847,7 @@ public final class Tempo {
          */
         void stop(int d, long t) {
             timing(d);
-            if (stoppedAlready(d, "stop(nanos)")) return;
+            if (stoppedAlready(d, "stop(nanos) after stop")) return;
             int r = handles[d].row;
             boolean open = depth - 1 > d;
             long now = ctx.now(), want = relative(t), lo = open ? now : times[d << 2 | MARK];
@@ -3215,9 +3221,10 @@ public final class Tempo {
         /**
          * The labelled phases of row {@code root} and its wall time, read in place with one {@code now} for
          * whatever is open, their starts from the root's; empty once released. Safe from any thread. The
-         * boundaries of a span only move forward, so its phase rows are in start order.
+         * boundaries of a span only move forward, so its phase rows are in start order. Their labels are
+         * events from {@code fromEvent} on: the events the lane had before the root opened (0 for a trace's).
          */
-        Tops tops(int root) {
+        Tops tops(int root, int fromEvent) {
             if (ctx.released || retired()) return Tops.EMPTY;
             try {
                 long c = committed();
@@ -3238,7 +3245,7 @@ public final class Tempo {
                     }
                 }
                 String[] text = t.n == 0 ? null : (String[]) LABELS.getAcquire(this);
-                for (int e = 0; text != null && e < nEvents; e++) {
+                for (int e = fromEvent; text != null && e < nEvents; e++) {
                     Events k = events[e >>> CHUNK_BITS];
                     int i = e & MASK;
                     if ((k.key[i] & KIND_MASK) == LABEL) t.label(k.row[i], text[(int) k.value[i]]);
@@ -3546,8 +3553,8 @@ public final class Tempo {
             for (int r = 0; r < rows; r++) from[r + 1] += from[r];
             attrKey = new int[from[rows]];
             attrValue = new long[from[rows]];
-            int[] fill = Arrays.copyOf(from, rows);
-            for (int e = 0; e < nEvents; e++) {
+            int[] fill = from[rows] == 0 ? null : Arrays.copyOf(from, rows); // a second pass only for attributes
+            for (int e = 0; fill != null && e < nEvents; e++) {
                 Events k = events[e >>> Lane.CHUNK_BITS];
                 int i = e & Lane.MASK, kind = k.key[i] & KIND_MASK;
                 if (kind != ATTR_LONG && kind != ATTR_DOUBLE) continue;
@@ -3713,7 +3720,7 @@ public final class Tempo {
                 if (b < 0) last[p] = r;
                 else prev[b] = r;
             }
-            for (int e = 0; e < aggs; e++) if (shown(e)) attach(rows + 1 + e, aggregateParent(e));
+            attachAggregates();
             for (int x = 0; x < nodes; x++) {
                 if (first[x] >= 0) first[x] += base;
                 if (next[x] >= 0) next[x] += base;
@@ -3721,19 +3728,44 @@ public final class Tempo {
         }
 
         /**
-         * The anchor row, or for an aggregate nested in another folded span the earlier aggregate of that
-         * name under the same anchor (created when that span opened, so before this one). Without an
-         * anchor (folded in a folded task) it is a top-level node of the lane.
+         * Puts each shown aggregate into the child list of its parent: its anchor row, or for an aggregate
+         * nested in another folded span the first shown aggregate of that name under the same anchor (created
+         * when that span opened, so before this one). Without an anchor (folded in a folded task) it is a
+         * top-level node of the lane. One pass, the first shown entry of each (anchor, name) kept in an open
+         * addressing table, made only if some aggregate is nested.
          */
-        private int aggregateParent(int e) {
-            int k = e * Aggs.KEY, outer = aggKey[k + Aggs.PARENT];
-            for (int f = 0; outer >= 0 && f < e; f++) {
-                int j = f * Aggs.KEY;
-                if (aggKey[j + Aggs.NAME] == outer && aggKey[j] == aggKey[k] && shown(f)) {
-                    return rows + 1 + f;
+        private void attachAggregates() {
+            boolean nested = false;
+            for (int e = 0; e < aggs && !nested; e++) nested = aggKey[e * Aggs.KEY + Aggs.PARENT] >= 0;
+            int mask = Integer.highestOneBit(Math.max(1, aggs)) * 4 - 1; // at most half full
+            long[] key = nested ? new long[mask + 1] : null;
+            int[] firstOf = nested ? new int[mask + 1] : null; // entry + 1, 0 free
+            for (int e = 0; e < aggs; e++) {
+                if (!shown(e)) continue;
+                int k = e * Aggs.KEY, anchor = aggKey[k], outer = aggKey[k + Aggs.PARENT], p = anchor < 0 ? rows : anchor;
+                if (outer >= 0) {
+                    long want = (long) anchor << 32 | outer & 0xFFFF_FFFFL;
+                    for (int i = slot(want, mask); firstOf[i] != 0; i = (i + 1) & mask) {
+                        if (key[i] == want) {
+                            p = rows + firstOf[i];
+                            break;
+                        }
+                    }
+                }
+                attach(rows + 1 + e, p);
+                if (key == null) continue;
+                long own = (long) anchor << 32 | aggKey[k + Aggs.NAME] & 0xFFFF_FFFFL;
+                int i = slot(own, mask);
+                while (firstOf[i] != 0 && key[i] != own) i = (i + 1) & mask;
+                if (firstOf[i] == 0) {
+                    key[i] = own;
+                    firstOf[i] = e + 1;
                 }
             }
-            return aggKey[k] < 0 ? rows : aggKey[k];
+        }
+
+        private static int slot(long key, int mask) {
+            return Long.hashCode(key * 0x9E37_79B9_7F4A_7C15L) & mask;
         }
 
         private void attach(int x, int p) {
@@ -3782,7 +3814,7 @@ public final class Tempo {
         final int rootLane, rootRow;
         final long base;
         final boolean subtree;
-        private boolean[][] rowIn; // of a block's snapshot: by lane id and row, the rows in its subtree
+        private volatile boolean[][] rowIn; // of a block's snapshot: by lane id and row, the rows in its subtree; see rowIn()
 
         private Snapshot() {
             shapes = new Shape[0];
@@ -3826,7 +3858,11 @@ public final class Tempo {
             linkBase = own.linkBase;
             Lane[] lanes = ctx.lanesById();
             shapes = new Shape[lanes.length];
-            for (int i = 0; i < lanes.length; i++) if (lanes[i] != null) shapes[i] = Shape.of(lanes[i], block);
+            // A block's: its own lane and those where a task of it began or was cancelled, as Reach#of reads them
+            int ran = block == null ? -1 : block.lanesRan();
+            for (int i = 0; i < lanes.length; i++) {
+                if (lanes[i] != null && (i == lane || (ran & 1 << Math.min(i, 31)) != 0)) shapes[i] = Shape.of(lanes[i], block);
+            }
             boolean subtree = this.subtree = block != null;
             rootLane = lane;
             rootRow = row;
@@ -3895,18 +3931,25 @@ public final class Tempo {
                     if (t != null && p < t.rows && (t.flags[p] & (HANDOFF | PHASE)) == 0) adopt(t, p, s.base + r);
                 }
             }
-            if (subtree) { // the rows a block's totals read, as Context#total(int, Trace) reads them in place
-                int[] rows = new int[shapes.length];
-                int[][] parent = new int[shapes.length][];
-                long[][] link = new long[shapes.length][];
-                for (int i = 0; i < shapes.length; i++) {
-                    Shape s = shapes[i];
-                    rows[i] = s == null ? 0 : s.rows;
-                    parent[i] = s == null ? new int[0] : s.parent;
-                    link[i] = s == null ? null : s.link;
-                }
-                rowIn = Context.subtree(lane, row, rows, parent, link);
+        }
+
+        /**
+         * Of a block's snapshot, the rows its totals read, as {@link Context#total(int, Trace)} reads them in
+         * place: by lane id and row. Computed on the first {@link #total}; threads racing to it compute the same.
+         */
+        private boolean[][] rowIn() {
+            boolean[][] in = rowIn;
+            if (in != null) return in;
+            int[] rows = new int[shapes.length];
+            int[][] parent = new int[shapes.length][];
+            long[][] link = new long[shapes.length][];
+            for (int i = 0; i < shapes.length; i++) {
+                Shape s = shapes[i];
+                rows[i] = s == null ? 0 : s.rows;
+                parent[i] = s == null ? new int[0] : s.parent;
+                link[i] = s == null ? null : s.link;
             }
+            return rowIn = Context.subtree(rootLane, rootRow, rows, parent, link);
         }
 
         /** Puts node {@code x} into the child list of row {@code p} of {@code t}, in start order. */
@@ -4086,6 +4129,7 @@ public final class Tempo {
             if (name == null) return Total.EMPTY;
             int id = name.id;
             long count = 0, sum = 0, min = Long.MAX_VALUE, max = 0, waitSum = 0, waitMax = 0;
+            boolean[][] rowIn = subtree ? rowIn() : null;
             for (Shape s : shapes) {
                 if (s == null) continue;
                 boolean[] in = rowIn == null ? null : rowIn[s.lane];
@@ -4416,7 +4460,7 @@ public final class Tempo {
             try (Link.Packer p = new Link.Packer()) {
                 String v = value(s, b, x -> base.length() + p.pack(x) <= maxBytes, (long) maxBytes - base.length() >= MIN_BYTES);
                 if (v.isEmpty()) return "";
-                p.pack(v);
+                if (!p.holds(v)) p.pack(v); // the fallback; a value that fit was packed last
                 return p.link(base);
             } finally {
                 giveBack(b);
@@ -5224,26 +5268,36 @@ public final class Tempo {
          * or more, the most first, then by their first record.
          */
         private int[][] groups() {
-            int phases = 0;
-            for (int i = 1; i < n; i++) if ((flags[i] & P) != 0) phases++;
-            Integer[] by = new Integer[n - 1 - phases];
-            for (int i = 1, k = 0; i < n; i++) if ((flags[i] & P) == 0) by[k++] = i;
-            Comparator<Integer> key = Comparator.<Integer>comparingInt(i -> parent[i]).thenComparingInt(i -> name[i])
-                    .thenComparing(this::waits);
-            Arrays.sort(by, key.thenComparingInt(i -> i));
+            // The records but phases ordered by (parent, name, waits, record): the key packed in a long, then its
+            // rank among the keys packed with the record, so that equal keys are runs in record order.
+            int[] at = new int[n - 1];
+            long[] key = new long[n - 1];
+            int m = 0;
+            for (int i = 1; i < n; i++) {
+                if ((flags[i] & P) != 0) continue;
+                at[m] = i;
+                key[m++] = (long) parent[i] << 32 | (long) name[i] << 1 | (waits(i) ? 1 : 0);
+            }
+            long[] sorted = Arrays.copyOf(key, m), by = new long[m];
+            Arrays.sort(sorted);
+            for (int k = 0; k < m; k++) by[k] = (long) Arrays.binarySearch(sorted, key[k]) << 32 | at[k];
+            Arrays.sort(by);
             List<int[]> groups = new ArrayList<>();
-            for (int i = 0, j; i < by.length; i = j) {
-                for (j = i + 1; j < by.length && key.compare(by[i], by[j]) == 0; j++) ;
+            for (int i = 0, j; i < m; i = j) {
+                for (j = i + 1; j < m && by[j] >>> 32 == by[i] >>> 32; j++) ;
                 int slowest = -1;
-                for (int k = i; k < j; k++) if (count[by[k]] == 0 && (slowest < 0 || dur[by[k]] > dur[slowest])) slowest = by[k];
-                int[] g = new int[j - i + 1];
-                int m = 1;
-                g[0] = by[i];
                 for (int k = i; k < j; k++) {
-                    int r = by[k];
-                    if (r != slowest && (count[r] > 0 || (flags[r] & F) == 0)) g[m++] = r;
+                    int r = (int) by[k];
+                    if (count[r] == 0 && (slowest < 0 || dur[r] > dur[slowest])) slowest = r;
                 }
-                if (m > 2) groups.add(Arrays.copyOf(g, m));
+                int[] g = new int[j - i + 1];
+                int size = 1;
+                g[0] = (int) by[i];
+                for (int k = i; k < j; k++) {
+                    int r = (int) by[k];
+                    if (r != slowest && (count[r] > 0 || (flags[r] & F) == 0)) g[size++] = r;
+                }
+                if (size > 2) groups.add(Arrays.copyOf(g, size));
             }
             groups.sort((a, c) -> a.length != c.length ? c.length - a.length : a[0] - c[0]);
             return groups.toArray(new int[0][]);
@@ -5924,7 +5978,12 @@ public final class Tempo {
         }
 
         private Tops tops() {
-            return lane == null || row == Lane.FRAME ? Tops.EMPTY : lane.tops(row);
+            return lane == null || row == Lane.FRAME ? Tops.EMPTY : lane.tops(row, labelsFrom());
+        }
+
+        /** The first event of its lane that can label one of its phases: {@link #eventsBefore} of a block, 0 for a trace's root. */
+        int labelsFrom() {
+            return nested ? eventsBefore() : 0;
         }
 
         /**
@@ -5943,7 +6002,7 @@ public final class Tempo {
                 if (depth < lane.depth && lane.handles[depth] == this) {
                     printer = p;
                 } else if (row != Lane.FRAME) {
-                    Throwable t = lane.print(p, row);
+                    Throwable t = lane.print(p, row, labelsFrom());
                     if (t != null && strict) throw Context.listenerThrew(t);
                 }
             }
@@ -6110,6 +6169,11 @@ public final class Tempo {
         void misuse(String what) {
             misuses.incrementAndGet();
             if (scope.strict) throw new AssertionError("Tempo misuse: " + what);
+        }
+
+        /** Whether {@link #misuse} throws: so a caller builds a message that costs only for strict mode. */
+        boolean misuseThrows() {
+            return scope.strict;
         }
 
         /**
@@ -7434,7 +7498,10 @@ public final class Tempo {
             checkBody(body);
         }
 
-        /** Tests: a task submitted in lane {@code l} (null: outside a trace), as if it were the thread's current lane. */
+        /**
+         * A task submitted in lane {@code l} (null: outside a trace): the thread's current lane, already read
+         * ({@link TaskExecutor#execute}), or for tests any lane, as if it were.
+         */
         RunnableTask(Lane l, Name name, Runnable body) {
             super(l, name, 0);
             this.body = body;
@@ -7626,7 +7693,7 @@ public final class Tempo {
                     throw e;
                 }
             } else {
-                start(new RunnableTask(name, null, r, 0));
+                start(new RunnableTask(slot.current, name, r));
             }
         }
 
@@ -7843,12 +7910,13 @@ public final class Tempo {
         /** Packs values with one raw DEFLATE stream at level 9, reset for each; ended on close. */
         static final class Packer implements AutoCloseable {
             private final Deflater deflater = new Deflater(Deflater.BEST_COMPRESSION, true);
+            private static final Base64.Encoder BASE64 = Base64.getUrlEncoder().withoutPadding();
             private byte[] in = new byte[0], out = new byte[256];
-            private int n; // bytes in out
+            private int len = -1, n; // chars last packed (-1: none yet); bytes in out
 
             /** Compresses {@code value} (ASCII); returns the length of {@code #t=z.} and the payload. */
             int pack(CharSequence value) {
-                int len = value.length();
+                int len = this.len = value.length();
                 if (in.length < len) in = new byte[Math.max(len, 2 * in.length)];
                 for (int i = 0; i < len; i++) in[i] = (byte) value.charAt(i);
                 deflater.reset();
@@ -7862,9 +7930,17 @@ public final class Tempo {
                 return 5 + (4 * n + 2) / 3; // base64 without padding
             }
 
+            /** Whether {@code value} is the value last packed. */
+            boolean holds(CharSequence value) {
+                if (value.length() != len) return false;
+                for (int i = 0; i < len; i++) if (in[i] != (byte) value.charAt(i)) return false;
+                return true;
+            }
+
             /** {@code base} with the value last packed. */
             String link(String base) {
-                return base + "#t=z." + Base64.getUrlEncoder().withoutPadding().encodeToString(Arrays.copyOf(out, n));
+                ByteBuffer z = BASE64.encode(ByteBuffer.wrap(out, 0, n));
+                return base + "#t=z." + new String(z.array(), 0, z.remaining(), StandardCharsets.ISO_8859_1);
             }
 
             @Override
