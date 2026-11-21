@@ -134,12 +134,10 @@ public final class Tempo {
      * Trace#on} and {@link Trace#records(int)} cover the subtree, its tasks on other threads included; its
      * renders are of the subtree, with the block's {@link Options#headerBytes} and {@link
      * Options#linkBase}; its {@link Options#strict}, {@link Options#cpu} and {@link Options#budget} (a
-     * sub-budget, taken from what the outer trace has left) hold in the subtree and its tasks. What its
-     * options leave unset it inherits from the outer trace: the header limit, viewer, strictness and CPU
-     * setting as the outer trace has them, and without a budget of its own it draws from what the outer
-     * trace has left. {@link Options#clock} and {@link Options#lanes} stay the outer trace's, and {@link
-     * Trace#release()} leaves the buffers to it. Blocks nest. The call allocates the one {@code Trace}. A
-     * trace left open on a pool thread takes in every later trace there: close each one.
+     * sub-budget, taken from what the outer trace has left) hold in the subtree and its tasks. What it
+     * takes from the outer trace, its clock and lanes and whatever its options leave unset, {@link Options}
+     * says; {@link Trace#release()} leaves the buffers to it. Blocks nest. The call allocates the one
+     * {@code Trace}. A trace left open on a pool thread takes in every later trace there: close each one.
      */
     public static Trace trace(Name name, Options options) {
         Options o = options == null ? Options.DEFAULTS : options;
@@ -584,9 +582,7 @@ public final class Tempo {
          * level, {@code false} never. The first read in a JVM sets the clock up (it loads the management bean:
          * milliseconds); a trace that measures CPU pays it on the thread that starts it, or widens it to
          * measuring ({@link Trace#records(int)}), in the root's time, so no task's queue wait or run time ever
-         * includes it. A task reads the clock as soon as it
-         * wins its begin, before it sets up its thread's lane or reads its CPU time: both are run time,
-         * not queue wait. A self-contained block that leaves it unset follows the outer trace's setting.
+         * includes it. A self-contained block that leaves it unset follows the outer trace's setting.
          * Returns a copy.
          */
         public Options cpu(boolean on) {
@@ -5467,14 +5463,13 @@ public final class Tempo {
                 CLOSED = Handles.field(Span.class, "wait", long.class),
                 RAN = Handles.field(Span.class, "flags", int.class);
 
-        private final boolean nested; // joined an outer trace: renders its subtree, releases nothing
         Consumer<String> printer;     // printOnClose; written and read by the owner thread
 
         // The scope: what the trace's subtree records by, and what it keeps. A trace's root is the scope of
         // the whole trace (Context#root); a nested trace is a block, a scope of its own inside up's, which the
         // lane carries while it is open and its tasks carry where they run (Lane#scope). Effective values:
         // a block's strictness and CPU setting already include its enclosing scope's where they apply.
-        final Trace up;               // the enclosing scope; null for the trace's root
+        final Trace up;               // the enclosing scope; null for the trace's root. A block renders its subtree, releases nothing
         final boolean strict;         // strict here: its own, or any enclosing scope's
         final int cpu, block;         // CPU_ON, CPU_OFF or CPU_AUTO; budget handed to a lane at a time
         final int headerBytes;        // of its own output
@@ -5489,7 +5484,6 @@ public final class Tempo {
         Trace(Context ctx, Options o) {
             super(null, ctx, 0);
             scope = this;
-            nested = false;
             up = null;
             strict = o.strict;
             cpu = o.cpu;
@@ -5504,7 +5498,6 @@ public final class Tempo {
         Trace(Context ctx, int level) {
             super(null, ctx, 0);
             scope = this;
-            nested = false;
             up = null;
             strict = false;
             cpu = CPU_OFF;
@@ -5517,7 +5510,6 @@ public final class Tempo {
         Trace(Lane lane, Context ctx, int depth, Trace up, Options o) {
             super(lane, ctx, depth);
             scope = this;
-            nested = true;
             this.up = up;
             strict = up.strict || o.strict;
             cpu = o.cpu == CPU_AUTO ? up.cpu : o.cpu;
@@ -5799,7 +5791,7 @@ public final class Tempo {
          * On a block it does nothing: the buffers are the outer trace's, released with it.
          */
         public void release() {
-            if (lane != null && !nested) ctx.release();
+            if (lane != null && up == null) ctx.release();
         }
 
         /**
@@ -5844,7 +5836,7 @@ public final class Tempo {
          */
         public Total total(Name name) {
             if (name == null || lane == null) return Total.EMPTY;
-            return nested ? ctx.total(name.id, this) : ctx.total(name.id);
+            return up != null ? ctx.total(name.id, this) : ctx.total(name.id);
         }
 
         /** Like {@link #total(Name)}; empty for a name never interned. */
@@ -5939,7 +5931,7 @@ public final class Tempo {
          */
         public Snapshot snapshot() {
             if (lane == null || row == Lane.FRAME) return Snapshot.EMPTY;
-            return Snapshot.of(ctx, lane.id, row, nested ? this : null);
+            return Snapshot.of(ctx, lane.id, row, up != null ? this : null);
         }
 
         /**
@@ -5983,7 +5975,7 @@ public final class Tempo {
 
         /** The first event of its lane that can label one of its phases: {@link #eventsBefore} of a block, 0 for a trace's root. */
         int labelsFrom() {
-            return nested ? eventsBefore() : 0;
+            return up != null ? eventsBefore() : 0;
         }
 
         /**
@@ -7165,7 +7157,10 @@ public final class Tempo {
         /** Called once a cancel or reject won the task. */
         void ended() {}
 
-        /** Called right after a begin or cancel won the task: the clock read first ends the queue wait. */
+        /**
+         * Called right after a begin or cancel won the task: the clock read first ends the queue wait, before
+         * the task sets up its thread's lane or reads its CPU time, which are both run time, not queue wait.
+         */
         private Span record(boolean run) {
             Context ctx = lane.ctx;
             long now = ctx.now(); // before the lane lookup: a thread's first task sets its lane up, which is run time
