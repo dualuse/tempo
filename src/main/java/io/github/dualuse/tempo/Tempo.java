@@ -217,20 +217,26 @@ public final class Tempo {
      * unwrapped. Outside a trace, with a global listener on the name, this times the body for it.
      */
     public static <E extends Exception> void run(Name name, ThrowingRunnable<E> body) throws E {
-        Span s = span(name);
-        try {
-            body.run();
-        } catch (Throwable t) {
-            s.fail();
-            throw t;
-        } finally {
-            s.close();
-        }
+        run(span(name), body);
     }
 
     /** Like {@link #run(Name, ThrowingRunnable)}, the name looked up as for {@link #span(String)}. */
     public static <E extends Exception> void run(String name, ThrowingRunnable<E> body) throws E {
-        Span s = span(name);
+        run(span(name), body);
+    }
+
+    /** Like {@link #run(Name, ThrowingRunnable)} for a body with a result. */
+    public static <T, E extends Exception> T call(Name name, ThrowingSupplier<T, E> body) throws E {
+        return call(span(name), body);
+    }
+
+    /** Like {@link #call(Name, ThrowingSupplier)}, the name looked up as for {@link #span(String)}. */
+    public static <T, E extends Exception> T call(String name, ThrowingSupplier<T, E> body) throws E {
+        return call(span(name), body);
+    }
+
+    /** The body of {@link #run(Name, ThrowingRunnable)} and its overloads, on the span {@code s} they opened. */
+    private static <E extends Exception> void run(Span s, ThrowingRunnable<E> body) throws E {
         try {
             body.run();
         } catch (Throwable t) {
@@ -241,22 +247,8 @@ public final class Tempo {
         }
     }
 
-    /** Like {@link #run(Name, ThrowingRunnable)} for a body with a result. */
-    public static <T, E extends Exception> T call(Name name, ThrowingSupplier<T, E> body) throws E {
-        Span s = span(name);
-        try {
-            return body.get();
-        } catch (Throwable t) {
-            s.fail();
-            throw t;
-        } finally {
-            s.close();
-        }
-    }
-
-    /** Like {@link #call(Name, ThrowingSupplier)}, the name looked up as for {@link #span(String)}. */
-    public static <T, E extends Exception> T call(String name, ThrowingSupplier<T, E> body) throws E {
-        Span s = span(name);
+    /** The body of {@link #call(Name, ThrowingSupplier)} and its overloads, on the span {@code s} they opened. */
+    private static <T, E extends Exception> T call(Span s, ThrowingSupplier<T, E> body) throws E {
         try {
             return body.get();
         } catch (Throwable t) {
@@ -672,24 +664,33 @@ public final class Tempo {
     }
 
     /**
+     * The VarHandles of the static initializers. A class of its own, not static methods of Tempo: Context's
+     * initializer must not start Tempo's (see {@link Context#NONE}).
+     */
+    static final class Handles {
+        /** Of the elements of a {@code long[]}. */
+        static final VarHandle LONGS = MethodHandles.arrayElementVarHandle(long[].class);
+
+        /** Of field {@code name} of {@code owner}, of type {@code type}; a lookup that fails stops the initializer. */
+        static VarHandle field(Class<?> owner, String name, Class<?> type) {
+            try {
+                return MethodHandles.lookup().findVarHandle(owner, name, type);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+    }
+
+    /**
      * Per-trace settings, counters, the lane registry and the lane-less aggregates. Lanes and tasks
      * reference this instead of the {@link Trace}.
      */
     static final class Context {
         private static final AtomicLong IDS = new AtomicLong();
-        private static final VarHandle LANES, DROPPED, UNFOLDS, UNATTRIBUTED;
-
-        static {
-            try {
-                MethodHandles.Lookup l = MethodHandles.lookup();
-                LANES = l.findVarHandle(Context.class, "lanes", Lane.class);
-                DROPPED = l.findVarHandle(Context.class, "dropped", int.class);
-                UNFOLDS = l.findVarHandle(Context.class, "unfolds", int.class);
-                UNATTRIBUTED = l.findVarHandle(Context.class, "unattributed", int.class);
-            } catch (ReflectiveOperationException e) {
-                throw new ExceptionInInitializerError(e);
-            }
-        }
+        private static final VarHandle LANES = Handles.field(Context.class, "lanes", Lane.class),
+                DROPPED = Handles.field(Context.class, "dropped", int.class),
+                UNFOLDS = Handles.field(Context.class, "unfolds", int.class),
+                UNATTRIBUTED = Handles.field(Context.class, "unattributed", int.class);
 
         static final Context NONE = new Context(-1, false); // below SPAN and never seen: a tick through NOOP or a pooled handle takes Span.unrecorded
         /** Of the spans timed outside a trace for global listeners: records nothing, never released. */
@@ -903,10 +904,7 @@ public final class Tempo {
                     long commit = l.committed();
                     int rows = (int) (commit >>> 32), events = (int) commit;
                     for (int r = 0; r < rows; r++) {
-                        Rows c = l.rows[r >>> Lane.CHUNK_BITS];
-                        int i = r & Lane.MASK, f = c.flags[i];
-                        if (c.name[i] != id || (f & (HANDOFF | UNRUN)) != 0) continue;
-                        long d = (long) Lane.DUR.getOpaque(c.dur, i);
+                        long d = Lane.counted(l.rows[r >>> Lane.CHUNK_BITS], r & Lane.MASK, id);
                         if (d == Lane.OPEN) continue;
                         count++;
                         sum += d;
@@ -923,10 +921,8 @@ public final class Tempo {
                     }
                     Aggs a = (Aggs) Lane.AGGS.getAcquire(l);
                     for (int e = 0, n = a == null ? 0 : a.size(); e < n; e++) {
-                        int k = e * Aggs.KEY, b = e * Aggs.CELLS, kind = a.keys[k + Aggs.KIND];
-                        // as in Shape: not ended yet, or anchored at a row past the rows read
-                        if (a.keys[k + Aggs.NAME] != id || a.cells[b + Aggs.COUNT] == 0 || kind == Aggs.TASKS
-                                || kind == Aggs.SPANS && a.keys[k] >= rows) continue;
+                        if (!Aggs.counts(a.keys, a.cells, e, id, rows)) continue;
+                        int b = e * Aggs.CELLS, kind = a.keys[e * Aggs.KEY + Aggs.KIND];
                         if (kind != Aggs.UNRUN) { // a folded task that ran, a folded or undrawn span
                             count += a.cells[b + Aggs.COUNT];
                             sum += a.cells[b + Aggs.SUM];
@@ -988,9 +984,8 @@ public final class Tempo {
             int rows = (int) (l.committed() >>> 32), n = a.size();
             if (to >= 0) n = Math.min(n, to);
             for (int e = from; e < n; e++) {
-                int k = e * Aggs.KEY, b = e * Aggs.CELLS, kind = a.keys[k + Aggs.KIND];
-                if (a.keys[k + Aggs.NAME] != id || a.cells[b + Aggs.COUNT] == 0 || kind == Aggs.TASKS
-                        || kind == Aggs.SPANS && a.keys[k] >= rows || !Trace.within(a.scopes[e], block)) continue;
+                if (!Aggs.counts(a.keys, a.cells, e, id, rows) || !Trace.within(a.scopes[e], block)) continue;
+                int b = e * Aggs.CELLS, kind = a.keys[e * Aggs.KEY + Aggs.KIND];
                 if (kind != Aggs.UNRUN) {
                     sum[0] += a.cells[b + Aggs.COUNT];
                     sum[1] += a.cells[b + Aggs.SUM];
@@ -1200,10 +1195,7 @@ public final class Tempo {
                 Lane l = lane[k];
                 for (int r = from[k]; r < to[k]; r++) {
                     if (!has(k, r)) continue;
-                    Rows c = l.rows[r >>> Lane.CHUNK_BITS];
-                    int i = r & Lane.MASK, f = c.flags[i];
-                    if (c.name[i] != id || (f & (HANDOFF | UNRUN)) != 0) continue;
-                    long d = (long) Lane.DUR.getOpaque(c.dur, i);
+                    long d = Lane.counted(l.rows[r >>> Lane.CHUNK_BITS], r & Lane.MASK, id);
                     if (d == Lane.OPEN) continue;
                     sum[0]++;
                     sum[1] += d;
@@ -1244,16 +1236,8 @@ public final class Tempo {
      */
     static final class Totals {
         static final int COUNT = 0, SUM = 1, MIN = 2, MAX = 3, WAIT_SUM = 4, WAIT_MAX = 5, CELLS = 6;
-        private static final VarHandle KEY = MethodHandles.arrayElementVarHandle(int[].class),
-                CELL = MethodHandles.arrayElementVarHandle(long[].class), NEXT;
-
-        static {
-            try {
-                NEXT = MethodHandles.lookup().findVarHandle(Totals.class, "next", Totals.class);
-            } catch (ReflectiveOperationException e) {
-                throw new ExceptionInInitializerError(e);
-            }
-        }
+        private static final VarHandle KEY = MethodHandles.arrayElementVarHandle(int[].class), CELL = Handles.LONGS,
+                NEXT = Handles.field(Totals.class, "next", Totals.class);
 
         private final int[] keys;   // name id + 1; 0 is a free slot
         private final long[] cells; // CELLS per slot; MIN holds Long.MAX_VALUE - min, so every extreme is a max from 0
@@ -1358,18 +1342,9 @@ public final class Tempo {
      * no trace.
      */
     static final class ThreadSlot {
-        private static final VarHandle RETURNED, RETURNED_PHASES, RETURNED_KITS;
-
-        static {
-            try {
-                MethodHandles.Lookup l = MethodHandles.lookup();
-                RETURNED = l.findVarHandle(ThreadSlot.class, "returned", Span.class);
-                RETURNED_PHASES = l.findVarHandle(ThreadSlot.class, "returnedPhases", Phase.class);
-                RETURNED_KITS = l.findVarHandle(ThreadSlot.class, "returnedKits", Kit.class);
-            } catch (ReflectiveOperationException e) {
-                throw new ExceptionInInitializerError(e);
-            }
-        }
+        private static final VarHandle RETURNED = Handles.field(ThreadSlot.class, "returned", Span.class),
+                RETURNED_PHASES = Handles.field(ThreadSlot.class, "returnedPhases", Phase.class),
+                RETURNED_KITS = Handles.field(ThreadSlot.class, "returnedKits", Kit.class);
 
         Lane current;
         Lane free; // the spans timed outside a trace for global listeners; created on first use
@@ -1547,18 +1522,9 @@ public final class Tempo {
      * read a stale {@code next} fails its CAS instead of corrupting the stack (no ABA). Allocation-free.
      */
     static final class Pool<T> {
-        private static final VarHandle FULL, EMPTY;
+        private static final VarHandle FULL = Handles.field(Pool.class, "full", long.class),
+                EMPTY = Handles.field(Pool.class, "empty", long.class);
         private static final long STEP = 1L << 32, INDEX = STEP - 1;
-
-        static {
-            try {
-                MethodHandles.Lookup l = MethodHandles.lookup();
-                FULL = l.findVarHandle(Pool.class, "full", long.class);
-                EMPTY = l.findVarHandle(Pool.class, "empty", long.class);
-            } catch (ReflectiveOperationException e) {
-                throw new ExceptionInInitializerError(e);
-            }
-        }
 
         private final Object[] items; // items[i] holds a chunk while slot i is on the full stack
         private final int[] next;     // index + 1 of the slot below slot i on its stack, 0 at the bottom
@@ -1636,20 +1602,12 @@ public final class Tempo {
         static final int NO_ROW = -1, CROSS = -2;
         static final long OPEN = Long.MIN_VALUE;
 
-        private static final VarHandle COMMIT, STATE, LABELS, AGGS, WAITING, DUR = MethodHandles.arrayElementVarHandle(long[].class);
-
-        static {
-            try {
-                MethodHandles.Lookup l = MethodHandles.lookup();
-                COMMIT = l.findVarHandle(Lane.class, "commit", long.class);
-                STATE = l.findVarHandle(Lane.class, "state", int.class);
-                LABELS = l.findVarHandle(Lane.class, "labels", String[].class);
-                AGGS = l.findVarHandle(Lane.class, "aggs", Aggs.class);
-                WAITING = l.findVarHandle(Lane.class, "waiting", Task.class);
-            } catch (ReflectiveOperationException e) {
-                throw new ExceptionInInitializerError(e);
-            }
-        }
+        private static final VarHandle COMMIT = Handles.field(Lane.class, "commit", long.class),
+                STATE = Handles.field(Lane.class, "state", int.class),
+                LABELS = Handles.field(Lane.class, "labels", String[].class),
+                AGGS = Handles.field(Lane.class, "aggs", Aggs.class),
+                WAITING = Handles.field(Lane.class, "waiting", Task.class),
+                DUR = Handles.LONGS;
 
         /** The lane of a pooled handle: retired from the start, so every use of such a handle is stale. */
         static final Lane POOLED = new Lane(Context.NONE, null);
@@ -1778,10 +1736,7 @@ public final class Tempo {
                 outer = new Trace[MAX_DEPTH];
                 outerAt = new int[MAX_DEPTH];
             }
-            if (credit != 0) {
-                scope.refund(credit);
-                credit = 0;
-            }
+            refundCredit();
             outer[d] = scope;
             outerAt[d] = scopeAt;
             scope = s;
@@ -1811,13 +1766,18 @@ public final class Tempo {
             }
         }
 
+        /** Gives the budget held for the current scope back to it. */
+        private void refundCredit() {
+            if (credit != 0) {
+                scope.refund(credit);
+                credit = 0;
+            }
+        }
+
         /** Restores the scope from before every switch at depth {@code d} or above; the spans there have ended. */
         private void leaveScopes(int d) {
             while (scopeAt >= d) {
-                if (credit != 0) {
-                    scope.refund(credit);
-                    credit = 0;
-                }
+                refundCredit();
                 int at = scopeAt;
                 scope = outer[at];
                 scopeAt = outerAt[at];
@@ -1864,18 +1824,10 @@ public final class Tempo {
          * counted in a TASKS aggregate, which the task folds into. Otherwise, or at a cap, it is undrawn:
          * nothing is written, and the task keeps the row its spans will hang from.
          */
-        void submit(Task t, Name n, String text, int bits) {
-            int flags = 0;
+        void submit(Task t, Name given, String text, int bits) {
             Trace sc = scope;
-            if (text != null) {
-                n = sc.nameOf(text);
-                if (Name.overflowed(n, text)) flags = MISUSE;
-            }
-            if (n == null) {
-                sc.misuse("null name");
-                n = Name.UNKNOWN;
-                flags = MISUSE;
-            }
+            Name n = sc.nameOf(given, text);
+            int flags = Trace.nameFlags(given, text, n);
             int mode = sc.sawStep();
             t.name = n;
             int p = rowAt[depth - 1];
@@ -1988,8 +1940,7 @@ public final class Tempo {
             append(r, QWAIT, Math.max(0, now - h.submit));
             publish();
             if (run && root) {
-                saved = slot.current;
-                slot.current = this;
+                enterRoot();
             } else if (root) {
                 idle();
             }
@@ -2036,10 +1987,7 @@ public final class Tempo {
             s.folded = true;
             int anchor = t.keys[target * Aggs.KEY + Aggs.ANCHOR];
             if (foreign && !root && anchor >= 0) cross(d, h.lane, anchor); // inline in another scope: under its submit
-            if (root) {
-                saved = slot.current;
-                slot.current = this;
-            }
+            if (root) enterRoot();
             return s;
         }
 
@@ -2079,10 +2027,7 @@ public final class Tempo {
             s.hidden = true;
             int r = h.row();
             if (r >= 0 && (root || foreign)) cross(d, h.lane, r);
-            if (root) {
-                saved = slot.current;
-                slot.current = this;
-            }
+            if (root) enterRoot();
             return s;
         }
 
@@ -2128,8 +2073,7 @@ public final class Tempo {
             startCpu(0, cpu);
             rows[h.row >>> CHUNK_BITS].start[h.row & MASK] = 0;
             publish();
-            saved = slot.current;
-            slot.current = this;
+            enterRoot();
             return h;
         }
 
@@ -2140,8 +2084,8 @@ public final class Tempo {
             if (free) return n != null && n.listened() ? freeFrame(n) : NOOP;
             if (timed != 0 && underStop()) flags |= afterStop();
             if (n == null) {
-                scope.misuse("null name");
-                return push(Name.UNKNOWN, flags | MISUSE);
+                n = scope.unnamed();
+                flags |= MISUSE;
             }
             return push(n, flags);
         }
@@ -2158,8 +2102,7 @@ public final class Tempo {
             int mode = scope.sawStep();
             if (timed != 0 && underStop()) flags |= afterStop();
             if (n == null) {
-                scope.misuse("null name");
-                n = Name.UNKNOWN;
+                n = scope.unnamed();
                 flags |= MISUSE;
             }
             return mode < Context.STEP_MODE ? undrawn(n) : budgeted(n, flags | STEP_ROW);
@@ -2177,8 +2120,7 @@ public final class Tempo {
             if (sc.mode < Context.TICK_MODE && (free || sc.sawStep() < Context.TICK_MODE)) return NOOP;
             if (timed != 0 && underStop()) flags |= afterStop();
             if (n == null) {
-                sc.misuse("null name");
-                n = Name.UNKNOWN;
+                n = sc.unnamed();
                 flags |= MISUSE;
             }
             return budgeted(n, flags | TICK_ROW);
@@ -2241,18 +2183,14 @@ public final class Tempo {
          */
         private boolean unfold() {
             Span h = handles[0];
-            Aggs a = aggs;
-            if (h.row != FRAME || h.agg < 0 || a.keys[h.agg * Aggs.KEY + Aggs.KIND] != Aggs.RAN) return false;
-            int k = h.agg * Aggs.KEY, target = a.keys[k + Aggs.ANCHOR], from = a.keys[k + Aggs.LANE];
-            if (rowCount == MAX_ROWS || !ctx.unfold()) return false;
+            if (!foldedRoot(h) || rowCount == MAX_ROWS || !ctx.unfold()) return false;
             int r = row(h.frame, TASK | h.flags, NO_ROW);
             if (r < 0) return false;
             Rows c = rows[r >>> CHUNK_BITS];
             c.start[r & MASK] = h.time;
             DUR.setOpaque(c.dur, r & MASK, OPEN);
-            Lane sub = ctx.lane(from);
-            int anchor = sub == null ? -1 : sub.taskAnchor(target);
-            if (anchor >= 0) append(r, XPARENT, (long) from << 32 | anchor);
+            long under = submitter(); // before h.agg goes
+            if (under >= 0) append(r, XPARENT, under);
             append(r, QWAIT, h.wait);
             h.row = r;
             h.agg = -1;
@@ -2268,12 +2206,17 @@ public final class Tempo {
          */
         private long submitter() {
             Span h = handles[0];
+            if (!foldedRoot(h)) return -1;
             Aggs a = aggs;
-            if (h.row != FRAME || h.agg < 0 || a.keys[h.agg * Aggs.KEY + Aggs.KIND] != Aggs.RAN) return -1;
             int k = h.agg * Aggs.KEY, from = a.keys[k + Aggs.LANE];
             Lane sub = from < 0 ? null : ctx.lane(from);
             int anchor = sub == null ? -1 : sub.taskAnchor(a.keys[k + Aggs.ANCHOR]);
             return anchor < 0 ? -1 : (long) from << 32 | anchor;
+        }
+
+        /** Whether {@code h}, the handle at the root of this lane, is a folded task that ran: a frame in a RAN entry. */
+        private boolean foldedRoot(Span h) {
+            return h.row == FRAME && h.agg >= 0 && aggs.keys[h.agg * Aggs.KEY + Aggs.KIND] == Aggs.RAN;
         }
 
         /** Closes everything above depth {@code d}, healed, so a span can open on top of {@code d}: misuse. */
@@ -2828,7 +2771,7 @@ public final class Tempo {
                 endPhase(d, now, mismatch ? MISUSE : 0);
             } else if (n != null) {
                 long from = times[d << 2 | MARK], dur = Math.max(0, now - from);
-                if (phaseAt[d << 2 | BOUNDS]++ == 0) times[d << 2 | FIRST] = from;
+                boundary(d, from); // a no-op but for the count and the first boundary: times[MARK] holds from
                 boundary(d, now);
                 Span h = handles[d];
                 int r = h.row == FRAME ? -1 : row(n, flags | PHASE | RETRO, h.row);
@@ -2908,8 +2851,7 @@ public final class Tempo {
             if (phaseAt[d << 2 | ROW] != NO_PHASE) endPhase(d, at, clamped ? MISUSE : 0);
             else boundary(d, at);
             times[d << 2 | STOP] = at;
-            phaseAt[d << 2 | MODE] |= STOPPED;
-            phaseAt[d << 2 | MODE] |= MANUAL;
+            phaseAt[d << 2 | MODE] |= STOPPED | MANUAL;
             if (clamped) flagRow(d);
             publish();
             if (thrown != null) rethrow();
@@ -2996,12 +2938,15 @@ public final class Tempo {
             Phase p = strict ? null : slot.takePhase();
             if (p == null) p = new Phase();
             p.bind(this, handles[d], d, r);
-            if (!strict) {
-                if (issuedPhases == null) issuedPhasesTail = p;
-                p.link = issuedPhases;
-                issuedPhases = p;
-            }
+            if (!strict) track(p);
             return p;
+        }
+
+        /** Lists pooled phase handle {@code p} as issued, to go back to the slot as the lane retires. */
+        private void track(Phase p) {
+            if (issuedPhases == null) issuedPhasesTail = p;
+            p.link = issuedPhases;
+            issuedPhases = p;
         }
 
         /**
@@ -3018,17 +2963,29 @@ public final class Tempo {
             if (f == null) rowless = f = new Phase[MAX_DEPTH];
             Phase p = f[d];
             if (p == null) {
-                if (free) p = new Phase();
-                else if ((p = slot.takePhase()) == null) p = new Phase();
-                if (!free) {
-                    if (issuedPhases == null) issuedPhasesTail = p;
-                    p.link = issuedPhases;
-                    issuedPhases = p;
+                if (free) {
+                    p = new Phase();
+                } else {
+                    if ((p = slot.takePhase()) == null) p = new Phase();
+                    track(p);
                 }
                 f[d] = p;
             }
             p.bind(this, handles[d], d, FRAME);
             return p;
+        }
+
+        /** Duration {@code dur} of a row that started at {@code start}, or while it is {@link #OPEN} its age at {@code now}. */
+        static long duration(long dur, long start, long now) {
+            return dur != OPEN ? dur : Math.max(0, now - start);
+        }
+
+        /**
+         * What row {@code i} of chunk {@code c} adds to the totals of name {@code id}, read from any thread: its
+         * duration, or {@link #OPEN} for none (another name, a handoff, a cancelled task, or still open).
+         */
+        static long counted(Rows c, int i, int id) {
+            return c.name[i] != id || (c.flags[i] & (HANDOFF | UNRUN)) != 0 ? OPEN : (long) DUR.getOpaque(c.dur, i);
         }
 
         int nameOf(int r) {
@@ -3057,6 +3014,12 @@ public final class Tempo {
             publish();
             leave();
             return true;
+        }
+
+        /** Links this lane, its root just opened, into the slot's chain of open lane roots as the current one. */
+        private void enterRoot() {
+            saved = slot.current;
+            slot.current = this;
         }
 
         /**
@@ -3128,10 +3091,7 @@ public final class Tempo {
         // IDLE->RETIRED. Both accesses are volatile, so at least one side sees the other and retires.
         // Unspent budget goes back to the trace first, so no idle lane strands credits.
         private void idle() {
-            if (credit != 0) {
-                scope.refund(credit);
-                credit = 0;
-            }
+            refundCredit();
             state = state & ~KIND;
             if (retireRequested) retire();
         }
@@ -3213,10 +3173,7 @@ public final class Tempo {
 
         /** Duration of row {@code r}, or its age while open; 0 once released. Safe from any thread. */
         long elapsed(int r) {
-            if (ctx.released || retired()) return 0; // volatile reads before the commit, as in Shape
-            long c = committed();
-            if (r < 0 || r >= (int) (c >>> 32)) return 0;
-            Rows k = rows[r >>> CHUNK_BITS];
+            Rows k = chunkIn(r);
             if (k == null) return 0;
             int i = r & MASK;
             long dur = (long) DUR.getOpaque(k.dur, i), start = k.start[i];
@@ -3227,10 +3184,7 @@ public final class Tempo {
 
         /** Name id of row {@code r}, or -1 once released or past the commit. Safe from any thread. */
         int nameIn(int r) {
-            if (ctx.released || retired()) return -1;
-            long c = committed();
-            if (r < 0 || r >= (int) (c >>> 32)) return -1;
-            Rows k = rows[r >>> CHUNK_BITS];
+            Rows k = chunkIn(r);
             if (k == null) return -1;
             int id = k.name[r & MASK];
             VarHandle.acquireFence();
@@ -3239,14 +3193,23 @@ public final class Tempo {
 
         /** Start of row {@code r} from the trace's start, or 0 once released or past the commit. Safe from any thread. */
         long startIn(int r) {
-            if (ctx.released || retired()) return 0;
-            long c = committed();
-            if (r < 0 || r >= (int) (c >>> 32)) return 0;
-            Rows k = rows[r >>> CHUNK_BITS];
+            Rows k = chunkIn(r);
             if (k == null) return 0;
             long start = k.start[r & MASK];
             VarHandle.acquireFence();
             return ctx.released ? 0 : start;
+        }
+
+        /**
+         * The chunk of row {@code r} for a read from any thread, or null once released or retired, past the
+         * commit, or gone: the volatile reads come before the commit, as in Shape, and the caller checks
+         * {@code released} again after its reads, as the chunk may have been recycled meanwhile.
+         */
+        private Rows chunkIn(int r) {
+            if (ctx.released || retired()) return null;
+            long c = committed();
+            if (r < 0 || r >= (int) (c >>> 32)) return null;
+            return rows[r >>> CHUNK_BITS];
         }
 
         /**
@@ -3266,7 +3229,7 @@ public final class Tempo {
                     int i = r & MASK;
                     if (r != root && (k.parent[i] != root || (k.flags[i] & LABELED) == 0)) continue;
                     long d = (long) DUR.getOpaque(k.dur, i), s = k.start[i];
-                    d = d != OPEN ? d : Math.max(0, now - s);
+                    d = duration(d, s, now);
                     if (r == root) {
                         t.total = d;
                         base = s;
@@ -3316,15 +3279,7 @@ public final class Tempo {
                 WAIT_SUM = 9, WAIT_MAX = 10,
                 FLAGS = 11,     // the flags every occurrence has
                 SUBMITS = 12, SUBMIT_SUM = 13, SUBMIT_FIRST = 14; // handoffs submitted (TASKS), begun (RAN) or cancelled (UNRUN)
-        private static final VarHandle SIZE;
-
-        static {
-            try {
-                SIZE = MethodHandles.lookup().findVarHandle(Aggs.class, "size", int.class);
-            } catch (ReflectiveOperationException e) {
-                throw new ExceptionInInitializerError(e);
-            }
-        }
+        private static final VarHandle SIZE = Handles.field(Aggs.class, "size", int.class);
 
         final int[] keys;
         final long[] cells;
@@ -3337,6 +3292,16 @@ public final class Tempo {
             cells = new long[capacity * CELLS];
             scopes = new Trace[capacity];
             index = new int[capacity * 2];
+        }
+
+        /**
+         * Whether entry {@code e} of {@code keys} and {@code cells}, a live table's or a {@link Shape}'s, counts
+         * towards the totals of name {@code id}: an entry of that name with an ended occurrence, not the TASKS
+         * entry of submits, and not a SPANS entry anchored at a row past the {@code rows} read.
+         */
+        static boolean counts(int[] keys, long[] cells, int e, int id, int rows) {
+            int k = e * KEY, kind = keys[k + KIND];
+            return keys[k + NAME] == id && cells[e * CELLS + COUNT] != 0 && kind != TASKS && (kind != SPANS || keys[k] < rows);
         }
 
         /** Entries published so far; any thread. */
@@ -4092,7 +4057,7 @@ public final class Tempo {
             v.name = Name.byId(b.name[br]);
             v.start = s.start[r] - waited;
             v.open = dur == Lane.OPEN;
-            v.duration = v.open ? Math.max(0, now - b.start[br]) : dur;
+            v.duration = Lane.duration(dur, b.start[br], now);
             v.flags = begun ? flags | b.flags[br] : flags;
             v.handoff = handoff || unfolded;
             v.begun = begun || unfolded;
@@ -4141,9 +4106,8 @@ public final class Tempo {
                     max = Math.max(max, d);
                 }
                 for (int e = 0; e < s.aggs; e++) { // as Trace.total: never-started tasks have no wait yet
-                    int k = e * Aggs.KEY, b = e * Aggs.CELLS, kind = s.aggKey[k + Aggs.KIND];
-                    if (s.aggKey[k + Aggs.NAME] != id || s.aggCell[b + Aggs.COUNT] == 0 || kind == Aggs.TASKS
-                            || kind == Aggs.SPANS && s.aggKey[k] >= s.rows || subtree && (s.aggIn == null || !s.aggIn[e])) continue;
+                    if (!Aggs.counts(s.aggKey, s.aggCell, e, id, s.rows) || subtree && (s.aggIn == null || !s.aggIn[e])) continue;
+                    int b = e * Aggs.CELLS, kind = s.aggKey[e * Aggs.KEY + Aggs.KIND];
                     if (kind != Aggs.UNRUN) {
                         count += s.aggCell[b + Aggs.COUNT];
                         sum += s.aggCell[b + Aggs.SUM];
@@ -4175,7 +4139,7 @@ public final class Tempo {
             Shape s = top();
             if (s == null) return 0;
             int r = rootRow;
-            return s.dur[r] != Lane.OPEN ? s.dur[r] : Math.max(0, now - s.start[r]);
+            return Lane.duration(s.dur[r], s.start[r], now);
         }
 
         /**
@@ -4249,8 +4213,7 @@ public final class Tempo {
             t.total = elapsedNanos();
             for (int r = rootRow + 1; r < s.rows; r++) { // a span's phase rows are in start order, see Lane.tops
                 if (s.parent[r] != rootRow || (s.flags[r] & LABELED) == 0) continue;
-                long d = s.dur[r];
-                t.add(r, s.name[r], s.label == null ? null : s.label[r], s.start[r] - base, d != Lane.OPEN ? d : Math.max(0, now - s.start[r]));
+                t.add(r, s.name[r], s.label == null ? null : s.label[r], s.start[r] - base, Lane.duration(s.dur[r], s.start[r], now));
             }
             return t;
         }
@@ -5440,20 +5403,11 @@ public final class Tempo {
      * }</pre>
      */
     public static final class Trace extends Span {
-        private static final VarHandle MODE, CREDITS, TOTALS, CLOSED, RAN;
-
-        static {
-            try {
-                MethodHandles.Lookup l = MethodHandles.lookup();
-                MODE = l.findVarHandle(Trace.class, "mode", int.class);
-                CREDITS = l.findVarHandle(Trace.class, "credits", int.class);
-                TOTALS = l.findVarHandle(Trace.class, "totals", Totals.class);
-                CLOSED = l.findVarHandle(Span.class, "wait", long.class);
-                RAN = l.findVarHandle(Span.class, "flags", int.class);
-            } catch (ReflectiveOperationException e) {
-                throw new ExceptionInInitializerError(e);
-            }
-        }
+        private static final VarHandle MODE = Handles.field(Trace.class, "mode", int.class),
+                CREDITS = Handles.field(Trace.class, "credits", int.class),
+                TOTALS = Handles.field(Trace.class, "totals", Totals.class),
+                CLOSED = Handles.field(Span.class, "wait", long.class),
+                RAN = Handles.field(Span.class, "flags", int.class);
 
         private final boolean nested; // joined an outer trace: renders its subtree, releases nothing
         Consumer<String> printer;     // printOnClose; written and read by the owner thread
@@ -5530,20 +5484,11 @@ public final class Tempo {
             // Right after: CPU covers the root like its wall time, and the first CPU read of a JVM (it loads
             // the management bean, milliseconds) happens here, counted in the root's own time.
             long cpu = t.measuresCpu() ? ctx.cpuNow() : -1;
-            int flags = 0;
-            if (text != null) {
-                name = t.nameOf(text);
-                if (Name.overflowed(name, text)) flags = MISUSE;
-            }
-            if (name == null) {
-                t.misuse("null name");
-                name = Name.UNKNOWN;
-                flags = MISUSE;
-            }
+            Name n = t.nameOf(name, text);
             Lane lane = ctx.register(new Lane(ctx, slot));
             t.lane = lane;
             t.owner = lane.owner;
-            lane.openRoot(t, name, flags, cpu);
+            lane.openRoot(t, n, nameFlags(name, text, n), cpu);
             return t;
         }
 
@@ -5554,17 +5499,8 @@ public final class Tempo {
         private static Trace nest(Lane cur, Name name, String text, Options options) {
             Context ctx = cur.ctx;
             Trace t = new Trace(cur, ctx, cur.depth, cur.scope, options);
-            int flags = 0;
-            if (text != null) {
-                name = t.nameOf(text);
-                if (Name.overflowed(name, text)) flags = MISUSE;
-            }
-            if (name == null) {
-                t.misuse("null name");
-                name = Name.UNKNOWN;
-                flags = MISUSE;
-            }
-            return cur.nest(t, name, flags) == null ? Context.NONE.root : t;
+            Name n = t.nameOf(name, text);
+            return cur.nest(t, n, nameFlags(name, text, n)) == null ? Context.NONE.root : t;
         }
 
         // ---- the scope (any thread unless said otherwise) ----
@@ -5719,6 +5655,26 @@ public final class Tempo {
             Name n = Name.intern(text, true);
             if (Name.overflowed(n, text)) misuse("name table full: " + Name.DYNAMIC_CAP + " names from strings");
             return n;
+        }
+
+        /**
+         * The name of a trace, block or task given as {@code given} or, if not null, as {@code text} ({@link
+         * #nameOf(String)}); null is misuse in this scope, recorded as {@code ?}. {@link #nameFlags} flags it.
+         */
+        Name nameOf(Name given, String text) {
+            Name n = text != null ? nameOf(text) : given;
+            return n != null ? n : unnamed();
+        }
+
+        /** {@code MISUSE} if {@link #nameOf(Name, String)} of {@code given} and {@code text} healed into {@code n}, else 0. */
+        static int nameFlags(Name given, String text, Name n) {
+            return (text != null ? Name.overflowed(n, text) : given == null) ? MISUSE : 0;
+        }
+
+        /** A null name: misuse in this scope, recorded as {@code ?}. */
+        Name unnamed() {
+            misuse("null name");
+            return Name.UNKNOWN;
         }
 
         /** The id of attribute key {@code key}; null is misuse in this scope, recorded as {@code ?}. */
@@ -6073,15 +6029,7 @@ public final class Tempo {
      * it is open.
      */
     public static class Span extends Timing implements AutoCloseable {
-        private static final VarHandle STAMP;
-
-        static {
-            try {
-                STAMP = MethodHandles.lookup().findVarHandle(Span.class, "stamp", long.class);
-            } catch (ReflectiveOperationException e) {
-                throw new ExceptionInInitializerError(e);
-            }
-        }
+        private static final VarHandle STAMP = Handles.field(Span.class, "stamp", long.class);
 
         static final String STALE = "span used after its trace was released";
 
@@ -6248,54 +6196,22 @@ public final class Tempo {
 
         /** Runs {@code body} inside a child span; a throwable flags the span failed and is rethrown unwrapped. */
         public <E extends Exception> void run(Name name, ThrowingRunnable<E> body) throws E {
-            Span s = span(name);
-            try {
-                body.run();
-            } catch (Throwable t) {
-                s.fail();
-                throw t;
-            } finally {
-                s.close();
-            }
+            Tempo.run(span(name), body);
         }
 
         /** Like {@link #run(Name, ThrowingRunnable)}, the name looked up as for {@link Tempo#span(String)}. */
         public <E extends Exception> void run(String name, ThrowingRunnable<E> body) throws E {
-            Span s = span(name);
-            try {
-                body.run();
-            } catch (Throwable t) {
-                s.fail();
-                throw t;
-            } finally {
-                s.close();
-            }
+            Tempo.run(span(name), body);
         }
 
         /** Like {@link #run(Name, ThrowingRunnable)} for a body with a result. */
         public <T, E extends Exception> T call(Name name, ThrowingSupplier<T, E> body) throws E {
-            Span s = span(name);
-            try {
-                return body.get();
-            } catch (Throwable t) {
-                s.fail();
-                throw t;
-            } finally {
-                s.close();
-            }
+            return Tempo.call(span(name), body);
         }
 
         /** Like {@link #call(Name, ThrowingSupplier)}, the name looked up as for {@link Tempo#span(String)}. */
         public <T, E extends Exception> T call(String name, ThrowingSupplier<T, E> body) throws E {
-            Span s = span(name);
-            try {
-                return body.get();
-            } catch (Throwable t) {
-                s.fail();
-                throw t;
-            } finally {
-                s.close();
-            }
+            return Tempo.call(span(name), body);
         }
 
         /**
@@ -6423,8 +6339,7 @@ public final class Tempo {
          * #step}).
          */
         public Span set(Name key, long value) {
-            if (owned() && row != Lane.FRAME && !lane.event(row, key(key) << KIND_BITS | ATTR_LONG, value)) misuse(STALE);
-            return this;
+            return event(key, ATTR_LONG, value);
         }
 
         /** Like {@link #set(Name, long)}, the key looked up as for {@link Tempo#span(String)}. */
@@ -6433,9 +6348,7 @@ public final class Tempo {
         }
 
         public Span set(Name key, double value) {
-            if (owned() && row != Lane.FRAME
-                    && !lane.event(row, key(key) << KIND_BITS | ATTR_DOUBLE, Double.doubleToRawLongBits(value))) misuse(STALE);
-            return this;
+            return event(key, ATTR_DOUBLE, Double.doubleToRawLongBits(value));
         }
 
         /** Like {@link #set(Name, double)}, the key looked up as for {@link Tempo#span(String)}. */
@@ -6443,8 +6356,10 @@ public final class Tempo {
             return lane == null || lane.free ? this : set(scope.nameOf(key), value);
         }
 
-        private int key(Name key) {
-            return scope.attrKey(key);
+        /** An attribute of kind {@code kind} with value bits {@code bits} on this span's row: {@link #set(Name, long)}. */
+        private Span event(Name key, int kind, long bits) {
+            if (owned() && row != Lane.FRAME && !lane.event(row, scope.attrKey(key) << KIND_BITS | kind, bits)) misuse(STALE);
+            return this;
         }
 
         /**
@@ -6618,15 +6533,7 @@ public final class Tempo {
      * none, share one handle per depth: they count towards the totals but keep no attributes.
      */
     public static final class Phase extends Timing {
-        private static final VarHandle STAMP;
-
-        static {
-            try {
-                STAMP = MethodHandles.lookup().findVarHandle(Phase.class, "stamp", long.class);
-            } catch (ReflectiveOperationException e) {
-                throw new ExceptionInInitializerError(e);
-            }
-        }
+        private static final VarHandle STAMP = Handles.field(Phase.class, "stamp", long.class);
 
         /** The phase of {@link Tempo#NOOP}: records nothing; its {@link #done()} returns {@link Tempo#NOOP}. */
         public static final Phase NOOP = new Phase();
@@ -6703,8 +6610,7 @@ public final class Tempo {
         /** Attaches a number to this phase, also after it ended; ignored on a phase without a row. */
         @Override
         public Phase set(Name key, long value) {
-            if (owned() && row != Lane.FRAME && !lane.event(row, scope().attrKey(key) << KIND_BITS | ATTR_LONG, value)) misuse(Span.STALE);
-            return this;
+            return event(key, ATTR_LONG, value);
         }
 
         /** Like {@link #set(Name, long)}, the key looked up as for {@link Tempo#span(String)}. */
@@ -6715,8 +6621,12 @@ public final class Tempo {
 
         @Override
         public Phase set(Name key, double value) {
-            if (owned() && row != Lane.FRAME
-                    && !lane.event(row, scope().attrKey(key) << KIND_BITS | ATTR_DOUBLE, Double.doubleToRawLongBits(value))) misuse(Span.STALE);
+            return event(key, ATTR_DOUBLE, Double.doubleToRawLongBits(value));
+        }
+
+        /** An attribute of kind {@code kind} with value bits {@code bits} on this phase's row: {@link #set(Name, long)}. */
+        private Phase event(Name key, int kind, long bits) {
+            if (owned() && row != Lane.FRAME && !lane.event(row, scope().attrKey(key) << KIND_BITS | kind, bits)) misuse(Span.STALE);
             return this;
         }
 
@@ -7046,15 +6956,7 @@ public final class Tempo {
         // entry; UNDRAWN, the row in lane that spans inside it hang from, or -1.
         static final int NEW = 0, BEGUN = 1, ENDED = 2, STATES = 3, UNDRAWN = 1 << 2,
                 FUTURE = 3, FUTURE_MASK = 7 << FUTURE, WAITERS = 1 << 6, QUIET = 1 << 7, ROW = 8;
-        private static final VarHandle STATE;
-
-        static {
-            try {
-                STATE = MethodHandles.lookup().findVarHandle(Task.class, "state", int.class);
-            } catch (ReflectiveOperationException e) {
-                throw new ExceptionInInitializerError(e);
-            }
-        }
+        private static final VarHandle STATE = Handles.field(Task.class, "state", int.class);
 
         // Written by the submitting thread before the task is handed on; null lane: outside a trace.
         Lane lane;
@@ -7242,21 +7144,28 @@ public final class Tempo {
 
         private Task event(Name key, int kind, long value) {
             Lane l = lane;
-            int s = state, r = s >> ROW;
-            if (l == null || (s & UNDRAWN) != 0 || r < 0) return this; // nothing recorded at the submit
-            if (Thread.currentThread() != l.owner) misuse("task used on a foreign thread");
-            else if (!l.event(r, scope().attrKey(key) << KIND_BITS | kind, value)) misuse(Span.STALE);
+            int s = state;
+            if (atRecord(l, s) && !l.event(s >> ROW, scope().attrKey(key) << KIND_BITS | kind, value)) misuse(Span.STALE);
             return this;
         }
 
         /** Marks the task's record at the submit failed; see {@link Task}. The task's own span is marked when its body throws. */
         public Task fail() {
             Lane l = lane;
-            int s = state, r = s >> ROW;
-            if (l == null || (s & UNDRAWN) != 0 || r < 0) return this;
-            if (Thread.currentThread() != l.owner) misuse("task used on a foreign thread");
-            else if (!l.flag(r, FAILED)) misuse(Span.STALE);
+            int s = state;
+            if (atRecord(l, s) && !l.flag(s >> ROW, FAILED)) misuse(Span.STALE);
             return this;
+        }
+
+        /**
+         * Whether the task, bound to lane {@code l} in state {@code s}, has a record at the submit for an
+         * attribute or flag to go to, and this is its lane's owner; a foreign thread is misuse.
+         */
+        private boolean atRecord(Lane l, int s) {
+            if (l == null || (s & UNDRAWN) != 0 || s >> ROW < 0) return false; // nothing recorded at the submit
+            if (Thread.currentThread() == l.owner) return true;
+            misuse("task used on a foreign thread");
+            return false;
         }
 
         /** Like {@link #fail()}; only the flag is recorded, not the throwable. */
