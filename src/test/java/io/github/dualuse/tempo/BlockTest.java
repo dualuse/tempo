@@ -641,6 +641,38 @@ class BlockTest {
         req.release();
     }
 
+    /** CPU time is off by default; a block takes the request's setting unless it sets its own. */
+    @Test
+    void aBlockTakesTheRequestsCpuSettingUnlessItSetsItsOwn() {
+        TempoTest.Clock cpu = new TempoTest.Clock();
+        Trace req = Tempo.trace(SEARCH, opts().cpuClock(cpu));   // off by default
+        Trace on = Tempo.trace(RERANK, new Options().cpu(true)); // its own: on
+        Trace inner = Tempo.trace(INDEX);                         // unset: the enclosing block's, on
+        Span load = Tempo.span(LOAD).cpu();                       // asks, and is measured
+        cpu.add(3);
+        load.close();
+        inner.close();
+        on.close();
+        Trace off = Tempo.trace(MATCH);                           // unset: the request's, off
+        Tempo.span(DECODE).cpu().close();                         // asks, and is not measured
+        off.close();
+        req.close();
+        assertFalse(req.measuresCpu() || off.measuresCpu());
+        assertTrue(on.measuresCpu() && inner.measuresCpu());
+        assertEquals("search=-1 rerank=3 index=3 load=3 match=-1 decode=-1", TempoTest.cpus(req));
+
+        Trace measured = Tempo.trace(SEARCH, opts().cpuClock(cpu).cpu(true));
+        Trace taken = Tempo.trace(RERANK);                        // unset: the request's, on
+        Trace own = Tempo.trace(INDEX, new Options().cpu(false)); // its own: off
+        cpu.add(2);
+        own.close();
+        taken.close();
+        measured.close();
+        assertEquals("search=2 rerank=2 index=-1", TempoTest.cpus(measured));
+        req.release();
+        measured.release();
+    }
+
     // ---- top-level and nested, the same code ---------------------------------------------------------
 
     /** The same block, top-level and inside a request, reports the same for itself. */
@@ -836,7 +868,7 @@ class BlockTest {
                 base.clock(() -> 1), base.lanes(1), base.strict(true)};
         for (Options o : derived) assertNotSame(base, o);
         assertEquals(512, base.budget);
-        assertEquals(Tempo.CPU_AUTO, base.cpu);
+        assertFalse(base.cpu);
         assertNull(base.cpuClock);
         assertEquals(3000, base.headerBytes);
         assertSame(Tempo.SYSTEM_CLOCK, base.clock);
@@ -845,8 +877,8 @@ class BlockTest {
         Options block = base.budget(64).strict(true), debug = block.cpu(true);
         assertEquals(64, debug.budget);
         assertTrue(debug.strict);
-        assertEquals(Tempo.CPU_ON, debug.cpu);
-        assertEquals(Tempo.CPU_AUTO, block.cpu); // a derived setting never leaks back
+        assertTrue(debug.cpu);
+        assertFalse(block.cpu || block.isSet(Options.CPU)); // a derived setting never leaks back
     }
 
     @Test

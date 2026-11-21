@@ -82,8 +82,6 @@ public final class Tempo {
     static final int KIND_BITS = 4, KIND_MASK = (1 << KIND_BITS) - 1,
             XPARENT = 1, QWAIT = 2, CPU = 3, ATTR_LONG = 4, ATTR_DOUBLE = 5, LABEL = 6;
 
-    static final int CPU_AUTO = -1, CPU_OFF = 0, CPU_ON = 1;
-
     static final LongSupplier SYSTEM_CLOCK = System::nanoTime;
 
     static final ThreadLocal<ThreadSlot> SLOT = ThreadLocal.withInitial(ThreadSlot::new);
@@ -423,7 +421,7 @@ public final class Tempo {
      *
      * <pre>{@code
      * static final Tempo.Options BLOCK = Tempo.Options.DEFAULTS.budget(64).strict(true);
-     * static final Tempo.Options DEBUG = BLOCK.cpu(true); // BLOCK still measures as the trace decides
+     * static final Tempo.Options DEBUG = BLOCK.cpu(true); // BLOCK still takes the trace's CPU setting
      * }</pre>
      *
      * A trace started inside another one, a self-contained block (see {@link Tempo#trace(Name, Options)}),
@@ -437,20 +435,20 @@ public final class Tempo {
         /** The defaults, what a trace takes without {@code Options}: derive a configuration from it. */
         public static final Options DEFAULTS = new Options();
         // Bits of `set`: the settings given by a setter, which a block takes instead of the outer trace's.
-        static final int BUDGET = 1, HEADER_BYTES = 1 << 1;
+        static final int BUDGET = 1, HEADER_BYTES = 1 << 1, CPU = 1 << 2;
 
-        final int budget, headerBytes, lanes, cpu;
-        final boolean strict;
+        final int budget, headerBytes, lanes;
+        final boolean cpu, strict;
         final LongSupplier clock, cpuClock; // cpuClock: tests only; null reads the thread's CPU time
         final LongSupplier wallClock;       // tests only
-        final int set;                      // BUDGET, HEADER_BYTES: given by a setter (cpu: not CPU_AUTO)
+        final int set;                      // BUDGET, HEADER_BYTES, CPU: given by a setter
 
         /** The defaults: a budget of 512, 3,000 header bytes, 256 lanes, no CPU time, lenient. */
         public Options() {
-            this(512, 3000, 256, CPU_AUTO, false, SYSTEM_CLOCK, null, System::currentTimeMillis, 0);
+            this(512, 3000, 256, false, false, SYSTEM_CLOCK, null, System::currentTimeMillis, 0);
         }
 
-        private Options(int budget, int headerBytes, int lanes, int cpu, boolean strict, LongSupplier clock,
+        private Options(int budget, int headerBytes, int lanes, boolean cpu, boolean strict, LongSupplier clock,
                 LongSupplier cpuClock, LongSupplier wallClock, int set) {
             this.budget = budget;
             this.headerBytes = headerBytes;
@@ -482,15 +480,15 @@ public final class Tempo {
         }
 
         /**
-         * Thread CPU time of each lane root (the trace's root and every task begun on another thread) and
-         * of the spans that ask with {@link Span#cpu()}; see {@link SpanView#cpuNanos()}. Not measured
-         * unless {@code true}. The first read in a JVM sets the clock up (it loads the management bean:
-         * milliseconds); a trace that measures CPU pays it on the thread that starts it, in the root's
-         * time, so no task's queue wait or run time ever includes it. A self-contained block that leaves it
-         * unset follows the outer trace's setting. Returns a copy.
+         * Thread CPU time, off by default. With {@code true} it is measured for the trace's root and each
+         * block's, for every task begun on another thread (a lane root), and for the spans that ask with
+         * {@link Span#cpu()}; see {@link SpanView#cpuNanos()}. The first read in a JVM sets the clock up (it loads
+         * the management bean: milliseconds); a trace that measures CPU pays it on the thread that starts
+         * it, in the root's time, so no task's queue wait or run time ever includes it. A self-contained
+         * block that leaves it unset takes the outer trace's setting. Returns a copy.
          */
         public Options cpu(boolean on) {
-            return new Options(budget, headerBytes, lanes, on ? CPU_ON : CPU_OFF, strict, clock, cpuClock, wallClock, set);
+            return new Options(budget, headerBytes, lanes, on, strict, clock, cpuClock, wallClock, set | CPU);
         }
 
         /** A fake CPU clock for tests, read on the calling thread like the real one; -1 is "not measured". A copy. */
@@ -4525,7 +4523,8 @@ public final class Tempo {
         // a block's strictness and CPU setting already include its enclosing scope's where they apply.
         final Trace up;               // the enclosing scope; null for the trace's root. A block renders its subtree, releases nothing
         final boolean strict;         // strict here: its own, or any enclosing scope's
-        final int cpu, block;         // CPU_ON, CPU_OFF or CPU_AUTO; budget handed to a lane at a time
+        final boolean cpu;            // CPU time of lane roots and of the spans that ask
+        final int block;              // budget handed to a lane at a time
         final int headerBytes;        // of its own output
         private volatile int credits; // budget of spans and tasks not handed out to a lane
         volatile Totals totals;       // lane-less: Span#add and the queue waits of lost tasks
@@ -4548,7 +4547,7 @@ public final class Tempo {
             scope = this;
             up = null;
             strict = false;
-            cpu = CPU_OFF;
+            cpu = false;
             credits = block = headerBytes = 0;
         }
 
@@ -4558,7 +4557,7 @@ public final class Tempo {
             scope = this;
             this.up = up;
             strict = up.strict || o.strict;
-            cpu = o.cpu == CPU_AUTO ? up.cpu : o.cpu;
+            cpu = o.isSet(Options.CPU) ? o.cpu : up.cpu;
             boolean own = o.isSet(Options.BUDGET); // else no sub-budget: the outer trace's remainder, in its blocks
             credits = own ? o.budget : Integer.MAX_VALUE;
             block = own ? Math.max(1, o.budget / 64) : up.block;
@@ -4601,7 +4600,7 @@ public final class Tempo {
 
         /** Whether a span opening now in this scope has its CPU time measured. */
         boolean measuresCpu() {
-            return cpu == CPU_ON;
+            return cpu;
         }
 
         /**
