@@ -247,10 +247,9 @@ public final class BlockStress {
     }
 
     /**
-     * A folded task of the block, whose scope is its TASKS entry's and whose link field is the submitter's
-     * waiting list, runs on a worker while the submitter keeps submitting folded tasks in the block, so the
-     * list is cleaned up (links rewritten) and the table grows under the worker's read. The task still runs
-     * in the block. Result: the block's count, the trace's count of tasks that ran.
+     * A folded task of the block, whose scope is its TASKS entry's, runs on a worker while the submitter
+     * keeps submitting folded tasks in the block, so the table grows under the worker's read. The task
+     * still runs in the block. Result: the block's count, the trace's count of tasks that ran.
      */
     @JCStressTest
     @Outcome(id = "1, 1", expect = ACCEPTABLE, desc = "The folded task ran in the block")

@@ -424,11 +424,12 @@ class BudgetTest {
     }
 
     /**
-     * A group that mixes tasks that ran with tasks still queued at the render: the longest wait is that of
-     * the earliest task still queued, not of the group's first submit, also when tasks began out of order.
+     * A group that mixes tasks that ran with tasks still queued at the render: each queued task waits from
+     * its own submit in the wait sum, and the longest wait counts from the group's first submit, kept
+     * within that sum, also when tasks began out of order.
      */
     @Test
-    void foldedHandoffsStillQueuedWaitFromTheirOwnSubmit() throws Exception {
+    void foldedHandoffsStillQueuedWaitFromTheGroupsFirstSubmit() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(0).cpu(false)).records(STEP);
         Span root = t;
         Task a = Tempo.task(LOAD);                    // at 0
@@ -452,9 +453,9 @@ class BudgetTest {
         t.close();
         assertEquals(lines(
                 "search 0+100000",
-                "  load 0+15000 agg*4 min=0 max=10000 maxAt=20000 extent=100000 handoff~240000/90000 @_"), tree(t));
+                "  load 0+15000 agg*4 min=0 max=10000 maxAt=20000 extent=100000 handoff~240000/100000 @_"), tree(t));
         String h = t.toHeader();
-        assertTrue(h.endsWith(";S=00.0.2s/11.0.f@_~6o.2i+4.0.a.2s.k;e=2"), h);
+        assertTrue(h.endsWith(";S=00.0.2s/11.0.f@_~6o.2s+4.0.a.2s.k;e=2"), h);
         assertEquals(4, t.folded());
     }
 
@@ -487,19 +488,14 @@ class BudgetTest {
     }
 
     /**
-     * The submitting lane keeps its folded handoffs that may still wait in a list, which it prunes of
-     * those that began before the list doubles: a long loop of tasks that run keeps it short.
+     * A summary row of many folded handoffs that ran and one that never started: the one waits from its
+     * submit, the entry's first, until the render.
      */
     @Test
-    void foldedHandoffsKeptForTheRenderArePrunedOnceTheyBegin() throws Exception {
+    void aSummaryRowCountsTheWaitOfTheHandoffThatNeverStarted() {
         Trace t = Tempo.trace(SEARCH, opts(0).cpu(false)).records(STEP);
-        Task first = Tempo.task(LOAD);            // never starts
+        Tempo.task(LOAD);                         // never starts
         for (int i = 0; i < 10_000; i++) Tempo.task(LOAD).tryBegin().close();
-        java.lang.reflect.Field head = Tempo.Lane.class.getDeclaredField("waiting");
-        head.setAccessible(true);
-        int kept = 0;
-        for (Task h = (Task) head.get(first.lane); h != null; h = (Task) h.next) kept++;
-        assertTrue(kept <= 16, "handoffs kept: " + kept);
         clock.add(10_000);
         t.close();
         assertEquals(lines(

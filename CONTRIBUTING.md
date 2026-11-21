@@ -48,7 +48,9 @@ node tests/check_site_headless.mjs   # Tempo Timeline in headless Chrome: sample
   sleeps for timing. `Options` are immutable, so a test derives what it needs from a base
   (`opts().strict(true)`) without changing the base.
 - **Misuse heals.** Outside strict mode the library never throws into the caller: misuse is
-  healed and counted. In strict mode (`Options.strict`) every misuse is an `AssertionError`.
+  healed and counted. The one exception is `Tempo.executor` over a null pool, which throws
+  `NullPointerException`, as there is no pool to run anything on. In strict mode
+  (`Options.strict`) every misuse is an `AssertionError`.
 - **The format is a contract.** [FORMAT.md](FORMAT.md) is normative. A change to the wire or
   JSON form changes FORMAT.md, the vectors in `testdata/`, `tools/tempo_ref.py` and both
   viewers in one pull request, and a change to the wire form the Java encoder too.

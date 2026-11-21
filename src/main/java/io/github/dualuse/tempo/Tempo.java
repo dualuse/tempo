@@ -316,18 +316,19 @@ public final class Tempo {
      * An executor over {@code pool} whose every submit is a task of {@code name} ({@link #runnable},
      * {@link #callable}) with its queue wait, under the submitting thread's innermost open span. The task
      * is handed to {@code pool.execute} and is itself the {@link java.util.concurrent.Future} that {@code
-     * submit} returns, so a submit allocates one object; so do {@code invokeAll} and {@code invokeAny}, one
-     * task per element. {@code Future.cancel} cancels the task first: the body of a task that has not begun
-     * never runs. A submit that {@code pool} refuses is recorded as rejected, and the {@link
-     * RejectedExecutionException} is thrown on. A task made by {@link #runnable} or {@link #callable} goes
-     * in as it is, under its own name, and is the future. Shutting down shuts {@code pool} down. A null
-     * {@code pool} is misuse (strict mode throws): the executor then runs every task on the submitting
-     * thread.
+     * submit} returns, so a submit allocates one object. {@code invokeAll} and {@code invokeAny} make one
+     * task per element, each recorded once ({@code invokeAny} also hands the pool a small runner per task,
+     * which tells it when the task ends). {@code Future.cancel} cancels the task first: the body of a task
+     * that has not begun never runs. A submit that {@code pool} refuses is recorded as rejected, and the
+     * {@link RejectedExecutionException} is thrown on. A task made by {@link #runnable} or {@link #callable}
+     * goes in as it is, under its own name, and is the future. Shutting down shuts {@code pool} down.
      *
      * <pre>{@code
      * ExecutorService match = Tempo.executor(pool, "match");
      * Future<Hit> f = match.submit(() -> score(query)); // a "match" task under the current span
      * }</pre>
+     *
+     * @throws NullPointerException if {@code pool} is null: the one call that throws outside strict mode
      */
     public static ExecutorService executor(ExecutorService pool, Name name) {
         return new TaskExecutor(pool(pool), name);
@@ -338,12 +339,9 @@ public final class Tempo {
         return new TaskExecutor(pool(pool), name == null ? null : Name.intern(name, false));
     }
 
-    /** {@code pool}, or for null (misuse in the calling thread's trace) one that runs every task at once. */
     private static ExecutorService pool(ExecutorService pool) {
-        if (pool != null) return pool;
-        Lane l = SLOT.get().current;
-        if (l != null) l.scope.misuse("null pool");
-        return new TaskExecutor.Inline();
+        if (pool == null) throw new NullPointerException("pool");
+        return pool;
     }
 
     static int clampLevel(int level) {
@@ -1203,8 +1201,6 @@ public final class Tempo {
 
         Lane current;
         StringBuilder text; // the header encoder's, reused while it stays small (Header.KEEP)
-        // TaskExecutor: the task its newTaskFor just made, until the execute that follows takes it
-        TaskFuture<?> made;
         @SuppressWarnings("unchecked")
         final WeakReference<Lane>[] lanes = new WeakReference[4];
         private int victim;
@@ -1449,7 +1445,6 @@ public final class Tempo {
                 STATE = Handles.field(Lane.class, "state", int.class),
                 LABELS = Handles.field(Lane.class, "labels", String[].class),
                 AGGS = Handles.field(Lane.class, "aggs", Aggs.class),
-                WAITING = Handles.field(Lane.class, "waiting", Task.class),
                 DUR = Handles.LONGS;
 
         /** The lane of a pooled handle: retired from the start, so every use of such a handle is stale. */
@@ -1487,13 +1482,6 @@ public final class Tempo {
 
         // Folded and undrawn spans; replaced by a grown copy via AGGS.setRelease, like labels.
         private Aggs aggs;
-
-        // The folded tasks submitted here that may not have begun, newest first and linked by Task.next, so
-        // a render knows when those that never started were submitted (Shape#settle). The owner pushes via
-        // WAITING.setRelease and, once the list has doubled, unlinks the begun and cancelled ones; an
-        // unlinked task still points down the list, so a reader walking it is not lost.
-        private Task waiting;
-        private int waitingRoom; // pushes until the list has doubled
 
         // While rowAt[d] is CROSS: the lane and row that spans opened at d + 1 hang from (linked by XPARENT),
         // so they count where the task was submitted. From the kit, created with the lane's first.
@@ -1683,7 +1671,6 @@ public final class Tempo {
                         aggs.submit(e, now);
                         folded++;
                         t.init(this, ~e, bits, now, sc);
-                        queue(t); // the waiting list takes its link: its scope is its TASKS entry's
                         return;
                     }
                 }
@@ -1694,39 +1681,6 @@ public final class Tempo {
                 p = crossRow[depth - 1];
             }
             t.init(at, p < 0 ? NO_ROW : p, bits | Task.UNDRAWN, ctx.now(), sc);
-        }
-
-        /** Pushes folded task {@code h} on the waiting list, first unlinking those that left it if it has doubled. */
-        private void queue(Task h) {
-            if (--waitingRoom < 0) {
-                int n = 0;
-                for (Task x = waiting, prev = null; x != null; x = (Task) x.next) {
-                    if (x.waiting()) {
-                        n++;
-                        prev = x;
-                    } else if (prev == null) {
-                        waiting = (Task) x.next;
-                    } else {
-                        prev.next = x.next;
-                    }
-                }
-                waitingRoom = Math.max(16, 2 * n) - n - 1;
-            }
-            h.next = waiting;
-            WAITING.setRelease(this, h);
-        }
-
-        /** The earliest submit by TASKS entry of the folded tasks submitted here that still wait, or null. */
-        long[] waitingSince(int entries) {
-            Task h = (Task) WAITING.getAcquire(this);
-            if (h == null) return null;
-            long[] since = new long[entries];
-            Arrays.fill(since, Long.MAX_VALUE);
-            for (; h != null; h = (Task) h.next) {
-                int e = ~h.row();
-                if (e < entries && h.waiting() && h.submit < since[e]) since[e] = h.submit;
-            }
-            return since;
         }
 
         /**
@@ -2702,7 +2656,6 @@ public final class Tempo {
             }
             Aggs a = aggs;
             aggs = null;
-            waiting = null;
             if (crossLane != null) Arrays.fill(crossLane, null);
             labels = null;
             if (slot == null) return;
@@ -3028,7 +2981,6 @@ public final class Tempo {
         final int[] aggKey;         // Aggs.KEY ints per aggregate entry of the lane
         final long[] aggCell;       // Aggs.CELLS longs per entry; a TASKS entry's with its occurrences merged
         int[] aggThread;            // by TASKS entry: the lane that ran its occurrences, NONE or MIXED; null if none ran
-        final long[] waitingSince;  // by TASKS entry: the earliest submit of a task not begun nor cancelled; null if none
         int[] bodyLane, bodyRow;    // by handoff row: the task row linked to it, or -1
         boolean[] hidden;           // not in its parent's child list: a task drawn at its handoff, or a lost handoff
         boolean[] aggIn;            // of a block's snapshot: the aggregate entries in the block's scope or one nested in it
@@ -3133,7 +3085,6 @@ public final class Tempo {
                     for (int e = 0; e < aggs; e++) aggIn[e] = Trace.within(a.scopes[e], block);
                 }
             }
-            waitingSince = aggs > 0 ? l.waitingSince(aggs) : null;
         }
 
         /**
@@ -3171,10 +3122,8 @@ public final class Tempo {
 
         /**
          * Adds the handoffs of each TASKS entry that never started: no duration, waiting from their submit
-         * until {@code now}. Their count and submit sum are what the merge left of the entry's; the first of
-         * them comes from the lane's waiting list. A render racing a begin can find the two
-         * apart; the longest wait is then kept within the wait sum, and the first submit falls back to the
-         * entry's.
+         * until {@code now}. Their count and submit sum are what the merge left of the entry's; their longest
+         * wait counts from the entry's first submit, kept within the wait sum.
          */
         void settle(long now) {
             for (int t = 0; t < aggs; t++) {
@@ -3182,7 +3131,7 @@ public final class Tempo {
                 long[] c = aggCell;
                 long n = c[b + Aggs.SUBMITS];
                 if (aggKey[t * Aggs.KEY + Aggs.KIND] != Aggs.TASKS || n <= 0) continue;
-                long first = waitingSince == null || waitingSince[t] == Long.MAX_VALUE ? c[b + Aggs.SUBMIT_FIRST] : waitingSince[t];
+                long first = c[b + Aggs.SUBMIT_FIRST];
                 long waits = n * now - c[b + Aggs.SUBMIT_SUM];
                 c[b + Aggs.FLAGS] = c[b + Aggs.COUNT] == 0 ? UNRUN | NEVER : c[b + Aggs.FLAGS] & (UNRUN | NEVER);
                 c[b + Aggs.COUNT] += n;
@@ -6133,11 +6082,9 @@ public final class Tempo {
         Name name;
         long submit;
         volatile int state;
-        // Folded: the next older Task in the submitting lane's waiting list (its scope is its TASKS entry's).
-        // Drawn or undrawn: the scope it was submitted in, the Trace of the innermost self-contained block or
-        // the trace's own root, which it carries to the lane where it runs. One field for both, so a task
-        // stays one object of the size it had before blocks.
-        Timing next;
+        // The scope it was submitted in, the Trace of the innermost self-contained block or the trace's own
+        // root, which it carries to the lane where it runs; a folded task takes its TASKS entry's (scope()).
+        Trace scope;
         long wait;  // the queue wait, once it began or was cancelled; best effort off that thread
 
         /** A task of {@code name}, or of {@code text} looked up as for {@link Tempo#span(String)}. */
@@ -6159,14 +6106,14 @@ public final class Tempo {
         void init(Lane l, int row, int bits, long now, Trace scope) {
             lane = l;
             submit = now;
-            next = scope;
+            this.scope = scope;
             STATE.set(this, row << ROW | bits);
         }
 
         /** The scope the task was submitted in, in a trace; of a folded one, its TASKS entry's. */
         Trace scope() {
             int s = state;
-            return (s & UNDRAWN) != 0 || s >> ROW >= 0 ? (Trace) next : lane.taskScope(~(s >> ROW));
+            return (s & UNDRAWN) != 0 || s >> ROW >= 0 ? scope : lane.taskScope(~(s >> ROW));
         }
 
         int row() {
@@ -6764,10 +6711,8 @@ public final class Tempo {
      * {@code execute} as its own {@link Future}, so a submit allocates that one object. A task made by
      * {@link Tempo#runnable} or {@link Tempo#callable} goes in as it is, under its own name. A submit the
      * pool refuses is recorded as rejected before the {@link RejectedExecutionException} reaches the
-     * caller. {@code invokeAll} goes through {@link #newTaskFor}. So does an {@code
-     * ExecutorCompletionService} over this executor, its own in {@code invokeAny} too: it wraps the task in
-     * a future of its own and hands that to {@link #execute} right away, on the same thread, which passes
-     * it to the pool as it is, so every element is recorded once, under its task's name.
+     * caller. {@code invokeAll} and {@code invokeAny} are its own, with one task per element, so every
+     * element is recorded once.
      */
     static final class TaskExecutor extends AbstractExecutorService {
         private final ExecutorService pool;
@@ -6778,28 +6723,10 @@ public final class Tempo {
             this.name = name;
         }
 
-        /**
-         * Runs {@code r} as a task; a throwable from it is thrown on the pool thread, as from a plain
-         * runnable. The completion wrapper of the task {@link #newTaskFor} just made on this thread goes to
-         * the pool as it is: that task is the one recorded, and rejected if the pool refuses the wrapper.
-         */
+        /** Runs {@code r} as a task; a throwable from it is thrown on the pool thread, as from a plain runnable. */
         @Override
         public void execute(Runnable r) {
-            ThreadSlot slot = SLOT.get();
-            TaskFuture<?> made = slot.made;
-            if (made != null) slot.made = null;
-            if (ours(r)) {
-                start((RunnableFuture<?>) r);
-            } else if (made != null && r instanceof Future) {
-                try {
-                    pool.execute(r);
-                } catch (RejectedExecutionException e) {
-                    made.reject();
-                    throw e;
-                }
-            } else {
-                start(new RunnableTask(slot.current, name, r));
-            }
+            start(ours(r) ? (RunnableFuture<?>) r : new RunnableTask(SLOT.get().current, name, r));
         }
 
         /** Submits {@code r} as a task, which is the future returned; a throwable from it stays in the future. */
@@ -6842,34 +6769,6 @@ public final class Tempo {
             return (RunnableFuture<T>) c;
         }
 
-        /** As the JDK's; a timed call that gives up before executing every task leaves none remembered. */
-        @Override
-        public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit)
-                throws InterruptedException {
-            try {
-                return super.invokeAll(tasks, timeout, unit);
-            } finally {
-                SLOT.get().made = null;
-            }
-        }
-
-        /** Like {@link #task(Runnable, Object)}; remembered for the {@link #execute} that follows. */
-        @Override
-        protected <T> RunnableFuture<T> newTaskFor(Runnable r, T result) {
-            return made(task(r, result));
-        }
-
-        /** Like {@link #task(Callable)}; remembered for the {@link #execute} that follows. */
-        @Override
-        protected <T> RunnableFuture<T> newTaskFor(Callable<T> c) {
-            return made(task(c));
-        }
-
-        private static <T> RunnableFuture<T> made(RunnableFuture<T> t) {
-            SLOT.get().made = (TaskFuture<?>) t;
-            return t;
-        }
-
         private <F extends Runnable> F start(F t) {
             try {
                 pool.execute(t);
@@ -6878,6 +6777,146 @@ public final class Tempo {
                 throw e;
             }
             return t;
+        }
+
+        /** As the JDK's: one task per element, all started, then awaited; a throwable cancels them all. */
+        @Override
+        public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks) throws InterruptedException {
+            List<Future<T>> fs = new ArrayList<>(tasks.size());
+            try {
+                for (Callable<T> c : tasks) fs.add(start(task(c)));
+                for (Future<T> f : fs) {
+                    if (f.isDone()) continue;
+                    try {
+                        f.get();
+                    } catch (CancellationException | ExecutionException ignored) {
+                        // done, as invokeAll returns it
+                    }
+                }
+                return fs;
+            } catch (Throwable t) {
+                cancel(fs, 0);
+                throw t;
+            }
+        }
+
+        /**
+         * As the JDK's: one task per element, made first, started while time is left, then awaited until the
+         * deadline; those not done by then are cancelled, those never started before they began.
+         */
+        @Override
+        public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit)
+                throws InterruptedException {
+            long nanos = unit.toNanos(timeout), deadline = System.nanoTime() + nanos;
+            List<Future<T>> fs = new ArrayList<>(tasks.size());
+            try {
+                for (Callable<T> c : tasks) fs.add(task(c));
+                int j = 0, n = fs.size();
+                boolean late = false;
+                for (int i = 0; i < n && !late; i++) {
+                    if (i == 0 ? nanos <= 0 : deadline - System.nanoTime() <= 0) late = true;
+                    else start((RunnableFuture<T>) fs.get(i));
+                }
+                for (; !late && j < n; j++) {
+                    Future<T> f = fs.get(j);
+                    if (f.isDone()) continue;
+                    try {
+                        f.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+                    } catch (CancellationException | ExecutionException ignored) {
+                        // done, as invokeAll returns it
+                    } catch (TimeoutException timedOut) {
+                        late = true;
+                        break;
+                    }
+                }
+                if (late) cancel(fs, j);
+                return fs;
+            } catch (Throwable t) {
+                cancel(fs, 0);
+                throw t;
+            }
+        }
+
+        @Override
+        public <T> T invokeAny(Collection<? extends Callable<T>> tasks) throws InterruptedException, ExecutionException {
+            try {
+                return any(tasks, false, 0);
+            } catch (TimeoutException cannot) {
+                throw new AssertionError(cannot);
+            }
+        }
+
+        @Override
+        public <T> T invokeAny(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit)
+                throws InterruptedException, ExecutionException, TimeoutException {
+            return any(tasks, true, unit.toNanos(timeout));
+        }
+
+        /**
+         * One task per element, each handed to the pool inside a runner that wakes this thread when the task
+         * ends; the result of the first to end normally, else the exception of the last. The others are
+         * cancelled when it returns or throws.
+         */
+        private <T> T any(Collection<? extends Callable<T>> tasks, boolean timed, long nanos)
+                throws InterruptedException, ExecutionException, TimeoutException {
+            int n = tasks.size();
+            if (n == 0) throw new IllegalArgumentException("no tasks");
+            long deadline = timed ? System.nanoTime() + nanos : 0;
+            List<RunnableFuture<T>> fs = new ArrayList<>(n);
+            Object ended = new Object(); // notified as each task ends
+            try {
+                for (Callable<T> c : tasks) {
+                    RunnableFuture<T> t = task(c);
+                    fs.add(t);
+                    Runnable runner = () -> {
+                        try {
+                            t.run();
+                        } finally {
+                            synchronized (ended) {
+                                ended.notifyAll();
+                            }
+                        }
+                    };
+                    try {
+                        pool.execute(runner);
+                    } catch (RejectedExecutionException e) {
+                        ((Task) t).reject();
+                        throw e;
+                    }
+                }
+                synchronized (ended) {
+                    while (true) {
+                        ExecutionException failed = null;
+                        int done = 0;
+                        for (RunnableFuture<T> f : fs) {
+                            if (!f.isDone()) continue;
+                            done++;
+                            try {
+                                return f.get();
+                            } catch (ExecutionException e) {
+                                failed = e;
+                            } catch (CancellationException e) {
+                                failed = new ExecutionException(e);
+                            }
+                        }
+                        if (done == n) throw failed;
+                        if (!timed) {
+                            ended.wait();
+                        } else {
+                            long left = deadline - System.nanoTime();
+                            if (left <= 0) throw new TimeoutException();
+                            TimeUnit.NANOSECONDS.timedWait(ended, left);
+                        }
+                    }
+                }
+            } finally {
+                cancel(fs, 0);
+            }
+        }
+
+        /** Cancels the futures from index {@code from} on, interrupting those that run. */
+        private static void cancel(List<? extends Future<?>> fs, int from) {
+            for (int i = from; i < fs.size(); i++) fs.get(i).cancel(true);
         }
 
         @Override
@@ -6908,43 +6947,6 @@ public final class Tempo {
         @Override
         public String toString() {
             return "Tempo.executor(" + pool + ", " + (name == null ? null : name.text) + ")";
-        }
-
-        /** The pool of an executor made over a null one: runs every task at once, on the submitting thread. */
-        static final class Inline extends AbstractExecutorService {
-            private volatile boolean shutdown;
-
-            @Override
-            public void execute(Runnable r) {
-                if (shutdown) throw new RejectedExecutionException("shut down");
-                r.run();
-            }
-
-            @Override
-            public void shutdown() {
-                shutdown = true;
-            }
-
-            @Override
-            public List<Runnable> shutdownNow() {
-                shutdown = true;
-                return new ArrayList<>();
-            }
-
-            @Override
-            public boolean isShutdown() {
-                return shutdown;
-            }
-
-            @Override
-            public boolean isTerminated() {
-                return shutdown;
-            }
-
-            @Override
-            public boolean awaitTermination(long timeout, TimeUnit unit) {
-                return shutdown;
-            }
         }
     }
 

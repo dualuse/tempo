@@ -244,8 +244,9 @@ Future<Score> f = MATCH.submit(() -> match(q, c));   // a "match" task under the
 
 Every submit becomes a task of the executor's name, handed to `pool.execute`. The task is
 itself the `Future` that `submit` returns, so a submit allocates one object; `invokeAll` and
-`invokeAny` make one task per element in the same way. A submit the pool refuses is recorded
-as rejected, and the `RejectedExecutionException` is thrown on.
+`invokeAny` make one task per element, each recorded once. A submit the pool refuses is recorded
+as rejected, and the `RejectedExecutionException` is thrown on. A null pool throws
+`NullPointerException`.
 
 Without such an executor, `Tempo.runnable`, `Tempo.callable` and `Tempo.supplier` make the
 task where the work is submitted. Each is the `Runnable`, `Callable` or `Supplier` itself, and
@@ -417,8 +418,9 @@ block that opened it. Steps folded past the budget or not drawn share one handle
 Misuse, such as a span used on another thread, after close or after release, a span opened
 under one with others open above it, a `done(name)` that names another phase,
 or `records` called too late, is healed and counted, and the record is flagged `m` where there
-is one. Outside strict mode Tempo never throws; a task cancelled before it began still throws
-`CancellationException` from `call()` or `get()`, as its `Future` does, since it has no result.
+is one. Outside strict mode Tempo never throws, but for `Tempo.executor` over a null pool
+(`NullPointerException`); a task cancelled before it began still throws `CancellationException`
+from `call()` or `get()`, as its `Future` does, since it has no result.
 `Options.strict(true)` throws an `AssertionError` at the offending call instead, and never pools
 or shares a handle, so every stale use throws: use it in tests.
 

@@ -58,8 +58,8 @@ carries the innermost open block and switches it where a block opens or a task o
 begins; without blocks nothing switches, so a span in a block costs what one outside does
 (`spanInBlock` beside `spanStatic`). The first block on a thread sets up two small arrays of its
 lane's kit (the scopes from before each switch), which the thread's later lanes reuse. A task
-carries its block in a field it already had (the waiting-list link, which only a folded task
-uses; a folded task's block is its aggregate's), so tasks stay 48 and 56 B.
+carries its block in one field (a folded task's block is its aggregate's), so tasks stay 48 and
+56 B.
 
 A block keeps its own aggregate entries (its undrawn steps and tasks, folded spans and `add`s),
 so a block called many times adds entries to its lane's table with each call. The table hashes
@@ -86,7 +86,7 @@ released trace refills. A handle allocated per span, in one trace or in every tr
 with the cycle length and show in the per-op figure (see below).
 
 Promise 2: sizes are for a 64-bit JVM with compressed oops. A task carries its lane, name,
-submit time, state, queue wait and its scope (or, folded, its link in the waiting list), 48 B; a supplier task adds its body within the same 48 B. A
+submit time, state, queue wait and its scope, 48 B; a supplier task adds its body within the same 48 B. A
 runnable or callable task also holds its body, its outcome and the thread that runs it, as a
 `FutureTask` does, 56 B. Running a task allocates nothing, drawn, folded or undrawn, on the
 submitting thread or on another one. The `across` groups run the task on a thread of their own,

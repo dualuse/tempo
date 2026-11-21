@@ -378,6 +378,94 @@ class TaskTest {
         }
     }
 
+    /**
+     * Every element of {@code invokeAll} and {@code invokeAny}, timed or not, is one task, recorded exactly
+     * once, also when its body throws; a single worker runs them in order, so every one of them runs.
+     */
+    @Test
+    void invokeAllAndInvokeAnyTimedOrNotRecordEachTaskExactlyOnce() throws Exception {
+        ExecutorService pool = worker("worker-1");
+        ExecutorService match = Tempo.executor(pool, MATCH);
+        try {
+            Trace t = Tempo.trace(SEARCH, opts().cpu(false)).records(STEP);
+            IllegalStateException boom = new IllegalStateException("boom");
+            List<Callable<Integer>> three = List.of(() -> 1, () -> {
+                throw boom;
+            }, () -> 3);
+            for (List<Future<Integer>> all : List.of(match.invokeAll(three), match.invokeAll(three, 10, TimeUnit.SECONDS))) {
+                assertEquals(3, all.size());
+                for (Future<Integer> f : all) assertTrue(f instanceof Task && f.isDone());
+                assertEquals(1, all.get(0).get());
+                assertSame(boom, assertThrows(ExecutionException.class, all.get(1)::get).getCause());
+                assertEquals(3, all.get(2).get());
+            }
+            List<Callable<Integer>> failFirst = List.of(() -> {
+                throw boom;
+            }, () -> 2);
+            assertEquals(2, match.invokeAny(failFirst));
+            assertEquals(2, match.invokeAny(failFirst, 10, TimeUnit.SECONDS));
+            List<Callable<Integer>> failing = List.of(() -> {
+                throw boom;
+            });
+            assertSame(boom, assertThrows(ExecutionException.class, () -> match.invokeAny(failing)).getCause());
+            assertSame(boom, assertThrows(ExecutionException.class, () -> match.invokeAny(failing, 10, TimeUnit.SECONDS)).getCause());
+            CallableTask<Integer> own = Tempo.callable(LOAD, () -> 4);
+            assertEquals(4, match.invokeAny(List.of(own)));
+            assertTrue(own.isDone());
+            assertThrows(IllegalArgumentException.class, () -> match.invokeAny(List.<Callable<Integer>>of()));
+            match.submit(() -> { }).get(); // after the last of them
+            t.close();
+            String tree = tree(t);
+            assertEquals(3 + 3 + 2 + 2 + 1 + 1 + 1, tree.split("\n  match ", -1).length - 1, tree);
+            assertEquals(1, tree.split("\n  load ", -1).length - 1, tree);
+            assertEquals(3 + 3 + 2 + 2 + 1 + 1 + 1, t.total(MATCH).count());
+            assertEquals(1, t.total(LOAD).count());
+            assertEquals(1 + 1 + 1 + 1 + 1 + 1, tree.split(" failed", -1).length - 1, tree);
+            assertFalse(tree.contains("cancelled"), tree);
+            assertEquals(0, t.misuses());
+        } finally {
+            match.shutdownNow();
+        }
+    }
+
+    /** A timed invokeAny that gives up cancels its tasks before they began: each recorded once, cancelled. */
+    @Test
+    void aTimedInvokeAnyCancelsItsTasksAtTheTimeout() throws Exception {
+        ExecutorService pool = worker("worker-1");
+        ExecutorService match = Tempo.executor(pool, MATCH);
+        CountDownLatch busy = new CountDownLatch(1), finish = new CountDownLatch(1);
+        try {
+            pool.execute(() -> {
+                busy.countDown();
+                try {
+                    finish.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(busy.await(10, TimeUnit.SECONDS));
+            Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
+            AtomicInteger ran = new AtomicInteger();
+            CallableTask<Integer> own = Tempo.callable(LOAD, ran::incrementAndGet);
+            Callable<Integer> plain = ran::incrementAndGet;
+            assertThrows(TimeoutException.class, () -> match.invokeAny(List.of(own, plain), 20, TimeUnit.MILLISECONDS));
+            assertTrue(own.isCancelled());
+            finish.countDown();
+            match.submit(() -> { }).get();
+            t.close();
+            assertEquals(0, ran.get());
+            assertEquals(lines(
+                    "search 0+0",
+                    "  load 0+0 cancelled handoff~0",
+                    "  match 0+0 cancelled handoff~0",
+                    "  match 0+0 handoff~0 @worker-1"), tree(t));
+            assertEquals(0, t.misuses());
+        } finally {
+            finish.countDown();
+            match.shutdownNow();
+        }
+    }
+
     @Test
     void aTimedInvokeAllCancelsTheTasksItGivesUpOn() throws Exception {
         ExecutorService pool = worker("worker-1");
@@ -416,8 +504,8 @@ class TaskTest {
     }
 
     /**
-     * A timed invokeAll that gives up before executing its tasks (at once, with no time) must not leave
-     * one remembered: a later execute of a plain future is still a task of its own.
+     * A timed invokeAll with no time cancels every task it made before any began; a later execute of a plain
+     * future is a task of its own.
      */
     @Test
     void anExecuteAfterAnInvokeAllWithNoTimeIsStillATask() throws Exception {
@@ -515,9 +603,9 @@ class TaskTest {
     }
 
     /**
-     * A JDK {@code ExecutorCompletionService} over the executor makes each element through its {@code
-     * newTaskFor} and hands the executor a wrapper of it: still one task per submit, its run time and
-     * queue wait counted once, a task of its own kept as it is.
+     * A JDK {@code ExecutorCompletionService} over the executor hands it a future of its own per submit,
+     * which the executor runs as a task of its name: one task per submit, its run time and queue wait
+     * counted once.
      */
     @Test
     void aCompletionServiceOverTheExecutorRecordsEachSubmitOnce() throws Exception {
@@ -536,14 +624,12 @@ class TaskTest {
             assertTrue(busy.await(10, TimeUnit.SECONDS));
             Trace t = Tempo.trace(SEARCH, opts().cpu(false)).records(STEP);
             CompletionService<Integer> cs = new ExecutorCompletionService<>(match);
-            Future<Integer> a = cs.submit(() -> {
+            cs.submit(() -> {
                 clock.add(3);
                 return 1;
             });
-            assertTrue(a instanceof Task);
             clock.add(2);
-            CallableTask<Integer> own = Tempo.callable(LOAD, () -> 2);
-            assertSame(own, cs.submit(own));
+            cs.submit(() -> 2);
             clock.add(5);
             finish.countDown();
             assertEquals(3, cs.take().get() + cs.take().get());
@@ -551,9 +637,8 @@ class TaskTest {
             assertEquals(lines(
                     "search 0+10",
                     "  match 0+3 handoff~7 @worker-1",
-                    "  load 2+0 handoff~8 @worker-1"), tree(t));
-            assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=7 waitMax=7", t.total(MATCH).toString());
-            assertEquals("count=1 sum=0 mean=0 min=0 max=0 waitSum=8 waitMax=8", t.total(LOAD).toString());
+                    "  match 2+0 handoff~8 @worker-1"), tree(t));
+            assertEquals("count=2 sum=3 mean=1 min=0 max=3 waitSum=15 waitMax=8", t.total(MATCH).toString());
             assertEquals(0, t.misuses());
         } finally {
             finish.countDown();
@@ -735,27 +820,25 @@ class TaskTest {
         }
     }
 
+    /** A null pool throws, in strict mode or not: the one exception to healing misuse. A null body is misuse, healed. */
     @Test
-    void aNullPoolOrBodyIsMisuseAndHealed() throws Exception {
+    void aNullPoolThrowsAndANullBodyIsMisuseAndHealed() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts()).records(STEP);
-        ExecutorService inline = Tempo.executor(null, MATCH); // runs every task on the submitting thread
-        assertEquals(1, t.misuses());
-        assertEquals(3, inline.submit(() -> 3).get());
+        assertThrows(NullPointerException.class, () -> Tempo.executor(null, MATCH));
+        assertThrows(NullPointerException.class, () -> Tempo.executor(null, "match"));
+        assertEquals(0, t.misuses());
         RunnableTask r = Tempo.runnable(LOAD, null);
         CallableTask<Integer> c = Tempo.callable(LOAD, null);
         SupplierTask<Integer> s = Tempo.supplier(LOAD, null);
-        assertEquals(4, t.misuses());
+        assertEquals(3, t.misuses());
         r.run();
         assertNull(c.call());
         assertNull(s.get());
         assertNull(r.get());
-        inline.shutdown();
-        assertThrows(RejectedExecutionException.class, () -> inline.execute(() -> { }));
         t.close();
-        assertEquals(1, t.total(MATCH).count());
         assertEquals(3, t.total(LOAD).count());
         Trace u = Tempo.trace(SEARCH, opts().strict(true));
-        assertThrows(AssertionError.class, () -> Tempo.executor(null, MATCH));
+        assertThrows(NullPointerException.class, () -> Tempo.executor(null, MATCH));
         assertThrows(AssertionError.class, () -> Tempo.runnable(LOAD, null));
         u.close();
         Tempo.runnable(LOAD, null).run(); // outside a trace: nothing to count, nothing thrown
