@@ -760,16 +760,6 @@ public final class Tempo {
             return clock.getAsLong() - epoch;
         }
 
-        /** Whether a span opening now at the trace's own level has its CPU time measured. */
-        boolean cpu() {
-            return root.measuresCpu();
-        }
-
-        /** What the trace records: {@link #SPAN}, {@link #STEP} or {@link #TICK}. */
-        int level() {
-            return root.level();
-        }
-
         /** Tests: sets the level as if widened, without the checks. */
         void level(int level) {
             root.level(level);
@@ -779,24 +769,9 @@ public final class Tempo {
             return cpuClock == null ? Cpu.now() : cpuClock.getAsLong();
         }
 
-        /** A misuse at the trace's own level: counted, and thrown in strict mode. */
-        void misuse(String what) {
-            root.misuse(what);
-        }
-
-        /** Tests: {@link Trace#sawStep()} of the trace's own scope. */
-        int sawStep() {
-            return root.sawStep();
-        }
-
         /** Tests: {@link Trace#widen(int)} of the trace's own scope. */
         boolean widen(int level) {
             return root.widen(level);
-        }
-
-        /** {@link Trace#nameOf(String)} at the trace's own level. */
-        Name name(String text) {
-            return root.nameOf(text);
         }
 
         /**
@@ -921,7 +896,7 @@ public final class Tempo {
          */
         Total total(int id) {
             if (released) return Total.EMPTY;
-            long count = 0, sum = 0, min = Long.MAX_VALUE, max = 0, waits = 0, waitSum = 0, waitMax = 0;
+            long count = 0, sum = 0, min = Long.MAX_VALUE, max = 0, waitSum = 0, waitMax = 0;
             try {
                 for (Lane l = lanes; l != null; l = l.next) {
                     if (l.retired()) continue;
@@ -943,7 +918,6 @@ public final class Tempo {
                         int i = e & Lane.MASK;
                         if ((c.key[i] & KIND_MASK) != QWAIT || l.nameOf(c.row[i]) != id) continue;
                         long w = c.value[i];
-                        waits++;
                         waitSum += w;
                         waitMax = Math.max(waitMax, w);
                     }
@@ -960,7 +934,6 @@ public final class Tempo {
                             max = Math.max(max, a.cells[b + Aggs.MAX_DUR]);
                         }
                         if (kind == Aggs.RAN || kind == Aggs.UNRUN) { // folded tasks, run or cancelled, waited
-                            waits += a.cells[b + Aggs.COUNT];
                             waitSum += a.cells[b + Aggs.WAIT_SUM];
                             waitMax = Math.max(waitMax, a.cells[b + Aggs.WAIT_MAX]);
                         }
@@ -972,7 +945,7 @@ public final class Tempo {
                 throw e;
             }
             VarHandle.acquireFence();
-            return released ? Total.EMPTY : Totals.merge(root.totals, id, count, sum, min, max, waits, waitSum, waitMax);
+            return released ? Total.EMPTY : Totals.merge(root.totals, id, count, sum, min, max, waitSum, waitMax);
         }
 
         /**
@@ -988,7 +961,7 @@ public final class Tempo {
          */
         Total total(int id, Trace block) {
             if (released) return Total.EMPTY;
-            long[] sum = {0, 0, Long.MAX_VALUE, 0, 0, 0, 0}; // count, sum, min, max, waits, waitSum, waitMax
+            long[] sum = {0, 0, Long.MAX_VALUE, 0, 0, 0}; // count, sum, min, max, waitSum, waitMax
             try {
                 if (block.row == Lane.FRAME) {
                     for (Lane l = lanes; l != null; l = l.next) if (!l.retired()) aggregates(l, 0, -1, id, block, sum);
@@ -1002,7 +975,7 @@ public final class Tempo {
                 throw e;
             }
             VarHandle.acquireFence();
-            return released ? Total.EMPTY : Totals.merge(block.totals, id, sum[0], sum[1], sum[2], sum[3], sum[4], sum[5], sum[6]);
+            return released ? Total.EMPTY : Totals.merge(block.totals, id, sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]);
         }
 
         /**
@@ -1025,9 +998,8 @@ public final class Tempo {
                     sum[3] = Math.max(sum[3], a.cells[b + Aggs.MAX_DUR]);
                 }
                 if (kind == Aggs.RAN || kind == Aggs.UNRUN) {
-                    sum[4] += a.cells[b + Aggs.COUNT];
-                    sum[5] += a.cells[b + Aggs.WAIT_SUM];
-                    sum[6] = Math.max(sum[6], a.cells[b + Aggs.WAIT_MAX]);
+                    sum[4] += a.cells[b + Aggs.WAIT_SUM];
+                    sum[5] = Math.max(sum[5], a.cells[b + Aggs.WAIT_MAX]);
                 }
             }
         }
@@ -1076,10 +1048,6 @@ public final class Tempo {
         /** Tests: the trace's own step and tick budget not handed out to a lane. */
         int unspent() {
             return root.unspent();
-        }
-
-        Totals frozenTotals() {
-            return root.frozenTotals();
         }
 
         /**
@@ -1247,9 +1215,8 @@ public final class Tempo {
                     int i = e & Lane.MASK, r = c.row[i];
                     if ((c.key[i] & KIND_MASK) != QWAIT || !has(k, r) || l.nameOf(r) != id) continue;
                     long w = c.value[i];
-                    sum[4]++;
-                    sum[5] += w;
-                    sum[6] = Math.max(sum[6], w);
+                    sum[4] += w;
+                    sum[5] = Math.max(sum[5], w);
                 }
                 Context.aggregates(l, aggs[k], aggsTo[k], id, block, sum);
             }
@@ -1276,7 +1243,7 @@ public final class Tempo {
      * a larger one, so a name lives in exactly one table of the chain.
      */
     static final class Totals {
-        static final int COUNT = 0, SUM = 1, MIN = 2, MAX = 3, WAITS = 4, WAIT_SUM = 5, WAIT_MAX = 6, CELLS = 7;
+        static final int COUNT = 0, SUM = 1, MIN = 2, MAX = 3, WAIT_SUM = 4, WAIT_MAX = 5, CELLS = 6;
         private static final VarHandle KEY = MethodHandles.arrayElementVarHandle(int[].class),
                 CELL = MethodHandles.arrayElementVarHandle(long[].class), NEXT;
 
@@ -1322,7 +1289,6 @@ public final class Tempo {
             long[] c = t.cells;
             int b = s * CELLS;
             if (wait) {
-                CELL.getAndAdd(c, b + WAITS, 1L);
                 CELL.getAndAdd(c, b + WAIT_SUM, nanos);
                 max(c, b + WAIT_MAX, nanos);
             } else {
@@ -1337,8 +1303,7 @@ public final class Tempo {
          * The lane sums of {@code id} (min {@link Long#MAX_VALUE} when count is 0) plus its lane-less
          * entry in {@code totals}, which may be null; one allocation.
          */
-        static Total merge(Totals totals, int id, long count, long sum, long min, long max,
-                long waits, long waitSum, long waitMax) {
+        static Total merge(Totals totals, int id, long count, long sum, long min, long max, long waitSum, long waitMax) {
             for (Totals t = totals; t != null; t = t.next) {
                 int s = t.slot(id, false);
                 if (s < 0) continue;
@@ -1349,7 +1314,6 @@ public final class Tempo {
                 count += n;
                 sum += cell(c, b + SUM);
                 max = Math.max(max, cell(c, b + MAX));
-                waits += cell(c, b + WAITS);
                 waitSum += cell(c, b + WAIT_SUM);
                 waitMax = Math.max(waitMax, cell(c, b + WAIT_MAX));
                 break;
@@ -1484,14 +1448,6 @@ public final class Tempo {
                 top = (Kit) RETURNED_KITS.getVolatile(this);
                 k.link = top;
             } while (!RETURNED_KITS.compareAndSet(this, top, k));
-        }
-
-        /** Kits pooled; for tests, while no thread uses the slot. */
-        int kits() {
-            int n = 0;
-            for (Kit k = spareKit; k != null; k = k.link) n++;
-            for (Kit k = returnedKits; k != null; k = k.link) n++;
-            return n;
         }
 
         /** Handles pooled, span and phase handles; for tests, while no thread uses the slot. */
@@ -3855,7 +3811,7 @@ public final class Tempo {
         final long wall;
         final int headerBytes;
         private final String linkBase;
-        private final int misuses, dropped, folded;
+        private final int dropped, folded;
         // The record rendered as the root: lane 0, row 0 for a trace; a nested trace's row, whose subtree
         // alone is rendered, its start (base) the zero point of every time and its thread the first.
         final int rootLane, rootRow;
@@ -3867,7 +3823,7 @@ public final class Tempo {
             shapes = new Shape[0];
             totals = null;
             now = wall = base = 0;
-            misuses = dropped = folded = headerBytes = rootLane = rootRow = 0;
+            dropped = folded = headerBytes = rootLane = rootRow = 0;
             linkBase = null;
             subtree = false;
         }
@@ -3913,7 +3869,6 @@ public final class Tempo {
             base = subtree && top != null && row < top.rows ? top.start[row] : 0;
             wall = ctx.wall > 0 ? ctx.wall + base / 1_000_000 : ctx.wall;
             totals = own.frozenTotals();
-            misuses = ctx.misuses.get();
             dropped = subtree ? 0 : ctx.dropped(); // what a lane drops is not known by subtree
             int lostFolded = 0;
             long[] lost = ctx.lost();
@@ -4165,7 +4120,7 @@ public final class Tempo {
         public Total total(Name name) {
             if (name == null) return Total.EMPTY;
             int id = name.id;
-            long count = 0, sum = 0, min = Long.MAX_VALUE, max = 0, waits = 0, waitSum = 0, waitMax = 0;
+            long count = 0, sum = 0, min = Long.MAX_VALUE, max = 0, waitSum = 0, waitMax = 0;
             for (Shape s : shapes) {
                 if (s == null) continue;
                 boolean[] in = rowIn == null ? null : rowIn[s.lane];
@@ -4175,7 +4130,6 @@ public final class Tempo {
                     boolean task = (f & TASK) != 0;
                     if (task) {
                         long w = s.wait == null ? 0 : s.wait[r];
-                        waits++;
                         waitSum += w;
                         waitMax = Math.max(waitMax, w);
                     }
@@ -4197,13 +4151,12 @@ public final class Tempo {
                         max = Math.max(max, s.aggCell[b + Aggs.MAX_DUR]);
                     }
                     if (kind == Aggs.RAN || kind == Aggs.UNRUN) {
-                        waits += s.aggCell[b + Aggs.COUNT];
                         waitSum += s.aggCell[b + Aggs.WAIT_SUM];
                         waitMax = Math.max(waitMax, s.aggCell[b + Aggs.WAIT_MAX]);
                     }
                 }
             }
-            return Totals.merge(totals, id, count, sum, min, max, waits, waitSum, waitMax);
+            return Totals.merge(totals, id, count, sum, min, max, waitSum, waitMax);
         }
 
         /** {@link #total(Name)} of the name {@code name}; empty for a name never interned. */
@@ -4300,10 +4253,6 @@ public final class Tempo {
                 t.add(r, s.name[r], s.label == null ? null : s.label[r], s.start[r] - base, d != Lane.OPEN ? d : Math.max(0, now - s.start[r]));
             }
             return t;
-        }
-
-        int misuses() {
-            return misuses;
         }
 
         int dropped() {
@@ -4449,7 +4398,6 @@ public final class Tempo {
         static final int KEEP = 8192; // a thread keeps its builder up to this capacity (one output String per render)
         static final char[] DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz".toCharArray();
         private static final char[] HEX = "0123456789ABCDEF".toCharArray();
-        private static final int SHOWN = FAILED | CANCELLED | WAIT | HEALED | MISUSE;
 
         /** Whether a value is short enough: its length, or the length of the link that carries it. */
         interface Fit {
