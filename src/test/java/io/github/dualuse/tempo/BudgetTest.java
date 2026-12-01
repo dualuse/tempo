@@ -24,7 +24,7 @@ import static io.github.dualuse.tempo.TempoTest.onThread;
 import static io.github.dualuse.tempo.TempoTest.tree;
 import static org.junit.jupiter.api.Assertions.*;
 
-/** The budget: spans past it are cut off, handoffs past it fold into the lane aggregates. */
+/** The budget: spans and tasks past it are cut off, and still counted in the totals. */
 class BudgetTest {
 
     static final Name SEARCH = TempoTest.SEARCH, DECODE = TempoTest.DECODE, RERANK = TempoTest.RERANK,
@@ -64,7 +64,6 @@ class BudgetTest {
                 "  load 5+1",
                 "  load 7+6"), tree(t));
         assertEquals(5, t.cutOff());
-        assertEquals(0, t.folded());
         assertEquals(0, t.ctx.unspent());
         assertEquals("count=7 sum=30 mean=4 min=1 max=9 waitSum=0 waitMax=0", t.total(LOAD).toString());
         assertEquals("count=1 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", t.total(DECODE).toString());
@@ -287,7 +286,7 @@ class BudgetTest {
         });
         assertEquals(0, rows[0]);
         assertEquals(opened, t.cutOff());
-        assertEquals(0, t.dropped() + t.unattributed());
+        assertEquals(0, t.dropped());
         assertEquals("count=5000 sum=5000 mean=1 min=1 max=1 waitSum=0 waitMax=0", t.total(LOAD).toString());
         assertEquals(0, t.misuses());
     }
@@ -310,7 +309,7 @@ class BudgetTest {
         Task g = Tempo.task(MATCH);
         clock.add(6);
         g.cancel();                       // a cancelled task: its wait counts, its row does not
-        spans(s, MATCH, 1, 7);            // recorded, then folded
+        spans(s, MATCH, 1, 7);            // recorded, then cut off
         t.add(MATCH, 9);
         Span open = s.span(MATCH);        // open: left out
         clock.add(20);
@@ -366,15 +365,15 @@ class BudgetTest {
         assertEquals(40_000, t.total(LOAD).count());
     }
 
-    // ---- handoffs past the budget -------------------------------------------------------------------
+    // ---- tasks past the budget ----------------------------------------------------------------------
 
     /**
-     * Past the budget a handoff's task folds wherever it runs: on two workers or the submitting thread
-     * (caller-runs), the occurrences meet in one aggregate under the submitting span with their queue
-     * waits, mixed threads ({@code @_}) and the flags they all have; on one worker, its thread.
+     * Past the budget a task is cut off wherever it runs, on two workers or the submitting thread
+     * (caller-runs): drawn nowhere, its run and queue wait in the totals; a task submitted under a span
+     * cut off is cut off with it.
      */
     @Test
-    void foldedHandoffsKeepTheirWaitsThreadsAndSharedFlags() throws Exception {
+    void tasksPastTheBudgetAreCutOffWithTheirWaitsInTheTotals() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(1));
         Span s = t;
         RunnableTask first = Tempo.runnable(MATCH, () -> clock.add(1)); // the budget
@@ -387,6 +386,7 @@ class BudgetTest {
         assertNull(onThread("w1", () -> {
             clock.add(5);
             Span x = load[0].tryBegin();     // waited 35
+            assertEquals(Tempo.Lane.FRAME, x.row);
             clock.add(15);
             x.fail().close();
         }));
@@ -411,18 +411,15 @@ class BudgetTest {
         rerank.close();
         assertNull(onThread("w1", first::run));
         t.close();
-        // rerank, past the budget too, is cut off, and so are the handoffs submitted under it
         assertEquals(lines(
                 "search 0+85",
-                "  match 0+1 handoff~84 @w1",
-                "  load 10+30 failed agg*3 min=5 max=15 maxAt=0 extent=65 handoff~110/40 @_"), tree(t));
+                "  match 0+1 handoff~84 @w1"), tree(t));
         assertEquals("count=3 sum=30 mean=10 min=5 max=15 waitSum=110 waitMax=40", t.total(LOAD).toString());
         assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
         assertEquals("count=3 sum=5 mean=1 min=0 max=4 waitSum=91 waitMax=84", t.total(MATCH).toString());
         assertEquals(t.total(MATCH).toString(), t.snapshot().total(MATCH).toString());
-        assertEquals(3, t.folded());
-        assertEquals(3, t.cutOff()); // rerank and the two handoffs under it
-        assertTrue(t.toHeader().contains(";x=3.3;"), t.toHeader());
+        assertEquals(6, t.cutOff()); // the three loads, rerank and the two handoffs under it
+        assertTrue(t.toHeader().contains(";x=0.6;"), t.toHeader());
         assertEquals(0, t.misuses() + t.dropped());
     }
 
@@ -474,35 +471,41 @@ class BudgetTest {
     }
 
     /**
-     * A folded task begun inline under a span cut off hangs from the span it was submitted from, so its
-     * handoffs fold under it there, not into a summary row of the lane.
+     * All that opens in a task cut off is cut off with it, begun inline under a recorded span or not:
+     * spans, a nested Trace Block and what opens in it, and the tasks submitted there. Each counts as cut
+     * off and in the totals of its name.
      */
     @Test
-    void aFoldedTaskBegunUnderACutOffSpanHangsFromItsSubmit() {
+    void allThatOpensInACutOffTaskIsCutOff() {
         Trace t = Tempo.trace(SEARCH, opts(1));
         Span m = t.span(MATCH);              // the budget's one
-        Task h = Tempo.task(LOAD);           // folded under match
-        Span x = m.span(DECODE);             // cut off
-        try (Span r = h.tryBegin()) {
+        Task h = Tempo.task(LOAD);           // past it
+        try (Span r = h.tryBegin()) {        // inline under match
+            Tempo.span(DECODE).close();
+            try (Trace b = Tempo.trace(RERANK)) {
+                b.span(DECODE).close();
+                assertEquals(1, b.cutOff());
+            }
             Tempo.task(RERANK).tryBegin().close();
         }
-        x.close();
         m.close();
         t.close();
-        String tree = tree(t);
-        assertTrue(tree.lines().noneMatch(l -> l.startsWith("rerank")), tree);
-        assertTrue(tree.contains("\n      rerank "), tree);
-        assertEquals(1, t.total(RERANK).count());
+        assertEquals(lines(
+                "search 0+0",
+                "  match 0+0"), tree(t));
+        assertEquals(5, t.cutOff()); // load, decode, the nested Trace Block, the decode in it, the task
+        assertEquals(1, t.total(LOAD).count());
+        assertEquals(2, t.total(DECODE).count());
+        assertEquals(2, t.total(RERANK).count()); // the nested Trace Block and the task
         assertEquals(0, t.misuses() + t.dropped());
     }
 
     /**
-     * Folded handoffs that never ran sit on the submitting thread with no duration: all cancelled or
-     * rejected ({@code ^c}, waits until then), all never started ({@code ^n}, waits until the render),
-     * or some of each (no flag in common). Only their waits reach {@link Trace#aggregate}, as for rows.
+     * Tasks cut off that never ran are drawn nowhere: cancelled or rejected, their waits count until
+     * then; never started, they have no wait yet. Only their waits reach the totals, as for rows.
      */
     @Test
-    void foldedHandoffsThatNeverRanAreCancelledOrNeverStarted() throws Exception {
+    void cutOffTasksThatNeverRanCountOnlyTheirWaits() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(1).cpu(false)); // rerank's
         Span rerank = t.span(RERANK);
         clock.add(10_000);
@@ -514,11 +517,11 @@ class BudgetTest {
         clock.add(20_000);
         assertNull(onThread("canceller", b::reject));  // waited 30
         clock.add(10_000);
-        Tempo.task(MATCH);                         // never started: 60 and 70
+        Tempo.task(MATCH);                             // never started
         clock.add(10_000);
         Tempo.task(MATCH);
         clock.add(5_000);
-        Tempo.task(DECODE);                        // never started, the first of its aggregate: exact
+        Tempo.task(DECODE);                            // never started
         clock.add(5_000);
         Task e = Tempo.task(DECODE);
         clock.add(5_000);
@@ -529,107 +532,22 @@ class BudgetTest {
         t.close();
         assertEquals(lines(
                 "search 0+100000",
-                "  rerank 0+90000",
-                "    load 10000+0 cancelled agg*2 min=0 max=0 maxAt=0 extent=40000 handoff~50000/30000",
-                "    match 60000+0 agg*2 min=0 max=0 maxAt=0 extent=40000 handoff~70000/40000 unstarted",
-                "    decode 75000+0 agg*2 min=0 max=0 maxAt=5000 extent=25000 handoff~30000/25000"), tree(t));
-        String h = t.toHeader();
-        assertTrue(h.endsWith(";x=6.0;T=" + HeaderTest.name(Thread.currentThread().getName()) + ";N=search:rerank:load:match:decode;"
-                + "S=00.0.2s/11.0.2i/22.a.0~1e.u+2.0.0.14.0^c/23.1e.0~1y.14+2.0.0.14.0^n/24.f.0~u.p+2.0.0.p.5;e=5"), h);
+                "  rerank 0+90000"), tree(t));
+        assertTrue(t.toHeader().contains(";x=0.6;"), t.toHeader());
         assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=50000 waitMax=30000", t.total(LOAD).toString());
+        assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
         assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", t.total(MATCH).toString());
         assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=5000 waitMax=5000", t.snapshot().total(DECODE).toString());
-        assertEquals(6, t.folded());
+        assertEquals(6, t.cutOff());
         assertEquals(0, t.misuses() + t.dropped());
     }
 
     /**
-     * A group that mixes tasks that ran with tasks still queued at the render: each queued task waits from
-     * its own submit in the wait sum, and the longest wait counts from the group's first submit, kept
-     * within that sum, also when tasks began out of order.
+     * A task cut off and begun on a thread outside the trace: its spans and the tasks submitted in it are
+     * cut off too, wherever those run, and all count in the totals.
      */
     @Test
-    void foldedHandoffsStillQueuedWaitFromTheGroupsFirstSubmit() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(0).cpu(false));
-        Span root = t;
-        Task a = Tempo.task(LOAD);                    // at 0
-        clock.add(10_000);
-        Tempo.task(LOAD);                                // at 10: never starts, waits 90
-        clock.add(10_000);
-        Task c = Tempo.task(LOAD);                    // at 20
-        clock.add(10_000);
-        Tempo.task(LOAD);                                // at 30: never starts, waits 70
-        clock.add(10_000);
-        assertNull(onThread("w1", () -> {
-            Span x = c.tryBegin();                            // at 40: waited 20, ran 10
-            clock.add(10_000);
-            x.close();
-        }));
-        clock.add(10_000);
-        Span x = a.tryBegin();                                // at 60, inline: waited 60, ran 5
-        clock.add(5_000);
-        x.close();
-        clock.add(35_000);
-        t.close();
-        assertEquals(lines(
-                "search 0+100000",
-                "  load 0+15000 agg*4 min=0 max=10000 maxAt=20000 extent=100000 handoff~240000/100000 @_"), tree(t));
-        String h = t.toHeader();
-        assertTrue(h.endsWith(";S=00.0.2s/11.0.f@_~6o.2s+4.0.a.2s.k;e=2"), h);
-        assertEquals(4, t.folded());
-    }
-
-    /** The two probes of the review: a caller-runs task, or one begun late, beside one still queued. */
-    @Test
-    void foldedHandoffStillQueuedBesideOneThatRan() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(0).cpu(false));
-        Task a = Tempo.task(LOAD);                // at 0
-        clock.add(1_000);
-        a.tryBegin().close();                                 // caller-runs: waited 1, ran 0
-        clock.add(89_000);
-        Tempo.task(LOAD);                            // at 90: never starts, waits 10
-        clock.add(10_000);
-        t.close();
-        assertEquals(lines(
-                "search 0+100000",
-                "  load 0+0 agg*2 min=0 max=0 maxAt=0 extent=100000 handoff~11000/10000"), tree(t));
-
-        Trace u = Tempo.trace(SEARCH, opts(0).cpu(false));
-        Task b = Tempo.task(LOAD);                // at 0
-        clock.add(50_000);
-        Tempo.task(LOAD);                            // at 50: never starts, waits 50
-        clock.add(10_000);
-        b.tryBegin().close();                                 // at 60: waited 60
-        clock.add(40_000);
-        u.close();
-        assertEquals(lines(
-                "search 0+100000",
-                "  load 0+0 agg*2 min=0 max=0 maxAt=0 extent=100000 handoff~110000/60000"), tree(u));
-    }
-
-    /**
-     * A summary row of many folded handoffs that ran and one that never started: the one waits from its
-     * submit, the entry's first, until the render.
-     */
-    @Test
-    void aSummaryRowCountsTheWaitOfTheHandoffThatNeverStarted() {
-        Trace t = Tempo.trace(SEARCH, opts(0).cpu(false));
-        Tempo.task(LOAD);                         // never starts
-        for (int i = 0; i < 10_000; i++) Tempo.task(LOAD).tryBegin().close();
-        clock.add(10_000);
-        t.close();
-        assertEquals(lines(
-                "search 0+10000",
-                "  load 0+0 agg*10001 min=0 max=0 maxAt=0 extent=10000 handoff~10000/10000"), tree(t));
-    }
-
-    /**
-     * A folded task begun on a thread outside the trace has no recorded span to hang its spans from: they
-     * are cut off, its handoffs fold, and their aggregates are top-level nodes of the lane, which the
-     * header leaves out as dropped.
-     */
-    @Test
-    void spansInAFoldedTaskOutsideTheTraceAreCutOff() throws Exception {
+    void aCutOffTaskOnAnotherThreadCutsOffItsSpansAndTasks() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(0).cpu(false));
         Task h = Tempo.task(MATCH);
         Task[] g = new Task[1];
@@ -654,26 +572,19 @@ class BudgetTest {
         }));
         clock.add(6_000);
         t.close();
-        assertEquals(lines(
-                "search 0+30000",
-                "  match 0+8000 agg*1 min=8000 max=8000 maxAt=0 extent=18000 handoff~10000/10000 @w1",
-                "load 18000+4000 agg*1 min=4000 max=4000 maxAt=0 extent=6000 handoff~2000/2000 @w2"), tree(t));
-        String v = t.toHeader();
-        assertTrue(v.contains(";x=1.3;") && v.endsWith(":w1;N=search:match;S=00.0.u/11.0.8@1~a.a+1.8.8.i.0;e=2"), v);
+        assertEquals(lines("search 0+30000"), tree(t));
+        assertTrue(t.toHeader().contains(";x=0.4;"), t.toHeader());
+        assertEquals("count=1 sum=8000 mean=8000 min=8000 max=8000 waitSum=10000 waitMax=10000", t.total(MATCH).toString());
         assertEquals(1, t.total(DECODE).count());
-        assertEquals(2, t.total(LOAD).count());
-        assertEquals(2, t.folded());
-        assertEquals(2, t.cutOff());
+        assertEquals("count=2 sum=7000 mean=3500 min=3000 max=4000 waitSum=2000 waitMax=2000", t.total(LOAD).toString());
+        assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
+        assertEquals(4, t.cutOff());
         assertEquals(0, t.misuses() + t.dropped());
     }
 
-    /**
-     * The folded handoffs of a span form one aggregate under it, whatever phase they were submitted in; the
-     * occurrence run inline on the submitting thread, kept in that lane by the index of its aggregate, is
-     * part of it.
-     */
+    /** Tasks cut off in different phases of a span count in its totals alike, wherever they ran. */
     @Test
-    void foldedHandoffsOfASpanFormOneAggregateAcrossItsPhases() throws Exception {
+    void tasksCutOffAcrossPhasesCountInTheTotals() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(0));
         Span s = t;
         Task h1 = Tempo.task(LOAD);
@@ -698,15 +609,15 @@ class BudgetTest {
         t.close();
         assertEquals(lines(
                 "search 0+22",
-                "  decode 0+20 phase",
-                "  load 0+13 agg*3 min=0 max=8 maxAt=10 extent=21 handoff~8/5 @_"), tree(t));
+                "  decode 0+20 phase"), tree(t));
         assertEquals("count=3 sum=13 mean=4 min=0 max=8 waitSum=8 waitMax=5", t.total(LOAD).toString());
+        assertEquals(3, t.cutOff());
         assertEquals(0, t.misuses() + t.dropped());
     }
 
-    /** Pool threads run handoffs past the budget while a render loops: each task is counted once, nothing is lost. */
+    /** Pool threads run tasks past the budget while a render loops: each task is counted once, nothing is lost. */
     @Test
-    void contendedFoldedHandoffsAreCountedOnce() throws Exception {
+    void contendedCutOffTasksAreCountedOnce() throws Exception {
         int threads = 8, tasks = 2000, budget = 100;
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
@@ -733,19 +644,17 @@ class BudgetTest {
             renderer.join();
             t.close();
             if (thrown.get() != null) throw new AssertionError(thrown.get());
-            long[] handoffs = {0, 0}; // recorded, folded
+            long[] handoffs = {0};
             t.forEachSpan(v -> {
-                if (v.handoff()) handoffs[v.aggregate() ? 1 : 0] += v.count();
+                if (v.handoff()) handoffs[0]++;
             });
             assertEquals(budget, handoffs[0]);
-            assertEquals(tasks - budget, handoffs[1]);
-            assertEquals(tasks - budget, t.folded()); // the handoffs past the budget
-            assertEquals(tasks, t.cutOff()); // the spans in all of them: past the budget, or in a folded task
+            assertEquals(2 * tasks - budget, t.cutOff()); // the handoffs past the budget, and the spans in all of them
             assertEquals(tasks, t.total(MATCH).count());
             assertEquals(tasks, t.total(LOAD).count());
             Map<String, Object> doc = WireDecoder.decode(t.toHeader());
-            assertEquals((long) (tasks - budget), doc.get("folded"));
-            assertEquals((long) tasks, doc.get("dropped"));
+            assertEquals(0L, doc.get("folded"));
+            assertEquals((long) (2 * tasks - budget), doc.get("dropped"));
             assertEquals(0, t.misuses());
             t.release();
         } finally {
@@ -753,11 +662,10 @@ class BudgetTest {
         }
     }
 
-    /** A folded task past the lane cap is dropped, not left as never started; its wait still counts. */
+    /** A task cut off that then gets no lane is counted once, as cut off at its submit; its wait still counts. */
     @Test
-    void foldedTasksPastTheLaneCapAreDropped() throws Exception {
+    void cutOffTasksPastTheLaneCapAreCountedOnce() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(0).lanes(2).cpu(false));
-        Span root = t;
         Task a = Tempo.task(MATCH), b = Tempo.task(MATCH), c = Tempo.task(MATCH);
         clock.add(4_000);
         assertNull(onThread("w1", () -> a.tryBegin().close()));
@@ -765,12 +673,11 @@ class BudgetTest {
         assertNull(onThread("w2", () -> assertSame(NOOP, b.tryBegin())));
         c.tryBegin().close(); // caller-runs
         t.close();
-        assertEquals(lines(
-                "search 0+7000",
-                "  match 0+0 agg*2 min=0 max=0 maxAt=0 extent=7000 handoff~11000/7000 @_"), tree(t));
-        assertEquals(1, t.dropped());
+        assertEquals(lines("search 0+7000"), tree(t));
+        assertEquals(0, t.dropped());
+        assertEquals(3, t.cutOff());
         assertEquals("count=2 sum=0 mean=0 min=0 max=0 waitSum=18000 waitMax=7000", t.total(MATCH).toString());
-        assertTrue(t.toHeader().contains(";x=2.1;"), t.toHeader());
+        assertTrue(t.toHeader().contains(";x=0.3;"), t.toHeader());
         assertEquals(0, t.misuses());
     }
 }

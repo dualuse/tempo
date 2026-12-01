@@ -44,7 +44,7 @@ import java.util.function.Predicate;
  * Look for: {@code load} on {@code io-*} and {@code match} on {@code cpu-*}, each after its
  * queue wait ({@code ░} in the lanes, {@code ~} in the header), the matches waiting longer and longer
  * because three threads cannot keep up with the loads; {@code score} rows inside the first matches
- * only, the rest cut off and counted in {@code x=}; tasks past the budget fold ({@code match ×1});
+ * only, the rest cut off and counted in {@code x=}, as are the tasks past the budget;
  * the tasks cancelled by the early exit ({@code ⊘}, flag {@code c}); the cold load still open
  * ({@code ▶}, flag {@code o}) on a live lane ({@code ●}). In {@code --tree}, CPU against wall time:
  * {@code match} is on CPU nearly all of its time, {@code load} hardly at all. {@code Runtime} and
@@ -335,25 +335,22 @@ public final class SearchRequest {
 
         // The chain. The first match task comes before any score span, so the budget still has room for it
         // to be a row of its own.
-        Demo.check(count(rows, v -> v.name == MATCH && v.task && !v.aggregate && v.ran()
+        Demo.check(count(rows, v -> v.name == MATCH && v.task && v.ran()
                         && v.thread.startsWith("cpu-") && v.parent.name == LOAD && v.parent.thread.startsWith("io-")
                         && v.parent.parent.depth == 0 && requestThread.equals(v.parent.parent.thread)) > 0,
                 "a match on cpu-* was submitted inside a load on io-*, which the request submitted");
-        Demo.check(count(rows, v -> v.name == MATCH && v.task && v.waitMax >= 1_000_000) > 0,
+        Demo.check(count(rows, v -> v.name == MATCH && v.task && v.wait >= 1_000_000) > 0,
                 "some match waited 1 ms or more in the cpu queue: three io threads outpace three cpu threads");
 
         // The early exit. Cancelled before it began: a task with flag c and no run time.
-        long cancelled = rows.stream().filter(v -> (v.name == LOAD || v.name == MATCH) && v.task && v.cancelled)
-                .mapToLong(v -> v.count).sum();
+        long cancelled = count(rows, v -> (v.name == LOAD || v.name == MATCH) && v.task && v.cancelled);
         Demo.check(r.cancelled > 0, "the early exit took back at least one queued task");
-        // If the request thread was descheduled while it submitted, the cpu lanes spent the budget first and
-        // later loads folded under rerank. Such a group mixes loads that ran with loads taken back, and an
-        // aggregate keeps only the flags all its occurrences share: it carries no c.
-        boolean loadsFolded = count(rows, v -> v.name == LOAD && v.task && v.aggregate) > 0;
-        Demo.check(loadsFolded ? cancelled > 0 && cancelled <= r.cancelled : cancelled == r.cancelled,
-                "each task taken back shows cancelled (^c)" + (loadsFolded
-                        ? ", except in a folded group that also holds loads that ran: an aggregate keeps only the flags all its tasks share"
-                        : "") + ": " + cancelled + " of " + r.cancelled);
+        // A task submitted past the budget is cut off, taken back or not: drawn nowhere, so not shown cancelled.
+        // After stop() every task has begun or was taken back, so a drawn one that never began would be a
+        // task taken back without its c.
+        Demo.check(cancelled <= r.cancelled
+                        && count(rows, v -> (v.name == LOAD || v.name == MATCH) && v.task && v.neverStarted) == 0,
+                "each task taken back that is drawn shows cancelled (^c), the rest were cut off: " + cancelled + " of " + r.cancelled);
         Demo.check(count(rows, v -> v.misuse || v.healed) == 0, "no misuse, nothing healed");
 
         // The budget, 512 by default, is spent before the exit, whatever the timing: four matches have
@@ -398,7 +395,7 @@ public final class SearchRequest {
         Demo.say("the cold load is still running (^o) as the headers are rendered; pipe this into tools/tempo");
     }
 
-    /** CPU and wall time summed over the closed tasks of {@code name} that measured CPU, aggregates included. */
+    /** CPU and wall time summed over the closed tasks of {@code name} that measured CPU. */
     static long[] cpuAndWall(List<Row> rows, Tempo.Name name) {
         long[] sum = new long[2];
         for (Row v : rows) {
@@ -434,8 +431,8 @@ public final class SearchRequest {
         Tempo.Name name;
         String thread;
         int depth;
-        boolean task, aggregate, open, cancelled, neverStarted, waiting, misuse, healed;
-        long count, dur, waitMax, cpu;
+        boolean task, open, cancelled, neverStarted, waiting, misuse, healed;
+        long dur, wait, cpu;
         final Map<Tempo.Name, Long> attrs = new HashMap<>();
 
         /** Began on a worker: neither still queued nor cancelled (a task whose cancel won never began). */
@@ -456,16 +453,14 @@ public final class SearchRequest {
                 r.thread = v.thread();
                 r.depth = v.depth();
                 r.task = v.handoff();
-                r.aggregate = v.aggregate();
                 r.open = v.open();
                 r.cancelled = v.cancelled();
                 r.neverStarted = v.neverStarted();
                 r.waiting = v.waiting();
                 r.misuse = v.misuse();
                 r.healed = v.healed();
-                r.count = v.count();
                 r.dur = v.durationNanos();
-                r.waitMax = v.waitMaxNanos();
+                r.wait = v.waitNanos();
                 r.cpu = v.cpuNanos();
                 for (int i = 0; i < v.attributes(); i++) r.attrs.put(v.attributeKey(i), v.longAttribute(i));
                 rows.add(r);

@@ -138,7 +138,7 @@ public final class Demo {
         if (!holds) throw new AssertionError("demo claim does not hold: " + claim);
     }
 
-    /** How many recorded spans (rows and aggregates) of the trace match. */
+    /** How many recorded spans of the trace match. */
     public static int count(Tempo.Trace t, Predicate<Tempo.SpanView> which) {
         int[] n = {0};
         t.forEachSpan(v -> {
@@ -152,20 +152,11 @@ public final class Demo {
         return count(t, v -> v.name() == name);
     }
 
-    /** How many recorded spans (rows and aggregates) of the snapshot match. */
+    /** How many recorded spans of the snapshot match. */
     public static int count(Tempo.Snapshot s, Predicate<Tempo.SpanView> which) {
         int[] n = {0};
         s.forEachSpan(v -> {
             if (which.test(v)) n[0]++;
-        });
-        return n[0];
-    }
-
-    /** How many times the matching spans ran: 1 for a row, its {@code count()} for an aggregate. */
-    public static long occurrences(Tempo.Trace t, Predicate<Tempo.SpanView> which) {
-        long[] n = {0};
-        t.forEachSpan(v -> {
-            if (which.test(v)) n[0] += v.count();
         });
         return n[0];
     }

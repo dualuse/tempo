@@ -40,7 +40,7 @@ import java.util.TreeMap;
  * cycle and shows in {@code perOp}. Gated: {@code span}, {@code spanStatic}, {@code spanNotInlined},
  * {@code run}, {@code phase}, {@code done}, {@code setLong}; and {@code spanLarge} in traces of 10,000 and
  * 100,000 spans, whose lane grows its chunk directory, which its thread keeps for the next trace.
- * <li>One object per task: the task is the one allocation of its submit, drawn or folded, and through
+ * <li>One object per task: the task is the one allocation of its submit, drawn or cut off, and through
  * {@code Tempo.executor}, where it is also the future. Gated at the size of that object
  * (64-bit JVM, compressed oops): a {@code Task} without a body or a {@code SupplierTask}, 48 B; a
  * {@code RunnableTask} or {@code CallableTask}, which is also its future, 56 B. Gated run on the

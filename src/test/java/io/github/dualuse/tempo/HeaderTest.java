@@ -264,67 +264,42 @@ class HeaderTest {
         }
     }
 
-    /** An aggregate nested in another one is left out: its spans count as dropped and no longer as folded. */
+    /** Tasks past the budget are cut off with the tasks submitted in them: none is drawn, all count as dropped. */
     @Test
-    void aggregateNestedInAnAggregateCountsAsDroppedOnly() {
+    void tasksPastTheBudgetAreCutOffAndCountAsDropped() {
         Trace t = Tempo.trace(SEARCH, opts().budget(0).cpu(false));
         for (int i = 0; i < 3; i++) {
             clock.add(1000);
-            try (Span b = Tempo.task(LOAD).tryBegin()) { // folded, run inline
+            try (Span b = Tempo.task(LOAD).tryBegin()) { // cut off, run inline
                 for (int j = 0; j < 2; j++) {
                     clock.add(1000);
-                    Tempo.task(MATCH).tryBegin().close(); // folded under the load aggregate
+                    Tempo.task(MATCH).tryBegin().close(); // cut off under the load
                 }
             }
         }
         clock.add(1000);
         t.close();
-        assertEquals(9, t.snapshot().folded());
-        String h = t.toHeader();
-        assertTrue(h.contains(";x=3.6;"), h); // 3 load on the wire; 6 match left out
-        assertEquals(List.of(3), aggregates(h));
+        assertEquals(9, t.cutOff());
+        assertEquals("v1;w=mwevdy2z;x=0.9;T=" + name(Thread.currentThread().getName()) + ";N=search;S=00.0.a;e=1", t.toHeader());
+        assertEquals("count=3 sum=6000 mean=2000 min=2000 max=2000 waitSum=0 waitMax=0", t.total(LOAD).toString());
+        assertEquals("count=6 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", t.total(MATCH).toString());
     }
 
-    /** At ladder step 4 an aggregate at depth 2 is left out with the spans: folded drops to 0. */
+    /** A task cut off and still open at the render is drawn nowhere, and counts as dropped all the same. */
     @Test
-    void aggregateLeftOutAtTheLastLadderStepCountsAsDroppedOnly() {
-        Trace t = Tempo.trace(SEARCH, opts().budget(41).cpu(false).headerBytes(256)); // decode and the 40 loads
-        Span root = t;
-        clock.add(1000);
-        try (Span d = root.span(DECODE)) {
-            for (int i = 0; i < 40; i++) { // names of their own, so that nothing folds
-                clock.add(1000);
-                d.span(Tempo.name("load-" + i)).close();
-            }
-            for (int i = 0; i < 10; i++) { // folded handoffs, run inline
-                clock.add(1000);
-                Tempo.task(SCORE).tryBegin().close();
-            }
-        }
-        clock.add(1000);
-        t.close();
-        assertEquals(10, t.snapshot().folded());
-        assertEquals("v1;w=mwevdy2z;x=0.1e;T=" + name(Thread.currentThread().getName()) + ";N=search:decode;S=00.0.1g/11.1.1e;e=2",
-                t.toHeader()); // 40 spans and the aggregate of 10 left out
-        Map<String, Object> fallback = WireDecoder.decode(Tempo.Header.of(t.snapshot(), 100));
-        assertEquals(0L, fallback.get("folded"));
-        assertEquals(51L, fallback.get("dropped"));
-    }
-
-    /** A folded task still open at the render is in no aggregate yet, but folded all the same. */
-    @Test
-    void anOpenFoldedTaskCountsAsFolded() {
+    void anOpenCutOffTaskCountsAsDropped() {
         Trace t = Tempo.trace(SEARCH, opts().budget(0).cpu(false));
         Task h = Tempo.task(LOAD);
         clock.add(1000);
         Span x = h.tryBegin(); // caller-runs, past the budget
         clock.add(1000);
         String main = name(Thread.currentThread().getName());
-        assertEquals("v1;w=mwevdy2z;x=1.0;l=0;T=" + main + ";N=search;S=00.0.2^o;e=1", t.toHeader()); // rendered while recording
+        assertEquals("v1;w=mwevdy2z;x=0.1;l=0;T=" + main + ";N=search;S=00.0.2^o;e=1", t.toHeader()); // rendered while recording
         clock.add(1000);
         x.close();
         t.close();
-        assertEquals("v1;w=mwevdy2z;x=1.0;T=" + main + ";N=search:load;S=00.0.3/11.0.2~1.1+1.2.2.3.0;e=2", t.toHeader());
+        assertEquals("v1;w=mwevdy2z;x=0.1;T=" + main + ";N=search;S=00.0.3;e=1", t.toHeader());
+        assertEquals("count=1 sum=2000 mean=2000 min=2000 max=2000 waitSum=1000 waitMax=1000", t.total(LOAD).toString());
     }
 
     /**
@@ -342,16 +317,6 @@ class HeaderTest {
         assertEquals(v, Tempo.Header.of(snap, v.length()));
         assertEquals("v1;x=0.0;T=%3F;N=%3F;S=00.0.1;e=1", Tempo.Header.of(snap, v.length() - 1));
         assertEquals("v1;x=0.0;T=%3F;N=%3F;S=00.0.1;e=1", Tempo.Header.of(snap, 10));
-    }
-
-    /** Counts of the aggregate records of a value, in order. */
-    private static List<Integer> aggregates(String header) {
-        List<Integer> counts = new ArrayList<>();
-        for (Object o : (List<?>) WireDecoder.decode(header).get("spans")) {
-            Map<?, ?> agg = (Map<?, ?>) ((Map<?, ?>) o).get("agg");
-            if (agg != null) counts.add(((Long) agg.get("count")).intValue());
-        }
-        return counts;
     }
 
     @Test
@@ -389,7 +354,7 @@ class HeaderTest {
         SplittableRandom rnd = new SplittableRandom(20261113);
         Map<String, Integer> seen = new TreeMap<>();
         for (int round = 0; round < 500; round++) roundTrip(rnd, round, seen);
-        for (String what : new String[] {"records", "agg", "agg~", "@_", "wait", "inline", "@", "cpu", "attrs", "f", "c", "o", "n",
+        for (String what : new String[] {"records", "wait", "inline", "@", "cpu", "attrs", "f", "c", "o", "n",
                 "w", "m", "p", "unnamed", "live", "dropped"}) {
             assertTrue(seen.getOrDefault(what, 0) > 10, () -> "too few " + seen);
         }
@@ -427,7 +392,7 @@ class HeaderTest {
     /** {@link #randomSnapshot(SplittableRandom, int, Set)}; without {@code phases}, no phases and no unnamed spans. */
     static Snapshot randomSnapshot(SplittableRandom rnd, int round, Set<Long> inline, boolean phases) {
         try (GoldenTest.Script s = new GoldenTest.Script(1794567890123L + round, "http-1", "cpu 1", "cpu-2", "io_1")) {
-            Options o = s.options().budget(rnd.nextInt(40)).cpu(rnd.nextBoolean()); // past it, spans cut off and handoffs folded
+            Options o = s.options().budget(rnd.nextInt(40)).cpu(rnd.nextBoolean()); // past it, spans and handoffs cut off
             Trace t = s.at(0, () -> Tempo.trace(SEARCH, o));
             List<List<Span>> stacks = new ArrayList<>();
             for (int i = 0; i < 4; i++) stacks.add(new ArrayList<>());
@@ -463,7 +428,7 @@ class HeaderTest {
                 int i = rnd.nextInt(4) == 0 ? rnd.nextInt(stack.size()) : stack.size() - 1;
                 Span h = stack.get(i);
                 Name n = NAMES[rnd.nextInt(NAMES.length)], key = KEYS[rnd.nextInt(KEYS.length)];
-                Name task = NAMES[rnd.nextInt(2)]; // few task names, so folded handoffs share aggregates
+                Name task = NAMES[rnd.nextInt(2)];
                 Span opened = s.at(k, () -> {
                     switch (op) {
                         case 0: return h.span(n);
@@ -541,9 +506,7 @@ class HeaderTest {
             Map<?, ?> span = (Map<?, ?>) o;
             seen.merge("records", 1, Integer::sum);
             if ("".equals(span.get("name"))) seen.merge("unnamed", 1, Integer::sum);
-            for (String key : new String[] {"agg", "wait", "cpu", "attrs"}) if (span.containsKey(key)) seen.merge(key, 1, Integer::sum);
-            if (span.containsKey("agg") && ((Map<?, ?>) span.get("agg")).containsKey("waitSum")) seen.merge("agg~", 1, Integer::sum);
-            if ((Long) span.get("thread") < 0) seen.merge("@_", 1, Integer::sum);
+            for (String key : new String[] {"wait", "cpu", "attrs"}) if (span.containsKey(key)) seen.merge(key, 1, Integer::sum);
             Object flags = span.get("flags");
             if (flags != null) for (char f : ((String) flags).toCharArray()) seen.merge(String.valueOf(f), 1, Integer::sum);
             long parent = (Long) span.get("parent");
@@ -600,8 +563,8 @@ class HeaderTest {
     static final class Seen {
         int depth, lane, flags;
         String name;
-        long start, dur, wait, waitMax, cpu, count, min, max, extent, maxAt;
-        boolean unrun, aggregate, waits, open, never, mixed;
+        long start, dur, wait, cpu;
+        boolean unrun, waits, open, never;
         final Map<String, Object> attrs = new LinkedHashMap<>();
         int nonFinite;
     }
@@ -613,21 +576,16 @@ class HeaderTest {
     static Map<String, Object> expected(Snapshot snap, Set<Long> inline) {
         List<Seen> seen = new ArrayList<>();
         int[] skip = {-1};
-        long[] left = {0}, occurrences = {0, 0}; // spans left out; in the aggregates written, folded in all
-        boolean[] aggregate = new boolean[MAX_DEPTH + 1];
+        long[] left = {0}; // spans left out
         snap.forEachSpan(v -> {
             int d = v.depth();
-            if (skip[0] >= 0 && d > skip[0] || d > MAX_DEPTH || d == 0 && !seen.isEmpty() || d > 0 && aggregate[d - 1]) {
+            if (skip[0] >= 0 && d > skip[0] || d > MAX_DEPTH || d == 0 && !seen.isEmpty()) {
                 if (skip[0] < 0 || d <= skip[0]) skip[0] = d;
-                left[0] += v.count();
-                occurrences[1] += v.folded;
+                left[0]++;
                 return;
             }
             skip[0] = -1;
-            aggregate[d] = v.aggregate();
-            occurrences[0] += v.aggregate() ? v.count() : 0;
-            occurrences[1] += v.folded;
-            boolean caller = v.handoff() && !v.aggregate() && inline.contains((long) v.subShape.lane << 32 | v.row);
+            boolean caller = v.handoff() && inline.contains((long) v.subShape.lane << 32 | v.row);
             Seen x = new Seen();
             x.depth = d;
             x.name = v.name().toString();
@@ -636,20 +594,11 @@ class HeaderTest {
             x.unrun = (v.flags & Tempo.UNRUN) != 0;
             x.start = v.startNanos() + (caller ? v.waitNanos() : 0);
             x.dur = v.durationNanos();
-            x.aggregate = v.aggregate();
             x.waits = v.handoff() && !caller;
             x.wait = v.waitNanos();
-            x.waitMax = v.waitMaxNanos();
-            x.mixed = v.mixedThreads();
-            assertEquals(x.mixed, v.thread() == null);
             x.cpu = v.cpuNanos();
             x.open = v.open();
             x.never = v.neverStarted();
-            x.count = v.count();
-            x.min = v.minNanos();
-            x.max = v.maxNanos();
-            x.extent = v.extentNanos();
-            x.maxAt = v.maxAtNanos();
             for (int i = 0; i < v.attributes(); i++) { // a repeated key: first position, last value
                 Object value = v.attributeIsDouble(i) ? (Object) v.doubleAttribute(i) : (Object) v.longAttribute(i);
                 x.attrs.put(v.attributeKey(i).toString(), value);
@@ -674,11 +623,10 @@ class HeaderTest {
         if (snap.wall > 0) doc.put("wall", snap.wall);
         long nonFinite = 0;
         for (Seen x : seen) nonFinite += x.nonFinite;
-        // a left-out aggregate counts as dropped only; folded spans still open are in no aggregate yet
-        doc.put("folded", occurrences[0] + Math.max(0, snap.folded() - occurrences[1]));
+        doc.put("folded", 0L); // aggregates come from the ladder only
         doc.put("dropped", snap.dropped() + left[0] + nonFinite);
         TreeMap<Integer, Integer> lanes = new TreeMap<>();
-        for (Seen x : seen) if (!x.unrun && !x.mixed) lanes.put(x.lane, 0);
+        for (Seen x : seen) if (!x.unrun) lanes.put(x.lane, 0);
         List<String> threads = new ArrayList<>();
         List<Long> live = new ArrayList<>();
         for (Map.Entry<Integer, Integer> e : lanes.entrySet()) {
@@ -697,14 +645,14 @@ class HeaderTest {
             Seen x = seen.get(i);
             Map<String, Object> s = new LinkedHashMap<>();
             ids[x.depth] = i;
-            thread[x.depth] = x.depth == 0 ? 0 : x.mixed ? -1 : x.unrun ? thread[x.depth - 1] : lanes.get(x.lane);
+            thread[x.depth] = x.depth == 0 ? 0 : x.unrun ? thread[x.depth - 1] : lanes.get(x.lane);
             s.put("id", (long) i);
             s.put("parent", x.depth == 0 ? -1L : ids[x.depth - 1]);
             s.put("name", x.name);
             s.put("start", (x.start - root) / 1000);
             s.put("dur", x.dur / 1000);
             s.put("thread", thread[x.depth]);
-            if (x.waits && !x.aggregate) s.put("wait", x.wait / 1000);
+            if (x.waits) s.put("wait", x.wait / 1000);
             if (x.cpu >= 0) s.put("cpu", x.cpu / 1000);
             StringBuilder f = new StringBuilder();
             if ((x.flags & Tempo.FAILED) != 0) f.append('f');
@@ -716,19 +664,6 @@ class HeaderTest {
             if ((x.flags & Tempo.PHASE) != 0) f.append('p');
             if (f.length() > 0) s.put("flags", f.toString());
             if (!x.attrs.isEmpty()) s.put("attrs", x.attrs);
-            if (x.aggregate) {
-                Map<String, Object> g = new LinkedHashMap<>();
-                g.put("count", x.count);
-                g.put("min", x.min / 1000);
-                g.put("max", x.max / 1000);
-                g.put("extent", x.extent / 1000);
-                g.put("maxAt", x.maxAt / 1000);
-                if (x.waits) {
-                    g.put("waitSum", x.wait / 1000);
-                    g.put("waitMax", x.waitMax / 1000);
-                }
-                s.put("agg", g);
-            }
             spans.add(s);
         }
         doc.put("spans", spans);

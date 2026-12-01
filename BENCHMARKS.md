@@ -54,22 +54,20 @@ carries the innermost open block and switches it where a block opens or a task o
 begins; without blocks nothing switches, so a span in a block costs what one outside does
 (`spanInBlock` beside `spanStatic`). The first block on a thread sets up two small arrays of its
 lane's kit (the scopes from before each switch), which the thread's later lanes reuse. A task
-carries its block in one field (a folded task's block is its aggregate's), so tasks stay 48 and
-56 B.
+carries its nested Trace Block in one field, so tasks stay 48 and 56 B.
 
-A block keeps its own aggregate entries (its folded spans and tasks, and its `add`s),
-so a block called many times adds entries to its lane's table with each call. The table hashes
-an entry's block with its key, so finding one costs the same at any count, and a thread keeps a
-table of up to 512 entries (152 B each, 76 KB per lane a thread has open at once) for its next
-trace. Within that, the `blockCallWithTask` and `addInBlock` calls allocate nothing besides
+A nested Trace Block keeps its own entries for its totals (its spans and tasks cut off, and its
+`add`s), so a nested Trace Block called many times adds entries to its lane's table with each
+call. The table hashes an entry's nested Trace Block with its key, so finding one costs the same
+at any count, and a thread keeps a table of up to 512 entries (64 B each, 32 KB per lane a thread
+has open at once) for its next trace. Within that, the `blockCallWithTask` and `addInBlock` calls allocate nothing besides
 their `Trace` and task; the gate holds them to it at 100 and 500 calls per trace, and their time
 to at most 1.5 times the 100-call figure at 500 calls. Before the fix the same benchmark took
 476 B and 720 ns per call at 500 calls (2.6 times its 100-call time): the entries of one name
 shared a probe chain and a grown table went to the GC with every trace. Past 512 entries a
-trace grows its table again and pays for that. Blocks fill at most three quarters of a lane's
-4,096 entries; a block's occurrence past that goes to the entry of the enclosing scope, ultimately
-the trace's, counted as unattributed, so the trace's totals stay exact and that block's
-undercount.
+trace grows its table again and pays for that. Nested Trace Blocks fill at most three quarters of
+a lane's 4,096 entries; past that an occurrence goes to totals the nested Trace Block allocates
+once, so its totals and the trace's stay exact.
 
 A block's `total` reads the block, not the trace: its rows, events and aggregates on its own
 lane from its start to its end, and the lanes its tasks ran on, with one bit per row read
@@ -84,7 +82,7 @@ with the cycle length and show in the per-op figure (see below).
 Promise 2: sizes are for a 64-bit JVM with compressed oops. A task carries its lane, name,
 submit time, state, queue wait and its scope, 48 B; a supplier task adds its body within the same 48 B. A
 runnable or callable task also holds its body, its outcome and the thread that runs it, as a
-`FutureTask` does, 56 B. Running a task allocates nothing, drawn or folded, on the submitting
+`FutureTask` does, 56 B. Running a task allocates nothing, drawn or cut off, on the submitting
 thread or on another one. The `across` groups run the task on a thread of their own,
 as a pool thread would; a group op is one of either side, so the gate is half the task's size.
 That thread sets up its lane of each trace once, at its first task of the trace: the lane
@@ -179,7 +177,7 @@ Apple M3 Max, macOS, Amazon Corretto 24.0.2, JMH 1.37, one fork, 3 × 1 s warm-u
 | `taskInline` | 67.7 ± 19.7 | a drawn `RunnableTask` run on the submitting thread: submit, begin, close |
 | `callableInline` | 68.1 ± 3.7 | the same for a `CallableTask` |
 | `supplierInline` | 66.2 ± 7.2 | the same for a `SupplierTask` |
-| `taskFolded` | 65.5 ± 15.0 | the same past the budget: no row, the task folded |
+| `taskFolded` | 65.5 ± 15.0 | the same past the budget: no row, the task cut off |
 | `executorSubmit` | 68.9 ± 4.7 | `submit(Runnable)` to `Tempo.executor` over a pool that runs it at once |
 | `executorCall` | 71.6 ± 3.2 | `submit(Callable)` to the same |
 | `executorCallableTask` | 69.9 ± 7.1 | `submit` of a `Tempo.callable` task to the same: the task itself goes to the pool |

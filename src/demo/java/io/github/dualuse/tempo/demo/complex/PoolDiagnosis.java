@@ -216,9 +216,9 @@ public final class PoolDiagnosis {
                 names.add(v.name());
                 if (v.id() == 0) r.latency[request] = v.durationNanos();
                 if (!v.handoff()) return;
-                if (v.neverStarted() || v.failed() || v.cancelled() || v.aggregate() || v.cpuNanos() < 0
+                if (v.neverStarted() || v.failed() || v.cancelled() || v.cpuNanos() < 0
                         || v.name() == MATCH && names.get(v.parent()) != LOAD) r.ranCleanly = false;
-                String thread = v.thread() == null ? "?" : v.thread();
+                String thread = v.thread();
                 long[] pool = r.pools.computeIfAbsent(thread.replaceAll("-\\d+$", ""), p -> new long[3]);
                 pool[0]++;
                 pool[1] += Math.max(0, v.cpuNanos());

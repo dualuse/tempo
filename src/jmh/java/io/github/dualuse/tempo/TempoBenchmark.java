@@ -175,7 +175,7 @@ public class TempoBenchmark {
         }
     }
 
-    /** A trace without budget: every span is cut off, every task folds into the lane's aggregates. */
+    /** A trace without budget: every span and task is cut off. */
     @State(Scope.Thread)
     public static class Folding {
         Tempo.Trace trace;
@@ -374,8 +374,8 @@ public class TempoBenchmark {
     }
 
     /**
-     * A task past the budget run on the submitting thread: no row, the one {@code RunnableTask}, the submit
-     * counted in its aggregate and the run folded into the lane's share of it.
+     * A task past the budget run on the submitting thread: no row, the one {@code RunnableTask}, its wait
+     * and run cut off into the totals of its name.
      */
     @Benchmark
     public void taskFolded(Folding s) {

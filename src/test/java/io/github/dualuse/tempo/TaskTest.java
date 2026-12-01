@@ -59,12 +59,12 @@ class TaskTest {
     // ---- tasks a trace of spans does not draw -----------------------------------------------------
 
     /**
-     * A task submitted at the row cap is undrawn: nothing is written at the submit, but its run time and
-     * queue wait are counted, and the spans opened inside it are drawn under the span it was submitted
-     * from, on the thread that ran it. The lane is filled with phases, about a million rows.
+     * A task submitted at the row cap is not drawn: nothing is written at the submit (a drop), but its run
+     * time and queue wait are counted, and the spans opened inside it are cut off with it, counted in the
+     * totals. The lane is filled with phases, about a million rows.
      */
     @Test
-    void anUndrawnTaskAtTheRowCapIsCountedAndItsSpansHangFromItsSubmitter() throws Exception {
+    void aTaskAtTheRowCapIsCountedAndItsSpansCutOff() throws Exception {
         ExecutorService pool = worker("worker-1");
         try {
             Trace t = Tempo.trace(SEARCH, opts());
@@ -90,14 +90,15 @@ class TaskTest {
             t.close();
             assertEquals(lines(
                     "search 0+69",
-                    "  rerank 0+69",
-                    "    load 45+20 @worker-1 bytes=7"), tree(v -> t.forEachSpan(s -> { // the million phases left out
+                    "  rerank 0+69"), tree(v -> t.forEachSpan(s -> { // the million phases left out
                         if (!s.phase()) v.visit(s);
                     })));
             assertEquals("count=1 sum=25 mean=25 min=25 max=25 waitSum=34 waitMax=30", t.total(MATCH).toString());
             assertEquals(t.total(MATCH).toString(), t.snapshot().total(MATCH).toString());
+            assertEquals("count=1 sum=20 mean=20 min=20 max=20 waitSum=0 waitMax=0", t.total(LOAD).toString());
             assertEquals(2, t.dropped()); // the two submits, at the cap
-            assertEquals(0, t.misuses() + t.folded());
+            assertEquals(1, t.cutOff()); // the load in the task
+            assertEquals(0, t.misuses());
             WireDecoder.decode(t.toHeader()); // a valid value
             t.release();
         } finally {
@@ -493,13 +494,13 @@ class TaskTest {
         assertEquals(7, k.startNanos());
         assertEquals(3, k.waitNanos());
         assertEquals(3, k.elapsedNanos()); // a task's own time is its queue wait
-        Span folded = Tempo.span(DECODE);   // past the budget: kept while open
+        Span cut = Tempo.span(DECODE);      // past the budget: kept while open
         clock.add(1);
-        assertEquals(DECODE, folded.name());
-        assertEquals(10, folded.startNanos());
-        folded.close();
-        assertEquals(1, folded.elapsedNanos());
-        assertEquals(0, folded.startNanos());
+        assertEquals(DECODE, cut.name());
+        assertEquals(10, cut.startNanos());
+        cut.close();
+        assertEquals(1, cut.elapsedNanos());
+        assertEquals(0, cut.startNanos());
         s.close();
         assertEquals(SEARCH, t.name());
         assertEquals(0, t.startNanos());

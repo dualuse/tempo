@@ -54,15 +54,18 @@ each one is: `tools/tempo_ref.py fit <limit>` makes it from `ladder`, and the Ja
 
 ### Wire-only vectors
 
-Six canonical vectors are **wire-only**: they were written for the format and describe
+Seven canonical vectors are **wire-only**: they were written for the format and describe
 traces the Java recorder cannot produce by design. Decoders and the reference encoder
 must match them like any other vector. For four of them the Java encoder's test
 (`GoldenTest`) records the closest trace it can and checks that byte for byte instead;
-`live-and-folded` and `aggregates` are **decode-only**: they hold aggregates of spans,
-which the recorder no longer writes (a span past the budget is cut off, counted in
-`x=` as dropped), so only the decoders check them. The other twelve canonical vectors,
-the worked example and the ladder vectors among them, are recorded through the public
-API and rendered byte for byte.
+`live-and-folded`, `aggregates` and `search-example` are **decode-only**: they hold
+aggregates the recorder does not write (a span or task past the budget is cut off,
+counted in `x=` as dropped; aggregates come only from the ladder), so only the decoders
+check them. For the worked example `GoldenTest` records its scenario without a budget
+instead and checks the whole value and its fit into 415 bytes against what
+`tools/tempo_ref.py` makes of the same trace (`encode`, then `fit 415`). The other eleven
+canonical vectors, the ladder vectors among them, are recorded through the public API and
+rendered byte for byte.
 
 | Vector | Why the recorder cannot produce it |
 |---|---|
@@ -72,6 +75,7 @@ API and rendered byte for byte.
 | `failed-open` | New children of the root after `rerank`, which stays open on the same thread until the render: one stack per thread. |
 | `live-and-folded` | Decode-only. Open spans ending at different instants, CPU time on open spans, and spans folded past the budget: a render has one instant, CPU time is measured when a span ends, and a span past the budget is cut off, not folded. |
 | `aggregates` | Decode-only. Two `load` tasks overlapping on `io-1` (a thread runs one task at a time), and aggregates of spans: a span past the budget is cut off, not folded. |
+| `search-example` | Decode-only. Its two aggregates hold the `load` and `match` tasks past a budget of nine: a task past the budget is cut off, not folded. |
 
 ## `invalid/`
 

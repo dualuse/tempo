@@ -20,7 +20,7 @@ import java.util.function.LongConsumer;
  * <p>It shows the ways to get durations out of a finished trace: its spans ({@code t.forEachSpan}:
  * each {@code persist} span is one sample of a histogram), totals per name ({@code t.total(name)}: the
  * {@code dedupe} tries and the {@code shard} tasks, with the tasks' queue wait, counted alike whether
- * drawn or folded past the budget), a measurement taken elsewhere ({@code s.add} from a client library's
+ * drawn or cut off past the budget), a measurement taken elsewhere ({@code s.add} from a client library's
  * callback), rendered as an extra {@code Server-Timing} entry, and the wall time of a background job's
  * own trace ({@code t.elapsedNanos()}).
  *
@@ -46,7 +46,7 @@ public final class MetricsAndTotals {
     static final Tempo.Name POST = Tempo.name("POST /records"), PARSE = Tempo.name("parse"),
             INDEX = Tempo.name("index"), SHARD = Tempo.name("shard"), CACHE = Tempo.name("cache"),
             BYTES = Tempo.name("bytes"), WINDOW = Tempo.name("window"),
-            // Each try is timed into t.total(DEDUPE), drawn or folded.
+            // Each try is timed into t.total(DEDUPE), drawn or cut off.
             DEDUPE = Tempo.name("dedupe"),
             PERSIST = Tempo.name("persist"), COMPACT = Tempo.name("compact");
 

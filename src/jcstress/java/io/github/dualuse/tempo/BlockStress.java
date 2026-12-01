@@ -14,10 +14,9 @@ import static org.openjdk.jcstress.annotations.Expect.ACCEPTABLE;
 import static org.openjdk.jcstress.annotations.Expect.FORBIDDEN;
 
 /**
- * jcstress tests of the scope state of self-contained blocks (nested traces): a block's sub-budget taken
- * from the trace's by lanes on two threads and given back, the scope a task carries to the thread where it
- * runs (drawn and folded), a late task against the reuse of its submitter's table by another trace, and a
- * block's totals read while its task still records.
+ * jcstress tests of the scope state of nested Trace Blocks: a nested Trace Block's sub-budget taken from
+ * the trace's by lanes on two threads and given back, the scope a task carries to the thread where it runs
+ * (drawn and cut off), and a nested Trace Block's totals read while its task still records.
  */
 public final class BlockStress {
 
@@ -148,19 +147,19 @@ public final class BlockStress {
     }
 
     /**
-     * A folded task of the block, whose scope is its TASKS entry's, runs on a worker while the submitter
-     * keeps submitting folded tasks in the block, so the table grows under the worker's read. The task
-     * still runs in the block. Result: the block's count, the trace's count of tasks that ran.
+     * A task of the block cut off past the budget runs on a worker while the submitter keeps cutting off
+     * tasks in the block. The task still runs in the block, its run in an entry of the worker's lane that
+     * the block's totals read. Result: the block's count, the trace's count of tasks that ran.
      */
     @JCStressTest
-    @Outcome(id = "1, 1", expect = ACCEPTABLE, desc = "The folded task ran in the block")
+    @Outcome(id = "1, 1", expect = ACCEPTABLE, desc = "The task cut off ran in the block")
     @Outcome(expect = FORBIDDEN, desc = "It ran in the wrong scope, or was lost")
     @State
-    public static class FoldedTaskScope {
+    public static class CutOffTaskScope {
         static final Tempo.Name[] MORE = new Tempo.Name[40];
 
         static {
-            for (int i = 0; i < MORE.length; i++) MORE[i] = Tempo.name("stress-more-" + i); // one entry each: the table grows
+            for (int i = 0; i < MORE.length; i++) MORE[i] = Tempo.name("stress-more-" + i);
         }
 
         final Tempo.Context ctx = context(0);
@@ -182,57 +181,6 @@ public final class BlockStress {
         public void arbiter(II_Result r) {
             r.r1 = (int) ctx.total(N.id, block).count();
             r.r2 = (int) ctx.total(N.id).count();
-        }
-    }
-
-    /**
-     * A folded task of a block begins as its trace is released, and the released submitter's arrays go to
-     * its thread's next lane, of another trace with a strict block whose first TASKS entry takes the same
-     * place. Whatever the worker reads of the submitter's table, it never takes the other trace's scope: a
-     * misuse in the task never throws there nor counts there. Result: the task threw (1), the other trace's
-     * misuses.
-     */
-    @JCStressTest
-    @Outcome(id = "0, 0", expect = ACCEPTABLE, desc = "The late task stayed in its own trace")
-    @Outcome(expect = FORBIDDEN, desc = "The late task took the other trace's strict scope")
-    @State
-    public static class LateTaskScope {
-        final Tempo.ThreadSlot slot = new Tempo.ThreadSlot();
-        final Tempo.Context first = context(0), second = context(0);
-        final Tempo.Lane sub = first.register(new Tempo.Lane(first, slot));
-        final Tempo.RunnableTask late;
-
-        {
-            sub.openRoot(N, 0, -1);
-            Tempo.Trace block = new Tempo.Trace(sub, first, sub.depth, sub.scope, new Tempo.Options());
-            sub.nest(block, B, 0);
-            late = new Tempo.RunnableTask(sub, N, () -> Tempo.span((Tempo.Name) null).close());
-            sub.close(block.depth);
-            sub.close(0); // idle: the release retires it at once
-        }
-
-        @Actor
-        public void worker(II_Result r) {
-            try {
-                late.run();
-            } catch (AssertionError e) {
-                r.r1 = 1;
-            }
-        }
-
-        @Actor
-        public void release() {
-            first.release();
-            Tempo.Lane next = second.register(new Tempo.Lane(second, slot)); // takes the retired lane's arrays
-            next.openRoot(N, 0, -1);
-            Tempo.Trace strict = new Tempo.Trace(next, second, next.depth, next.scope, new Tempo.Options().strict(true));
-            next.nest(strict, B, 0);
-            new Tempo.RunnableTask(next, N, () -> { }); // TASKS entry 0, in the strict block
-        }
-
-        @Arbiter
-        public void arbiter(II_Result r) {
-            r.r2 = second.misuses.get();
         }
     }
 

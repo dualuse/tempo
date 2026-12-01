@@ -35,15 +35,16 @@ import static org.junit.jupiter.api.Assertions.*;
  * JSON and rejects every invalid one with its code; and each canonical vector is recorded through the
  * public API on a fake clock and rendered by {@link Trace#toHeader()}, byte for byte.
  *
- * <p>Six canonical vectors are wire-only (testdata/README.md): they describe traces the recorder cannot
+ * <p>Seven canonical vectors are wire-only (testdata/README.md): they describe traces the recorder cannot
  * produce by design. For four of them the test asserts the closest trace it can record instead, given below as
  * a header value that {@code tools/tempo_ref.py} encodes from the vector's JSON with the stated changes,
  * so the expectation does not come from the encoder under test. The reasons, all from the recording
  * model: a thread records one stack, so it cannot start a span while an earlier sibling is open on it; a
  * lane holds 35 open spans; and work reaches another thread only through a handoff, which always carries
- * its queue wait. The other two are decode-only: {@code aggregates} and {@code live-and-folded} hold
- * aggregates of spans, which the recorder no longer writes (a span past the budget is cut off), so only
- * the decoders check them.
+ * its queue wait. The other three are decode-only: {@code aggregates}, {@code live-and-folded} and {@code
+ * search-example} hold aggregates the recorder does not write (a span or task past the budget is cut off;
+ * aggregates come from the ladder only), so only the decoders check them. The scenario of {@code
+ * search-example} is recorded without a budget instead, and checked against {@code tools/tempo_ref.py}.
  */
 class GoldenTest {
 
@@ -485,18 +486,20 @@ class GoldenTest {
     }
 
     /**
-     * The worked example of FORMAT.md, byte for byte. {@code fingerprint} is a child of the root submitted
-     * while {@code describe} runs: a thread submits under its innermost open span, so the script ends
-     * {@code describe} first and then submits at the earlier time on the fake clock. With a budget of nine
-     * (four spans and five handoffs, first come, first served) the handoffs past {@code match2} fold: 36
-     * {@code load} tasks one after another on {@code io-1}, and 36 {@code match} tasks spread over {@code
-     * cpu-1} and {@code cpu-2}. {@code encode}, opened once the budget is spent, is a self-contained block,
-     * whose row is drawn whatever the budget.
+     * The scenario of the worked example of FORMAT.md §10, recorded without a budget, so every task is a
+     * record of its own: 83 records, 1,538 bytes. {@code fingerprint} is a child of the root submitted while
+     * {@code describe} runs: a thread submits under its innermost open span, so the script ends {@code
+     * describe} first and then submits at the earlier time on the fake clock. Then 36 {@code load} tasks one
+     * after another on {@code io-1}, and 36 {@code match} tasks spread over {@code cpu-1} and {@code cpu-2};
+     * {@code encode} is a nested Trace Block. The whole value and its fit into 415 bytes, the size of the
+     * worked example, are what {@code tools/tempo_ref.py} makes of the same trace written as JSON ({@code
+     * encode}, then {@code fit 415}); the fitted value, 352 bytes, folds the tasks of each name into
+     * aggregates beside the slowest and the failed one, as the vector does.
      */
     @Test
-    void searchExample() {
+    void searchExampleRecordedInFull() {
         try (Script s = new Script("search-example")) {
-            Trace t = s.cpu(-1).on(0, 0, () -> Tempo.trace(GET_SEARCH, s.options().cpu(true).budget(9)));
+            Trace t = s.cpu(-1).on(0, 0, () -> Tempo.trace(GET_SEARCH, s.options().cpu(true).budget(Integer.MAX_VALUE)));
             Span root = t;
             Span decode = s.on(0, 120, () -> root.span(DECODE));
             s.run(0, 8420, decode::close);
@@ -520,8 +523,8 @@ class GoldenTest {
             Span l2 = s.on(3, 86510, () -> load2.tryBegin().fail());
             s.run(3, 93910, l2::close);
 
-            // load, folded: begins every 1500 from 94440 to the slowest (4100) submitted at 124400, then
-            // every 1850 from 128900 to the fastest (600) at 154800; waits of 40, the last 400; CPU on the first
+            // load: begins every 1500 from 94440 to the slowest (4100) submitted at 124400, then every 1850
+            // from 128900 to the fastest (600) at 154800; waits of 40, the last 400; CPU on the first
             for (int i = 0; i < 36; i++) {
                 long begin = i <= 20 ? 94440 + 1500 * i : 128900 + 1850 * (i - 21), wait = i == 35 ? 400 : 40;
                 long dur = i == 20 ? 4100 : i == 35 ? 600 : 1450;
@@ -529,8 +532,8 @@ class GoldenTest {
                 Span l = s.cpu(i == 0 ? 0 : -1).on(3, begin, h::begin);
                 s.cpu(i == 0 ? 2100 : -1).run(3, begin + dur, l::close);
             }
-            // match, folded: 18 on cpu-1 from 100400 (the slowest, 9400, submitted at 152400; the fastest,
-            // 2100, last), 18 on cpu-2 from 102800 (wait 60, CPU 700 under its run time); other waits 24
+            // match: 18 on cpu-1 from 100400 (the slowest, 9400, submitted at 152400; the fastest, 2100,
+            // last), 18 on cpu-2 from 102800 (wait 60, CPU 700 under its run time); other waits 24
             long[] cpu1 = {100424, 104424, 108424, 112424, 116424, 120424, 124424, 128424, 132424, 136424, 140424,
                     144424, 148424, 152424, 162400, 167000, 171600, 176300};
             for (int i = 0; i < 36; i++) {
@@ -546,8 +549,35 @@ class GoldenTest {
             Trace encode = s.on(0, 182100, () -> Tempo.trace(ENCODE));
             s.run(0, 184100, encode::close);
             s.run(0, 184200, t::close);
-            assertHeader("search-example", golden("search-example"), s.render(184200, t));
-            assertEquals(415, golden("search-example").length());
+            String full = "v1;w=mwevdy2z;T=http-7:cpu-1:cpu-2:io-1;N="
+                + "GET_%2Fsearch:decode:describe:fingerprint:index:rerank:load:match:encode:k:bytes:score;S="
+                + "00.0.3y4o/11.3c.6ek/12.6fe.vsg*uxw/13.a.ho4@1~8m*gz4/14.vtk.nj8:9=40/15.nkm.26js/26.1e.4pg@3~19:a=48213"
+                + "/26.a.5pk@3~4s8^f/27.4ry.794@1~k*77q:b=0.83/27.5sc.6sg@2~f*6po:b=0.41/26.b4.14a@3~14*1mc/26.15o.14a@3~14"
+                + "/26.15o.14a@3~14/26.15o.14a@3~14/26.15o.14a@3~14/27.0.334@1~o*334/26.15o.14a@3~14/27.p0.35w@2~1o*2mg"
+                + "/26.go.14a@3~14/27.rs.334@1~o*334/26.dw.14a@3~14/26.15o.14a@3~14/27.g0.334@2~o*334/26.po.14a@3~14"
+                + "/27.dw.334@1~o*334/26.rs.14a@3~14/26.15o.14a@3~14/27.4w.334@2~o*334/26.10s.14a@3~14/27.0.334@1~o*334"
+                + "/26.15o.14a@3~14/27.zg.334@2~o*334/26.68.14a@3~14/27.rs.334@1~o*334/26.dw.14a@3~14/26.15o.14a@3~14"
+                + "/27.oc.334@2~o*334/26.hc.14a@3~14/27.dw.334@1~o*334/26.rs.14a@3~14/26.15o.14a@3~14/27.d8.334@2~o*334"
+                + "/26.sg.35w@3~14/27.0.334@1~o*334/27.2dg.334@2~o*334/27.po.334@1~o*334/26.cs.14a@3~14/26.1fe.14a@3~14"
+                + "/27.o2.334@2~o*334/27.mw.334@1~o*334/26.4g.14a@3~14/26.1fe.14a@3~14/27.z6.334@2~o*334/26.g8.14a@3~14"
+                + "/27.3w.334@1~o*334/26.1bi.14a@3~14/27.1aa.334@2~o*334/26.54.14a@3~14/27.c8.334@1~o*334/26.136.14a@3~14"
+                + "/26.1fe.14a@3~14/27.60.334@2~o*334/27.ek.334@1~o*334/26.uu.14a@3~14/26.1fe.14a@3~14/27.h4.334@2~o*334"
+                + "/27.bs.334@1~o*334/26.mi.14a@3~14/26.1fe.14a@3~14/27.s8.334@2~o*334/27.90.794@1~o*794/26.e6.14a@3~14"
+                + "/26.15e.go@3~b4/27.1dc.334@2~o*334/27.35w.334@2~o*334/27.1mc.334@1~o*334/27.1jk.334@2~o*334"
+                + "/27.208.334@1~o*334/27.15o.334@2~o*334/27.2e4.334@1~o*334/27.rs.334@2~o*334/27.2us.1mc@1~o*1mc"
+                + "/18.26l6.1jk;e=2b";
+            assertEquals(full, s.render(184200, t));
+            assertEquals(1538, full.length());
+            assertEquals(83, ((List<?>) WireDecoder.decode(full).get("spans")).size());
+            assertEquals(0, t.cutOff() + t.dropped());
+            String fit = "v1;w=mwevdy2z;x=22.0;T=http-7:cpu-1:io-1;N="
+                + "GET_%2Fsearch:decode:describe:fingerprint:index:rerank:load:match:encode:k:score;S="
+                + "00.0.3y4o/11.3c.6ek/12.6fe.vsg*uxw/13.a.ho4@1~8m*gz4/14.vtk.nj8:9=40/15.nkm.26js"
+                + "/26.1e.1adg@2~1f9.b4*1mc+11.go.4pg.1ly4.0/26.a.5pk@2~4s8^f/27.4ry.794@1~k*77q:a=0.83"
+                + "/27.5sc.3cog@_~pf.1o*3c28+11.1mc.794.1t4g.1928/18.26l6.1jk;e=b";
+            assertEquals(fit, s.on(0, 184200, () -> t.toHeader(415)));
+            assertEquals(352, fit.length());
+            t.release();
         }
     }
 

@@ -91,9 +91,8 @@ class TempoTest {
     }
 
     /**
-     * One line per span: indent, name, start+duration, the flags that are set, for an aggregate its
-     * count and extremes, for a handoff its queue wait, the thread where it differs from the root's, and
-     * the attributes.
+     * One line per span: indent, name, start+duration, the flags that are set, for a handoff its queue
+     * wait, the thread where it differs from the root's, and the attributes.
      */
     static String tree(Trace t) {
         return tree(t::forEachSpan);
@@ -117,13 +116,9 @@ class TempoTest {
             if (s.waiting()) b.append(" waiting");
             if (s.healed()) b.append(" healed");
             if (s.misuse()) b.append(" misuse");
-            if (s.aggregate()) b.append(" agg*").append(s.count()).append(" min=").append(s.minNanos())
-                    .append(" max=").append(s.maxNanos()).append(" maxAt=").append(s.maxAtNanos()).append(" extent=").append(s.extentNanos());
             if (s.handoff()) b.append(" handoff~").append(s.waitNanos());
-            if (s.handoff() && s.aggregate()) b.append('/').append(s.waitMaxNanos());
             if (s.neverStarted()) b.append(" unstarted");
-            if (s.mixedThreads()) b.append(" @_");
-            else if (!s.thread().equals(rootThread[0])) b.append(" @").append(s.thread());
+            if (!s.thread().equals(rootThread[0])) b.append(" @").append(s.thread());
             for (int i = 0; i < s.attributes(); i++) {
                 b.append(' ').append(s.attributeKey(i)).append('=');
                 if (s.attributeIsDouble(i)) b.append(s.doubleAttribute(i));
@@ -566,7 +561,7 @@ class TempoTest {
         Tempo.Lane lane = t.ctx.lanesById()[0];
         assertEquals((long) (n + 1) << 32 | n, lane.committed());
         assertTrue(lane.rows.length > Tempo.Lane.CHUNKS && lane.events.length > Tempo.Lane.CHUNKS);
-        assertEquals(0, t.dropped() + t.folded() + t.misuses());
+        assertEquals(0, t.dropped() + t.cutOff() + t.misuses());
         assertEquals(new Tempo.Total(n, sum, 1000, 7000, 0, 0).toString(), t.total(LOAD).toString());
         assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
         long[] seen = {0, 0, 0}; // spans, of them load, their attributes
@@ -2091,7 +2086,7 @@ class TempoTest {
     @Test
     void renderingWhileNewLanesHandOffNeverThrows() throws Exception {
         int n = 1000;
-        Trace t = Tempo.trace(SEARCH, opts().lanes(n + 2).budget(Integer.MAX_VALUE).cpu(false)); // no handoff folds
+        Trace t = Tempo.trace(SEARCH, opts().lanes(n + 2).budget(Integer.MAX_VALUE).cpu(false)); // no handoff is cut off
         for (int i = 0; i < 8000; i++) t.set(BYTES, i); // a slow first shape widens the window
         AtomicBoolean stop = new AtomicBoolean();
         AtomicReference<Throwable> thrown = new AtomicReference<>();
@@ -2224,7 +2219,7 @@ class TempoTest {
     void tasksPastALanesCapAreLeftOutButNotNeverStarted() throws Exception {
         ExecutorService pool = worker("worker-1");
         try {
-            Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE).cpu(false)); // no handoff folds
+            Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE).cpu(false)); // no handoff is cut off
             int n = Tempo.Lane.MAX_EVENTS / 2 + 1; // a task takes two events (link and queue wait)
             Task[] hs = tasks(n);
             clock.add(3);
@@ -2307,13 +2302,13 @@ class TempoTest {
         }
     }
 
-    /** A trace for the allocation tests: tasks drawn, or folded (budget 0). */
+    /** A trace for the allocation tests: tasks drawn, or cut off (budget 0). */
     private Trace allocTrace(int mode) {
         return Tempo.trace(SEARCH, opts().budget(mode == 1 ? 0 : Integer.MAX_VALUE));
     }
 
     /**
-     * Cost promise 2: a task is the one object its submit allocates, drawn or folded past the budget, and
+     * Cost promise 2: a task is the one object its submit allocates, drawn or cut off past the budget, and
      * its run on the worker (a span inside it included) allocates nothing.
      */
     @Test
@@ -2340,7 +2335,7 @@ class TempoTest {
                     assertTrue(submit > 0 && submit % n == 0 && submit / n <= 48, "mode " + mode + ": task() allocated " + submit + " B for " + n);
                     assertEquals(0, pool.submit(() -> allocatedBy(() -> run(hs))).get(), "mode " + mode + ": bytes the tasks allocated");
                 }
-                assertEquals(mode == 1 ? n + 1 : 0, t.folded());
+                assertEquals(mode == 1 ? 2 * (n + 1) : 0, t.cutOff()); // past the budget each task and its span
                 assertEquals(n + 1, t.total(MATCH).count());
                 assertEquals(n + 1, t.total(LOAD).count());
                 assertEquals(0, t.misuses() + t.dropped());
@@ -2524,7 +2519,7 @@ class TempoTest {
     void totalsAreTheSameWhateverTheTraceDraws() {
         List<String> got = new ArrayList<>();
         for (int mode = 0; mode < 2; mode++) {
-            Trace t = Tempo.trace(SEARCH, opts().budget(mode == 1 ? 0 : 512)); // drawn, folded
+            Trace t = Tempo.trace(SEARCH, opts().budget(mode == 1 ? 0 : 512)); // drawn, cut off
             for (int i = 1; i <= 3; i++) {
                 try (Span s = Tempo.span(MATCH)) {
                     clock.add(i);
@@ -2868,8 +2863,6 @@ class TempoTest {
         assertEquals(0, steadyAllocatedBy(calls));
         t.close();
         assertEquals(0, t.misuses());
-        Tempo.Shape top = t.snapshot().shapes[0];
-        for (int e = 0; e < top.aggs; e++) assertFalse(top.shown(e)); // cut off: no summary row, only entries the totals read
         assertTrue(t.cutOff() >= 32_000 && t.cutOff() % 16_000 == 0, "cut off " + t.cutOff());
         assertEquals(t.cutOff(), t.total(MATCH).count());
         assertEquals(0, t.total(LOAD).count());

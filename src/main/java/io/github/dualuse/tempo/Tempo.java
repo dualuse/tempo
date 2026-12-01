@@ -54,13 +54,13 @@ import java.util.zip.Deflater;
  *
  * <p><b>Budget.</b> Every span and task is timed and counts in the totals of its name ({@link
  * Trace#total}). It is drawn while the trace has budget ({@link Options#budget}), first come, first
- * served; past it, a span is cut off with everything under it: not drawn, but still counted in the
- * totals; a task folds into the summary row of its name under its parent ({@link SpanView#aggregate()}).
+ * served; past it, a span or task is cut off with everything under it: not drawn, but still counted in
+ * the totals, a task with its queue wait.
  *
  * <p><b>Handles.</b> A {@link Span} is a handle that only its lane's owner thread may use. A recorded
  * span has a handle of its own for the whole trace, so {@code set}, {@code fail} and {@code cancel} after
  * close, as in a catch block right after, reach that span until the trace is released; then the thread
- * pools the handle for a span of a later trace. Spans cut off past the budget share one handle per depth.
+ * pools the handle for a span of a later trace. Spans and tasks cut off past the budget share one handle per depth.
  *
  * <p><b>Misuse.</b> Recording never throws into the caller. Misuse (a null name, a call on a closed,
  * foreign or released handle, a span closed out of order, a second begin) is healed and counted; with
@@ -84,7 +84,6 @@ public final class Tempo {
     static final int PHASE = 1, RETRO = 1 << 1, HANDOFF = 1 << 2, WAIT = 1 << 3, FAILED = 1 << 4,
             CANCELLED = 1 << 5, HEALED = 1 << 6, MISUSE = 1 << 7, LABELED = 1 << 8, TASK = 1 << 9,
             UNRUN = 1 << 10; // UNRUN: a task cancelled before it began
-    static final int NEVER = 1 << 11; // in an aggregate's flags only: no handoff of it started
 
     // Event kinds, in the low KIND_BITS of an event's key; the rest is a Name id for attributes.
     static final int KIND_BITS = 4, KIND_MASK = (1 << KIND_BITS) - 1,
@@ -385,10 +384,9 @@ public final class Tempo {
 
         /**
          * Spans and tasks drawn individually per trace, default 512, first come, first served. Past it a
-         * span is cut off with everything under it, counted in the totals only and as dropped ({@code x=});
-         * a task folds into the summary row of its name under its parent ({@link SpanView#aggregate()}) with
-         * its queue wait. Lanes take the budget in blocks of {@code max(1, budget / 64)} and give back what
-         * they did not use when their task ends.
+         * span or task is cut off with everything under it, counted in the totals only (a task with its
+         * queue wait) and as dropped ({@code x=}). Lanes take the budget in blocks of {@code max(1, budget /
+         * 64)} and give back what they did not use when their task ends.
          */
         public Options budget(int spans) {
             return new Options(Math.max(0, spans), headerBytes, lanes, cpu, strict, clock, cpuClock, wallClock,
@@ -397,8 +395,9 @@ public final class Tempo {
 
         /**
          * Thread CPU time, off by default. With {@code true} it is measured for the trace's root and each
-         * block's, for every task begun on another thread (a lane root), and for the spans that ask with
-         * {@link Span#cpu()}; see {@link SpanView#cpuNanos()}. The first read in a JVM sets the clock up (it
+         * drawn nested Trace Block's, for every drawn task begun on another thread (a lane root), and for the
+         * drawn spans that ask with {@link Span#cpu()}; see {@link SpanView#cpuNanos()}. A record cut off past
+         * the budget measures none. The first read in a JVM sets the clock up (it
          * loads the management bean: milliseconds); a trace that measures CPU pays it on the thread that
          * starts it, in the root's time, so no task's queue wait or run time ever includes it.
          */
@@ -455,15 +454,13 @@ public final class Tempo {
     static final class Context {
         private static final AtomicLong IDS = new AtomicLong();
         private static final VarHandle LANES = Handles.field(Context.class, "lanes", Lane.class),
-                DROPPED = Handles.field(Context.class, "dropped", int.class),
-                UNATTRIBUTED = Handles.field(Context.class, "unattributed", int.class);
+                DROPPED = Handles.field(Context.class, "dropped", int.class);
 
         static final Context NONE = new Context();
 
         final long id, epoch, wall; // wall: epoch milliseconds at the start
         final LongSupplier clock, cpuClock;
         final int maxLanes;
-        private volatile int unattributed; // occurrences of blocks kept in an enclosing scope's entry (Lane#aggregate)
         final AtomicInteger misuses = new AtomicInteger();
         /** The trace's own scope, its root {@link Trace}, where every block's chain ({@link Trace#up}) ends. */
         final Trace root;
@@ -539,12 +536,6 @@ public final class Tempo {
             return out;
         }
 
-        /** The lane with id {@code id}, or null. */
-        Lane lane(int id) {
-            for (Lane l = lanes; l != null; l = l.next) if (l.id == id) return l;
-            return null;
-        }
-
         void release() {
             if (released) return;
             released = true;
@@ -557,23 +548,11 @@ public final class Tempo {
             return n;
         }
 
-        int folded() {
-            int n = 0;
-            for (Lane l = lanes; l != null; l = l.next) n += l.folded;
-            return n;
-        }
-
         int cutOff() {
             int n = 0;
             for (Lane l = lanes; l != null; l = l.next) n += l.cutOff;
             return n;
         }
-
-        /** Occurrences in blocks kept in an enclosing scope's aggregate entry, for want of room; see {@link Lane#aggregate}. */
-        int unattributedCount() { return unattributed; }
-
-        /** Counts one such occurrence; any lane, rarely (past a lane's room for blocks). */
-        void unattributed() { UNATTRIBUTED.getAndAdd(this, 1); }
 
         /** {@link Snapshot#total} read in place; a read racing {@link #release()} is thrown away, as a Snapshot's. */
         Total total(int id) {
@@ -604,18 +583,14 @@ public final class Tempo {
                     }
                     Aggs a = (Aggs) Lane.AGGS.getAcquire(l);
                     for (int e = 0, n = a == null ? 0 : a.size(); e < n; e++) {
-                        if (!Aggs.counts(a.keys, a.cells, e, id)) continue;
-                        int b = e * Aggs.CELLS, kind = a.keys[e * Aggs.KEY + Aggs.KIND];
-                        if (kind != Aggs.UNRUN) { // a folded or undrawn task that ran, an add in a nested Trace Block
-                            count += a.cells[b + Aggs.COUNT];
-                            sum += a.cells[b + Aggs.SUM];
-                            min = Math.min(min, a.cells[b + Aggs.MIN]);
-                            max = Math.max(max, a.cells[b + Aggs.MAX_DUR]);
-                        }
-                        if (kind == Aggs.RAN || kind == Aggs.UNRUN) { // folded tasks, run or cancelled, waited
-                            waitSum += a.cells[b + Aggs.WAIT_SUM];
-                            waitMax = Math.max(waitMax, a.cells[b + Aggs.WAIT_MAX]);
-                        }
+                        if (a.names[e] != id) continue; // what is cut off, phases of frames, adds in nested Trace Blocks
+                        int b = e * Aggs.CELLS;
+                        count += a.cells[b + Aggs.COUNT];
+                        sum += a.cells[b + Aggs.SUM];
+                        min = Math.min(min, a.cells[b + Aggs.MIN]);
+                        max = Math.max(max, a.cells[b + Aggs.MAX_DUR]);
+                        waitSum += a.cells[b + Aggs.WAIT_SUM];
+                        waitMax = Math.max(waitMax, a.cells[b + Aggs.WAIT_MAX]);
                     }
                 }
             } catch (RuntimeException e) {
@@ -652,18 +627,14 @@ public final class Tempo {
             Aggs a = (Aggs) Lane.AGGS.getAcquire(l);
             if (a == null) return;
             for (int e = from, n = Math.min(a.size(), to); e < n; e++) {
-                if (!Aggs.counts(a.keys, a.cells, e, id) || !Trace.within(a.scopes[e], block)) continue;
-                int b = e * Aggs.CELLS, kind = a.keys[e * Aggs.KEY + Aggs.KIND];
-                if (kind != Aggs.UNRUN) {
-                    sum[0] += a.cells[b + Aggs.COUNT];
-                    sum[1] += a.cells[b + Aggs.SUM];
-                    sum[2] = Math.min(sum[2], a.cells[b + Aggs.MIN]);
-                    sum[3] = Math.max(sum[3], a.cells[b + Aggs.MAX_DUR]);
-                }
-                if (kind == Aggs.RAN || kind == Aggs.UNRUN) {
-                    sum[4] += a.cells[b + Aggs.WAIT_SUM];
-                    sum[5] = Math.max(sum[5], a.cells[b + Aggs.WAIT_MAX]);
-                }
+                if (a.names[e] != id || !Trace.within(a.scopes[e], block)) continue;
+                int b = e * Aggs.CELLS;
+                sum[0] += a.cells[b + Aggs.COUNT];
+                sum[1] += a.cells[b + Aggs.SUM];
+                sum[2] = Math.min(sum[2], a.cells[b + Aggs.MIN]);
+                sum[3] = Math.max(sum[3], a.cells[b + Aggs.MAX_DUR]);
+                sum[4] += a.cells[b + Aggs.WAIT_SUM];
+                sum[5] = Math.max(sum[5], a.cells[b + Aggs.WAIT_MAX]);
             }
         }
 
@@ -711,9 +682,9 @@ public final class Tempo {
         void lost(Task h, boolean count) {
             if (count) DROPPED.getAndAdd(this, 1);
             if (released) return;
-            h.scope().addTotal(h.name.id, true, h.wait);
-            if (h.undrawn()) return;
+            h.scope.addTotal(h.name.id, true, h.wait);
             int row = h.row();
+            if (row < 0) return; // cut off at the submit: nothing drawn to take out
             synchronized (this) {
                 if (lost == null) lost = new long[8];
                 else if (lostCount == lost.length) lost = Arrays.copyOf(lost, 2 * lostCount);
@@ -722,7 +693,7 @@ public final class Tempo {
             }
         }
 
-        /** Pairs of {@code (laneId << 32 | row, submit)}; a folded task's row is {@code ~entry}. */
+        /** Pairs of {@code (laneId << 32 | row, submit)} of handoff rows whose task has no record. */
         synchronized long[] lost() {
             return lost == null ? new long[0] : Arrays.copyOf(lost, lostCount);
         }
@@ -1099,7 +1070,7 @@ public final class Tempo {
      * reader of a released trace may see the arrays in use by a later lane, and discards what it read.
      */
     static final class Kit {
-        /** Aggregates up to this many entries (152 B each) are pooled with the kit; a larger table goes to the GC. */
+        /** Aggregates up to this many entries (64 B each) are pooled with the kit; a larger table goes to the GC. */
         static final int KEEP_AGGS = 512;
         /** Chunk directories up to this many entries (131,072 rows or events) are pooled with the kit; a larger one goes to the GC. */
         static final int KEEP_CHUNKS = 512;
@@ -1115,8 +1086,6 @@ public final class Tempo {
         Phase[] rowless;
         Trace[] outer;
         int[] outerAt;
-        Lane[] crossLane;
-        int[] crossRow;
         Kit link; // the next kit in its slot's pool
 
         Kit() {
@@ -1225,11 +1194,8 @@ public final class Tempo {
         // state = epoch * EPOCH + kind; the epoch counts the owner's IDLE -> ACTIVE moves, so a reader that
         // finds the same IDLE state before and after its reads knows nothing was written in between.
         static final int IDLE = 0, ACTIVE = 1, RETIRED = 2, KIND = 3, EPOCH = 4, FRAME = -1;
-        // rowAt values without a row: NO_ROW in a cut-off span or nested Trace Block, and in a folded task
-        // begun outside the trace; CROSS in a task whose spans hang from row crossRow[d] of lane crossLane[d], where it was
-        // submitted: an undrawn task begun outside the trace, or an undrawn or folded task begun inline in
-        // another scope than its own.
-        static final int NO_ROW = -1, CROSS = -2;
+        // The rowAt value without a row: a span, nested Trace Block or task cut off, under which all is cut off.
+        static final int NO_ROW = -1;
         static final long OPEN = Long.MIN_VALUE;
 
         private static final VarHandle COMMIT = Handles.field(Lane.class, "commit", long.class),
@@ -1264,28 +1230,21 @@ public final class Tempo {
         Rows[] rows;
         Events[] events;
 
-        // Open stack: rowAt[d] is the open row at depth d < depth (or NO_ROW, CROSS), handles[d] its handle:
-        // a recorded span's own, from the slot's pool (issued, linked by Span.link, until the lane retires),
-        // or a trace's or nested Trace Block's Trace. A span without a row is a frame: its handle is its
-        // depth's in frames (a cut-off nested Trace Block's is its Trace), its row FRAME. A cut-off span or
-        // nested Trace Block (agg -1) has NO_ROW in rowAt, so all that opens under it is cut off too, as under
-        // an undrawn task without a row; a folded or undrawn task's frame holds the row of the nearest
-        // recorded span below, or under a record cut off the row it was submitted from.
+        // Open stack: rowAt[d] is the open row at depth d < depth (or NO_ROW), handles[d] its handle: a
+        // recorded span's own, from the slot's pool (issued, linked by Span.link, until the lane retires), or
+        // a trace's or nested Trace Block's Trace. A span, nested Trace Block or task cut off is a frame: no
+        // row, its handle its depth's in frames (a cut-off nested Trace Block's is its Trace), its row FRAME,
+        // NO_ROW in rowAt, so all that opens under it is cut off too.
         final int[] rowAt;
         final Span[] handles;
         private Span[] frames; // created with the first frame
         private Span issued, issuedTail;
         int depth, rowCount, eventCount, dropped;
-        int credit, folded, cutOff; // budget held by this lane; tasks folded and spans cut off for want of it
+        int credit, cutOff; // budget held by this lane; spans, nested Trace Blocks and handoffs cut off
 
-        // Folded and undrawn tasks and the occurrences only the totals read (Lane#hidden); replaced by a grown
-        // copy via AGGS.setRelease, like labels.
+        // The occurrences only the totals read (Lane#hidden); replaced by a grown copy via AGGS.setRelease,
+        // like labels.
         private Aggs aggs;
-
-        // While rowAt[d] is CROSS: the lane and row that spans opened at d + 1 hang from (linked by XPARENT),
-        // so they count where the task was submitted. From the kit, created with the lane's first.
-        private Lane[] crossLane;
-        private int[] crossRow;
 
         // CPU time at open of the rows at the depths whose bit is set in cpuMask; created on first use.
         long cpuMask;
@@ -1341,8 +1300,6 @@ public final class Tempo {
             rowless = k.rowless;
             outer = k.outer;
             outerAt = k.outerAt;
-            crossLane = k.crossLane;
-            crossRow = k.crossRow;
             scope = ctx.root;
         }
 
@@ -1420,7 +1377,10 @@ public final class Tempo {
             return (s & KIND) == IDLE && STATE.compareAndSet(this, s, s + EPOCH + ACTIVE);
         }
 
-        /** The submit of task {@code t}: a record against the budget, past it a TASKS aggregate's, at a cap undrawn. */
+        /**
+         * The submit of task {@code t}: a record against the budget; past it, or under a record cut off, cut
+         * off and counted so, as at the row cap (a drop), without a record: its task is cut off wherever it runs.
+         */
         void submit(Task t, Name given, String text, int bits) {
             Trace sc = scope;
             Name n = sc.nameOf(given, text);
@@ -1438,23 +1398,9 @@ public final class Tempo {
                     return;
                 }
             } else {
-                boolean cut = p == NO_ROW && underCut(); // cut off with what it is under: undrawn, and counted
-                if (cut) countCut();
-                int e = cut ? -1 : entry(n);
-                if (e >= 0) {
-                    long now = ctx.now();
-                    aggs.submit(e, now);
-                    folded++;
-                    t.init(this, ~e, bits, now, sc);
-                    return;
-                }
+                countCut();
             }
-            Lane at = this;
-            if (p == CROSS) {
-                at = crossLane[depth - 1];
-                p = crossRow[depth - 1];
-            }
-            t.init(at, p < 0 ? NO_ROW : p, bits | Task.UNDRAWN, ctx.now(), sc);
+            t.init(this, NO_ROW, bits, ctx.now(), sc);
         }
 
         /**
@@ -1464,9 +1410,8 @@ public final class Tempo {
          * closed zero-length row. The task's span ({@link #NOOP} if cancelled or retired), or null at a cap.
          */
         Span task(Task h, boolean run, long now) {
-            if (h.undrawn()) return undrawnTask(h, run, now);
             int hr = h.row();
-            if (hr < 0) return foldedTask(h, run, now);
+            if (hr < 0) return cutTask(h, run, now);
             boolean root = depth == 0;
             if (root && !activate()) return NOOP;
             if (h.lane.retired() || h.lane.nameAt(hr) < 0) { // the submitter's lane is retired: the trace was released
@@ -1476,7 +1421,7 @@ public final class Tempo {
             Name n = h.name;
             Span s = NOOP;
             int r = -1, d = depth;
-            Trace sc = h.scope();
+            Trace sc = h.scope;
             if (sc.up != null) ran(sc);
             if (eventCount > MAX_EVENTS - 2) {
                 dropped++;
@@ -1486,7 +1431,7 @@ public final class Tempo {
                 r = s == NOOP ? -1 : s.row;
                 if (r < 0 && scopeAt >= d) leaveScopes(d);
             } else {
-                r = row(n, TASK | CANCELLED | UNRUN, root ? -1 : Math.max(NO_ROW, rowAt[depth - 1]));
+                r = row(n, TASK | CANCELLED | UNRUN, root ? NO_ROW : rowAt[depth - 1]);
             }
             if (r < 0) {
                 if (root) idle();
@@ -1508,99 +1453,27 @@ public final class Tempo {
         }
 
         /**
-         * The task of a folded handoff, whose TASKS entry is {@code ~h.row()} in the submitter's lane: no
-         * row. Begun, a frame whose occurrence ends into this lane's RAN entry of that TASKS entry; cancelled,
-         * a zero-length UNRUN occurrence. Begun inline in another scope, its spans hang from the span it was
-         * submitted from (CROSS). As {@link #task} returns.
+         * The task of a handoff cut off at its submit, counted there: no row. Its queue wait goes to the
+         * totals of its scope at once; begun, it is a frame cut off with all that opens in it, whose duration
+         * goes there as it ends. As {@link #task} returns; null at the depth cap, not counted again.
          */
-        private Span foldedTask(Task h, boolean run, long now) {
-            int d = depth, target = ~h.row();
-            if (d == MAX_DEPTH) {
-                dropped++;
-                return null;
-            }
-            boolean root = d == 0;
-            if (root && !activate()) return NOOP;
-            Aggs t = (Aggs) AGGS.getAcquire(h.lane); // read once: the name and the scope come from one table
-            int id = t == null ? -1 : t.keys[target * Aggs.KEY + Aggs.NAME];
-            Trace sc = id < 0 ? scope : h.lane.scopeIn(t, target);
-            if (id >= 0 && sc.up != null) ran(sc);
-            int e = id < 0 ? -1 : aggregate(target, h.lane.id, -1, id, run ? Aggs.RAN : Aggs.UNRUN, sc);
-            if (e < 0) {
-                if (root) idle();
-                return id < 0 ? NOOP : null; // released, or past the aggregate cap (counted)
-            }
-            long wait = Math.max(0, now - h.submit);
-            if (run && root && sc.measuresCpu()) sampleCpu(0);
-            aggs.submit(e, h.submit);
-            if (!run) {
-                aggs.add(e, h.submit, 0, wait, -1, CANCELLED | UNRUN, true);
-                if (root) idle();
-                return NOOP;
-            }
-            boolean foreign = sc != scope, cut = !root && underCut();
-            if (foreign) enterScope(sc, d);
-            Span s = openFrame(Name.byId(id), e, wait, now, null);
-            s.folded = true;
-            int anchor = t.keys[target * Aggs.KEY + Aggs.ANCHOR];
-            // inline in another scope, or under a record cut off: under its submit
-            if (cut && !foreign && anchor >= 0 && h.lane == this) rowAt[d] = anchor;
-            else if ((foreign || cut) && !root && anchor >= 0) cross(d, h.lane, anchor);
-            if (root) enterRoot();
-            return s;
-        }
-
-        /** An undrawn task: no row, an occurrence only the totals read; its spans hang from its submit row. */
-        private Span undrawnTask(Task h, boolean run, long now) {
+        private Span cutTask(Task h, boolean run, long now) {
             int d = depth;
-            if (d == MAX_DEPTH) {
-                dropped++;
-                return null;
-            }
+            if (d == MAX_DEPTH) return null;
             boolean root = d == 0;
             if (root && !activate()) return NOOP;
-            Trace sc = h.scope();
+            Trace sc = h.scope;
             if (sc.up != null) ran(sc);
-            int e = aggregate(-1, -1, -1, h.name.id, run ? Aggs.RAN : Aggs.UNRUN, sc);
-            if (e < 0) {
-                if (root) idle();
-                return null;
-            }
-            long wait = Math.max(0, now - h.submit);
+            hiddenWait(sc, h.name.id, Math.max(0, now - h.submit));
             if (!run) {
-                aggs.add(e, h.submit, 0, wait, -1, CANCELLED | UNRUN, false);
                 if (root) idle();
                 return NOOP;
             }
-            if (root && sc.measuresCpu()) sampleCpu(0);
-            boolean foreign = sc != scope, cut = !root && underCut();
-            if (foreign) enterScope(sc, d);
-            Span s = openFrame(h.name, e, wait, now, null);
-            s.hidden = true;
-            int r = h.row();
-            if (r >= 0 && (root || foreign || cut)) cross(d, h.lane, r);
-            else if (r < 0) rowAt[d] = NO_ROW; // nothing to hang from, cut off or past a cap: all it opens is cut off
+            if (sc != scope) enterScope(sc, d);
+            Span s = openFrame(h.name, null);
+            s.time = now;
             if (root) enterRoot();
             return s;
-        }
-
-        /** The scope of TASKS entry {@code e} of this lane, from any thread; see {@link #scopeIn}. */
-        Trace taskScope(int e) { return scopeIn((Aggs) AGGS.getAcquire(this), e); }
-
-        /**
-         * The scope of TASKS entry {@code e} in {@code a}, a table of this lane read by any thread. A reader
-         * racing {@link Context#release()} may hold the table after the retired lane gave it to its thread's
-         * next lane, of another trace: a scope of that trace is never handed out, the trace's root instead.
-         */
-        Trace scopeIn(Aggs a, int e) {
-            Trace s = a == null ? null : a.scopes[e];
-            return s != null && s.ctx == ctx ? s : ctx.root;
-        }
-
-        /** The anchor row of TASKS entry {@code e} of this lane, from any thread; -1 for none or once retired. */
-        int taskAnchor(int e) {
-            Aggs a = (Aggs) AGGS.getAcquire(this);
-            return a == null ? -1 : a.keys[e * Aggs.KEY + Aggs.ANCHOR];
         }
 
         /** Opens the trace's root at 0, the {@link Context}'s first clock read; {@code cpu} read right after, or -1. */
@@ -1637,18 +1510,14 @@ public final class Tempo {
             return openSpan(n, Name.overflowed(n, text) ? MISUSE : 0);
         }
 
-        /**
-         * A nested Trace Block, a span on top with {@code t} as handle and scope; at the root of a folded
-         * task under the submitter's span, under a cut-off span cut off.
-         */
+        /** A nested Trace Block, a span on top with {@code t} as handle and scope; under a record cut off, cut off. */
         Span nest(Trace t, Name n, int flags) {
             int d = depth;
             if (d == MAX_DEPTH) {
                 dropped++;
                 return null;
             }
-            long under = -1;
-            if (rowAt[d - 1] == NO_ROW && (d > 1 || (under = submitter()) < 0)) return cut(n, t);
+            if (rowAt[d - 1] == NO_ROW) return cut(n, t);
             enterScope(t, d);
             t.opened(eventCount, aggregates());
             Span h = stack(n, flags, t);
@@ -1656,25 +1525,10 @@ public final class Tempo {
                 leaveScopes(d);
                 return null;
             }
-            if (under >= 0) append(h.row, XPARENT, under);
             if (t.measuresCpu()) sampleCpu(d);
             start(h);
             return h;
         }
-
-        /** The span the folded task at this lane's root was submitted from, {@code laneId << 32 | row}; -1 if none. */
-        private long submitter() {
-            Span h = handles[0];
-            if (!foldedRoot(h)) return -1;
-            Aggs a = aggs;
-            int k = h.agg * Aggs.KEY, from = a.keys[k + Aggs.LANE];
-            Lane sub = from < 0 ? null : ctx.lane(from);
-            int anchor = sub == null ? -1 : sub.taskAnchor(a.keys[k + Aggs.ANCHOR]);
-            return anchor < 0 ? -1 : (long) from << 32 | anchor;
-        }
-
-        /** Whether {@code h}, the handle at the root of this lane, is a folded task that ran: a frame in a RAN entry. */
-        private boolean foldedRoot(Span h) { return h.row == FRAME && h.agg >= 0 && aggs.keys[h.agg * Aggs.KEY + Aggs.KIND] == Aggs.RAN; }
 
         /** Closes everything above depth {@code d}, healed, so a span can open on top of {@code d}: misuse. */
         void healAbove(int d) {
@@ -1688,7 +1542,7 @@ public final class Tempo {
             if (healed) scope.misuse("span opened under a span that is not the innermost");
         }
 
-        /** A child span; under a cut-off span, or in a folded task, which has no row to hang it from, cut off. */
+        /** A child span; under a record cut off, which has no row to hang it from, cut off. */
         Span push(Name n, int flags) {
             if (rowAt[depth - 1] == NO_ROW) return cut(n, null);
             Span h = stack(n, flags);
@@ -1723,7 +1577,7 @@ public final class Tempo {
             }
             countCut();
             if (t != null) enterScope(t, d);
-            Span h = openFrame(n, -1, 0, 0, t);
+            Span h = openFrame(n, t);
             h.time = ctx.now(); // read last: the bookkeeping is not timed
             return h;
         }
@@ -1734,25 +1588,10 @@ public final class Tempo {
             for (Trace s = scope; s.up != null; s = s.up) s.cut();
         }
 
-        /**
-         * Whether what opens now on top of the stack is under a record cut off: a frame without a row below
-         * it is a span or nested Trace Block cut off, or a task without a row to hang its spans from, not the
-         * root of a folded task.
-         */
-        private boolean underCut() {
-            for (int a = depth - 1; a >= 0 && rowAt[a] == NO_ROW; a--) if (handles[a].agg < 0 || handles[a].hidden) return true;
-            return false;
-        }
-
-        /**
-         * Pushes frame {@code n} of aggregate {@code agg} (-1: a cut-off span or nested Trace Block, whose
-         * handle is {@code t} or, for null, the depth's), started at {@code now} after {@code wait}.
-         */
-        private Span openFrame(Name n, int agg, long wait, long now, Trace t) {
+        /** Pushes frame {@code n}, a record cut off whose handle is {@code t} or, for null, the depth's; the caller sets its start. */
+        private Span openFrame(Name n, Trace t) {
             int d = depth;
-            // NO_ROW: a cut-off span or a folded task's root, no row below
-            int p = rowAt[d] = d == 0 || agg < 0 ? NO_ROW : rowAt[d - 1];
-            if (p == CROSS) cross(d, crossLane[d - 1], crossRow[d - 1]);
+            rowAt[d] = NO_ROW;
             depth = d + 1;
             timed &= ~(1L << d);
             Span h = t != null ? t : frameHandle(d);
@@ -1760,65 +1599,31 @@ public final class Tempo {
             h.scope = scope;
             h.row = FRAME;
             h.frame = n;
-            h.agg = agg;
-            h.folded = h.hidden = false;
-            h.flags = 0;
-            h.wait = wait;
-            h.time = now;
+            h.wait = 0;
             return h;
         }
 
-        /** Spans opened above depth {@code d} hang from row {@code r} of lane {@code l}, linked; see {@link #CROSS}. */
-        private void cross(int d, Lane l, int r) {
-            if (crossLane == null) {
-                crossLane = new Lane[MAX_DEPTH];
-                crossRow = new int[MAX_DEPTH];
-            }
-            rowAt[d] = CROSS;
-            crossLane[d] = l;
-            crossRow[d] = r;
-        }
-
-        /** The TASKS entry for {@code n}: under the nearest recorded span and the enclosing folded task, if any. */
-        private int entry(Name n) {
-            int d = depth, a = d - 1;
-            while (a >= 0 && handles[a].row == FRAME) a--;
-            int p = d - 1;
-            while (p > a && handles[p].hidden) p--;
-            return aggregate(rowAt[d - 1], 0, p == a ? -1 : handles[p].frame.id, n.id, Aggs.TASKS);
-        }
-
-        /** {@link #aggregate(int, int, int, int, int, Trace)} in the lane's scope. */
-        private int aggregate(int anchor, int lane, int parent, int name, int kind) {
-            return aggregate(anchor, lane, parent, name, kind, scope);
-        }
-
         /**
-         * The entry of an aggregate key in scope {@code sc}, created if new. A block's entries take at most
-         * {@link Aggs#SCOPED} of the table; past that its occurrence goes to the entry of the key in the
-         * nearest enclosing scope that has one, ultimately the trace's own (unattributed). -1 past {@link
-         * Aggs#MAX} entries (a drop).
+         * A timed occurrence of name {@code id} for the totals only (a span, nested Trace Block or task cut
+         * off, a phase of a frame, {@link Span#add}): to the entry of scope {@code sc}, which only this lane
+         * writes and which costs nothing once it exists; where the scope has no room for one ({@link
+         * Aggs#SCOPED}, {@link Aggs#MAX}), to the lane-less totals of {@code sc} and every scope enclosing it.
          */
-        private int aggregate(int anchor, int lane, int parent, int name, int kind, Trace sc) {
-            Aggs a = aggs();
-            int e = a.find(anchor, lane, parent, name, kind, sc);
-            if (e >= 0) return e;
-            if (a.size() < (sc.up == null ? Aggs.MAX : Aggs.SCOPED)) return create(anchor, lane, parent, name, kind, sc);
-            for (Trace s = sc.up; s != null; s = s.up) {
-                if ((e = a.find(anchor, lane, parent, name, kind, s)) < 0 && s.up == null && a.size() < Aggs.MAX) {
-                    e = create(anchor, lane, parent, name, kind, s);
-                }
-                if (e >= 0) {
-                    ctx.unattributed();
-                    return e;
-                }
-            }
-            dropped++;
-            return -1;
+        void hidden(Trace sc, int id, long nanos) {
+            int e = entry(sc, id);
+            if (e >= 0) aggs.add(e, nanos);
+            else sc.addTotal(id, false, nanos);
         }
 
-        /** The lane's aggregates, from the kit or new with the first entry. */
-        private Aggs aggs() {
+        /** The queue wait of a task of name {@code id} cut off, begun or cancelled: as {@link #hidden}. */
+        void hiddenWait(Trace sc, int id, long wait) {
+            int e = entry(sc, id);
+            if (e >= 0) aggs.wait(e, wait);
+            else sc.addTotal(id, true, wait);
+        }
+
+        /** The entry of name {@code id} in scope {@code sc}, created if new; -1 without room. */
+        private int entry(Trace sc, int id) {
             Aggs a = aggs;
             if (a == null) {
                 a = kit.aggs;
@@ -1827,28 +1632,10 @@ public final class Tempo {
                 kit.aggs = null;
                 AGGS.setRelease(this, a);
             }
-            return a;
-        }
-
-        /**
-         * A timed occurrence of name {@code id} for the totals only (a span or nested Trace Block cut off, a
-         * phase of a frame, {@link Span#add}): to the HIDDEN entry of scope {@code sc}, which only this lane
-         * writes and which costs nothing once it exists; where the scope has no room for one ({@link
-         * Aggs#SCOPED}, {@link Aggs#MAX}), to the lane-less totals of {@code sc} and every scope enclosing it.
-         */
-        void hidden(Trace sc, int id, long nanos) {
-            Aggs a = aggs();
-            int e = a.find(-1, 0, -1, id, Aggs.HIDDEN, sc);
-            if (e < 0 && a.size() < (sc.up == null ? Aggs.MAX : Aggs.SCOPED)) e = create(-1, 0, -1, id, Aggs.HIDDEN, sc);
-            if (e >= 0) aggs.add(e, 0, nanos, 0, -1, 0, false);
-            else sc.addTotal(id, false, nanos);
-        }
-
-        /** A new entry, the table grown first if it is full. */
-        private int create(int anchor, int lane, int parent, int name, int kind, Trace sc) {
-            Aggs a = aggs;
+            int e = a.find(id, sc);
+            if (e >= 0 || a.size() >= (sc.up == null ? Aggs.MAX : Aggs.SCOPED)) return e;
             if (a.full()) AGGS.setRelease(this, a = a.grow());
-            return a.create(anchor, lane, parent, name, kind, sc);
+            return a.create(id, sc);
         }
 
         int aggregates() {
@@ -1905,10 +1692,8 @@ public final class Tempo {
                 dropped++;
                 return NOOP;
             }
-            int p = d == 0 ? NO_ROW : rowAt[d - 1];
-            int r = row(n, flags, Math.max(NO_ROW, p));
+            int r = row(n, flags, d == 0 ? NO_ROW : rowAt[d - 1]);
             if (r < 0) return NOOP;
-            if (p == CROSS) append(r, XPARENT, (long) crossLane[d - 1].id << 32 | crossRow[d - 1]); // under where its task was submitted
             DUR.setOpaque(rows[r >>> CHUNK_BITS].dur, r & MASK, OPEN);
             rowAt[d] = r;
             depth = d + 1;
@@ -1931,7 +1716,7 @@ public final class Tempo {
             return h;
         }
 
-        /** The handle the frames at depth {@code d} share: cut-off spans, folded and undrawn tasks; in strict mode one of its own. */
+        /** The handle the frames at depth {@code d} share: spans and tasks cut off; in strict mode one of its own. */
         private Span frameHandle(int d) {
             if (scope.strict) return new Span(this, ctx, d);
             Span[] f = frames;
@@ -2004,11 +1789,10 @@ public final class Tempo {
         private boolean end(int k, long now, boolean heal) {
             Span h = handles[k];
             if ((timed >>> k & 1) != 0 && phaseAt[k << 1 | ROW] != NO_PHASE) endPhase(k, now, 0);
-            if (h.row == FRAME) {
-                long start = h.time, dur = Math.max(0, now - start), cpu = cpuSince(k);
-                if (h.agg >= 0) aggs.add(h.agg, start - h.wait, dur, h.wait, cpu, h.flags, h.folded);
-                else hidden(h.scope, h.frame.id, dur); // cut off: the totals only
-                h.wait = dur; // the queue wait is spent: from now on the duration
+            if (h.row == FRAME) { // cut off: the totals only
+                long dur = Math.max(0, now - h.time);
+                hidden(h.scope, h.frame.id, dur);
+                h.wait = dur; // from now on the duration
                 return heal;
             }
             int r = h.row;
@@ -2325,7 +2109,6 @@ public final class Tempo {
             }
             Aggs a = aggs;
             aggs = null;
-            if (crossLane != null) Arrays.fill(crossLane, null);
             labels = null;
             if (slot == null) return;
             Kit k = kit;
@@ -2338,9 +2121,7 @@ public final class Tempo {
             k.phaseAt = phaseAt;
             k.outer = outer;
             k.outerAt = outerAt;
-            k.crossLane = crossLane;
-            k.crossRow = crossRow;
-            if (a != null && a.keys.length <= Kit.KEEP_AGGS * Aggs.KEY) {
+            if (a != null && a.names.length <= Kit.KEEP_AGGS) {
                 Arrays.fill(a.scopes, null); // a pooled table reaches no trace
                 k.aggs = a;
             }
@@ -2437,48 +2218,30 @@ public final class Tempo {
     }
 
     /**
-     * The aggregates of one lane, keyed by (anchor row, lane, parent, name, kind) where the parent is -1 for
-     * the anchor itself or the name of an enclosing folded task, and the lane 0 but for RAN and UNRUN.
-     * {@code HIDDEN} holds what only the totals read ({@link Lane#hidden}): spans and nested Trace Blocks
-     * cut off, phases of frames and adds in nested Trace Blocks (anchor -1, parent -1). A handoff past the
-     * budget is a {@code TASKS} entry where it was submitted, which counts the submits; its tasks are
-     * occurrences in the lane that runs ({@code RAN}) or cancels ({@code UNRUN}) them, in an entry keyed by
-     * the {@code TASKS} entry instead: ANCHOR is its index, LANE its lane. So every entry has one writer, the
-     * owner, and a render merges the occurrences into their {@code TASKS} entry. The owner appends entries
-     * and updates them in place; a reader takes the size with acquire and reads the entries below it, exact
-     * once the lane is idle and best effort while it records. Each entry also belongs to a scope ({@link
-     * Lane#scope}): entries of one key in two scopes stay apart, so a nested Trace Block's totals read its own.
+     * The occurrences of one lane that only the totals read ({@link Lane#hidden}): spans, nested Trace
+     * Blocks and tasks cut off, phases of frames and adds in nested Trace Blocks, keyed by name and scope
+     * ({@link Lane#scope}), so a nested Trace Block's totals read its own. Every entry has one writer, the
+     * owner, which appends entries and updates them in place; a reader takes the size with acquire and reads
+     * the entries below it, exact once the lane is idle and best effort while it records.
      */
     static final class Aggs {
         // MAX entries in all; the entries of blocks (scopes other than the trace's root) take at most SCOPED,
-        // so the trace's own entries, where a block's occurrences go past it, always have room.
-        static final int MAX = 4096, SCOPED = MAX / 4 * 3, KEY = 5, ANCHOR = 0, LANE = 1, PARENT = 2, NAME = 3, KIND = 4;
-        static final int TASKS = 1, RAN = 2, UNRUN = 3, HIDDEN = 4;
-        // Over the ended occurrences; a handoff's starts at its submit and ends at submit + wait + duration.
-        static final int CELLS = 15, COUNT = 0, SUM = 1, MIN = 2, MAX_DUR = 3, FIRST = 4, LAST = 5, MAX_AT = 6, CPU = 7,
-                FOLDED = 8,     // occurrences folded for want of budget; the rest were in a folded task
-                WAIT_SUM = 9, WAIT_MAX = 10,
-                FLAGS = 11,     // the flags every occurrence has
-                SUBMITS = 12, SUBMIT_SUM = 13, SUBMIT_FIRST = 14; // handoffs submitted (TASKS), begun (RAN) or cancelled (UNRUN)
+        // so the trace's own entries always have room.
+        static final int MAX = 4096, SCOPED = MAX / 4 * 3;
+        static final int CELLS = 6, COUNT = 0, SUM = 1, MIN = 2, MAX_DUR = 3, WAIT_SUM = 4, WAIT_MAX = 5;
         private static final VarHandle SIZE = Handles.field(Aggs.class, "size", int.class);
 
-        final int[] keys;
+        final int[] names;
         final long[] cells;
         final Trace[] scopes;      // the scope of each entry
         private final int[] index; // entry + 1 by key hash, 0 free; owner only, at most half full
         @SuppressWarnings("unused") private int size; // via SIZE
 
         Aggs(int capacity) {
-            keys = new int[capacity * KEY];
+            names = new int[capacity];
             cells = new long[capacity * CELLS];
             scopes = new Trace[capacity];
             index = new int[capacity * 2];
-        }
-
-        /** Whether entry {@code e} counts towards the totals of {@code id}: an ended occurrence of it, not TASKS. */
-        static boolean counts(int[] keys, long[] cells, int e, int id) {
-            int k = e * KEY;
-            return keys[k + NAME] == id && cells[e * CELLS + COUNT] != 0 && keys[k + KIND] != TASKS;
         }
 
         /** Entries published so far; any thread. */
@@ -2490,47 +2253,39 @@ public final class Tempo {
             Arrays.fill(index, 0);
         }
 
-        boolean full() { return size == keys.length / KEY; }
+        boolean full() { return size == names.length; }
 
-        int find(int anchor, int lane, int parent, int name, int kind, Trace scope) {
+        int find(int name, Trace scope) {
             int mask = index.length - 1;
-            for (int i = hash(anchor, lane, parent, name, kind, scope) & mask; ; i = (i + 1) & mask) {
-                int e = index[i] - 1, k = e * KEY;
+            for (int i = hash(name, scope) & mask; ; i = (i + 1) & mask) {
+                int e = index[i] - 1;
                 if (e < 0) return -1;
-                if (keys[k] == anchor && keys[k + LANE] == lane && keys[k + PARENT] == parent && keys[k + NAME] == name
-                        && keys[k + KIND] == kind && scopes[e] == scope) return e;
+                if (names[e] == name && scopes[e] == scope) return e;
             }
         }
 
-        int create(int anchor, int lane, int parent, int name, int kind, Trace scope) {
-            int e = size, k = e * KEY;
-            keys[k] = anchor;
-            keys[k + LANE] = lane;
-            keys[k + PARENT] = parent;
-            keys[k + NAME] = name;
-            keys[k + KIND] = kind;
+        int create(int name, Trace scope) {
+            int e = size;
+            names[e] = name;
             scopes[e] = scope;
             int b = e * CELLS;
             Arrays.fill(cells, b, b + CELLS, 0L);
-            cells[b + MIN] = cells[b + FIRST] = cells[b + SUBMIT_FIRST] = Long.MAX_VALUE;
-            cells[b + MAX_DUR] = cells[b + LAST] = Long.MIN_VALUE;
-            cells[b + CPU] = -1;
+            cells[b + MIN] = Long.MAX_VALUE;
             index(e);
             SIZE.setRelease(this, e + 1);
             return e;
         }
 
         private void index(int e) {
-            int k = e * KEY, mask = index.length - 1;
-            int i = hash(keys[k], keys[k + LANE], keys[k + PARENT], keys[k + NAME], keys[k + KIND], scopes[e]) & mask;
+            int mask = index.length - 1, i = hash(names[e], scopes[e]) & mask;
             while (index[i] != 0) i = (i + 1) & mask;
             index[i] = e + 1;
         }
 
         /** A copy with twice the room; the owner publishes it in place of this one. */
         Aggs grow() {
-            Aggs a = new Aggs(2 * keys.length / KEY);
-            System.arraycopy(keys, 0, a.keys, 0, keys.length);
+            Aggs a = new Aggs(2 * names.length);
+            System.arraycopy(names, 0, a.names, 0, names.length);
             System.arraycopy(cells, 0, a.cells, 0, cells.length);
             System.arraycopy(scopes, 0, a.scopes, 0, scopes.length);
             for (int e = 0; e < size; e++) a.index(e);
@@ -2538,57 +2293,27 @@ public final class Tempo {
             return a;
         }
 
-        /** One occurrence: from {@code start} (a handoff's submit), it waited {@code wait} and ran {@code dur}. */
-        void add(int e, long start, long dur, long wait, long cpu, int flags, boolean folded) {
+        /** One occurrence of entry {@code e} that lasted {@code dur}. */
+        void add(int e, long dur) {
             long[] c = cells;
             int b = e * CELLS;
-            c[b + FLAGS] = c[b + COUNT] == 0 ? flags : c[b + FLAGS] & flags;
             c[b + SUM] += dur;
             if (dur < c[b + MIN]) c[b + MIN] = dur;
-            if (dur > c[b + MAX_DUR]) {
-                c[b + MAX_DUR] = dur;
-                c[b + MAX_AT] = start;
-            }
-            if (start < c[b + FIRST]) c[b + FIRST] = start;
-            if (start + wait + dur > c[b + LAST]) c[b + LAST] = start + wait + dur;
-            if (cpu >= 0) c[b + CPU] = c[b + CPU] < 0 ? cpu : c[b + CPU] + cpu;
-            if (folded) c[b + FOLDED]++;
-            c[b + WAIT_SUM] += wait;
-            if (wait > c[b + WAIT_MAX]) c[b + WAIT_MAX] = wait;
+            if (dur > c[b + MAX_DUR]) c[b + MAX_DUR] = dur;
             c[b + COUNT]++;
         }
 
-        /** A handoff submitted (TASKS), begun (RAN) or cancelled (UNRUN) at {@code submit}. */
-        void submit(int e, long submit) {
+        /** The queue wait of a task of entry {@code e}, begun or cancelled. */
+        void wait(int e, long wait) {
             long[] c = cells;
             int b = e * CELLS;
-            c[b + SUBMITS]++;
-            c[b + SUBMIT_SUM] += submit;
-            if (submit < c[b + SUBMIT_FIRST]) c[b + SUBMIT_FIRST] = submit;
+            c[b + WAIT_SUM] += wait;
+            if (wait > c[b + WAIT_MAX]) c[b + WAIT_MAX] = wait;
         }
 
-        /** Adds the occurrences of the entry at {@code a} in {@code q} to the one at {@code b} in {@code c}. */
-        static void combine(long[] c, int b, long[] q, int a) {
-            if (q[a + COUNT] == 0) return;
-            c[b + FLAGS] = c[b + COUNT] == 0 ? q[a + FLAGS] : c[b + FLAGS] & q[a + FLAGS];
-            c[b + COUNT] += q[a + COUNT];
-            c[b + SUM] += q[a + SUM];
-            c[b + MIN] = Math.min(c[b + MIN], q[a + MIN]);
-            if (q[a + MAX_DUR] > c[b + MAX_DUR] || q[a + MAX_DUR] == c[b + MAX_DUR] && q[a + MAX_AT] < c[b + MAX_AT]) {
-                c[b + MAX_DUR] = q[a + MAX_DUR];
-                c[b + MAX_AT] = q[a + MAX_AT];
-            }
-            c[b + FIRST] = Math.min(c[b + FIRST], q[a + FIRST]);
-            c[b + LAST] = Math.max(c[b + LAST], q[a + LAST]);
-            if (q[a + CPU] >= 0) c[b + CPU] = c[b + CPU] < 0 ? q[a + CPU] : c[b + CPU] + q[a + CPU];
-            c[b + FOLDED] += q[a + FOLDED];
-            c[b + WAIT_SUM] += q[a + WAIT_SUM];
-            c[b + WAIT_MAX] = Math.max(c[b + WAIT_MAX], q[a + WAIT_MAX]);
-        }
-
-        /** The hash of a key with its scope, so the entries of one name in many blocks do not share a probe chain. */
-        private static int hash(int anchor, int lane, int parent, int name, int kind, Trace scope) {
-            int h = ((((anchor * 31 + lane) * 31 + parent) * 31 + name) * 31 + kind) * 31 + scopeKey(scope);
+        /** The hash of a name with its scope, so the entries of one name in many blocks do not share a probe chain. */
+        private static int hash(int name, Trace scope) {
+            int h = name * 31 + scopeKey(scope);
             h *= 0x9E3779B9;
             return h ^ (h >>> 16);
         }
@@ -2597,25 +2322,24 @@ public final class Tempo {
         static int scopeKey(Trace s) { return s.row; }
 
         /** Tests: the index slots a find of the key probes, the one that answers included. */
-        int probes(int anchor, int lane, int parent, int name, int kind, Trace scope) {
+        int probes(int name, Trace scope) {
             int mask = index.length - 1, n = 1;
-            for (int i = hash(anchor, lane, parent, name, kind, scope) & mask; ; i = (i + 1) & mask, n++) {
-                int e = index[i] - 1, k = e * KEY;
-                if (e < 0 || keys[k] == anchor && keys[k + LANE] == lane && keys[k + PARENT] == parent
-                        && keys[k + NAME] == name && keys[k + KIND] == kind && scopes[e] == scope) return n;
+            for (int i = hash(name, scope) & mask; ; i = (i + 1) & mask, n++) {
+                int e = index[i] - 1;
+                if (e < 0 || names[e] == name && scopes[e] == scope) return n;
             }
         }
     }
 
     /**
-     * A copy of one lane's committed rows, events and aggregates, taken by a {@link Snapshot}. The lane's
-     * state is read before and after the copy: the owner writes only while ACTIVE and moves to a new
-     * epoch whenever it leaves IDLE, so a lane found in the same IDLE state both times was copied
+     * A copy of one lane's committed rows, events and totals-only entries, taken by a {@link Snapshot}.
+     * The lane's state is read before and after the copy: the owner writes only while ACTIVE and moves to
+     * a new epoch whenever it leaves IDLE, so a lane found in the same IDLE state both times was copied
      * complete, final durations and flags included. Otherwise the copy is best effort and its spans are
      * marked {@link SpanView#live}.
      */
     static final class Shape {
-        final int lane, rows, aggs;
+        final int lane, rows, sums;
         final String thread;
         boolean live;
         final long[] start, dur;
@@ -2626,23 +2350,20 @@ public final class Tempo {
         String[] label;             // phase labels by row; null in a lane without
         long[] link, wait;          // XPARENT and QWAIT by row; null in a lane without tasks
         long[] cpu;                 // CPU by row, -1 where not measured; null in a lane without
-        static final int NONE = -1, MIXED = -2;
-        final int[] aggKey;         // Aggs.KEY ints per aggregate entry of the lane
-        final long[] aggCell;       // Aggs.CELLS longs per entry; a TASKS entry's with its occurrences merged
-        int[] aggThread;            // by TASKS entry: the lane that ran its occurrences, NONE or MIXED; null if none ran
+        final int[] sumName;        // by entry of the lane's Aggs, for the totals only: its name
+        final long[] sumCell;       // Aggs.CELLS longs per entry
+        boolean[] sumIn;            // of a block's snapshot: the entries in the block's scope or one nested in it
         int[] bodyLane, bodyRow;    // by handoff row: the task row linked to it, or -1
         boolean[] hidden;           // not in its parent's child list: a task drawn at its handoff, or a lost handoff
-        boolean[] aggIn;            // of a block's snapshot: the aggregate entries in the block's scope or one nested in it
-        // Child lists over the nodes: rows, a virtual parent of the lane roots, aggregates. Entries are nodes
-        // of any lane, numbered across the snapshot from each lane's base (Snapshot#nodeOf), -1 for none: a
-        // span in an undrawn task begun on another thread is a child of the span the task was submitted from.
+        // Child lists over the nodes: the rows and a virtual parent of the lane roots. Entries are nodes of
+        // any lane, numbered across the snapshot from each lane's base (Snapshot#laneOf), -1 for none.
         int base;
         int[] first, next;
 
         /** Null for a lane that is retired or whose trace is released. */
         static Shape of(Lane l) { return of(l, l.state(), null); }
 
-        /** {@link #of(Lane)} for the snapshot of self-contained block {@code block}, null for a whole trace. */
+        /** {@link #of(Lane)} for the snapshot of nested Trace Block {@code block}, null for a whole trace. */
         static Shape of(Lane l, Trace block) { return of(l, l.state(), block); }
 
         /** The copy given the state read before it; separate so a test can write in between. */
@@ -2718,76 +2439,21 @@ public final class Tempo {
             }
 
             Aggs a = (Aggs) Lane.AGGS.getAcquire(l);
-            aggs = a == null ? 0 : a.size(); // all of them, so a RAN or UNRUN entry finds its TASKS entry by index
-            aggKey = new int[aggs * Aggs.KEY];
-            aggCell = new long[aggs * Aggs.CELLS];
-            if (aggs > 0) {
-                System.arraycopy(a.keys, 0, aggKey, 0, aggKey.length);
-                System.arraycopy(a.cells, 0, aggCell, 0, aggCell.length);
+            sums = a == null ? 0 : a.size();
+            sumName = new int[sums];
+            sumCell = new long[sums * Aggs.CELLS];
+            if (sums > 0) {
+                System.arraycopy(a.names, 0, sumName, 0, sums);
+                System.arraycopy(a.cells, 0, sumCell, 0, sumCell.length);
                 if (block != null) {
-                    aggIn = new boolean[aggs];
-                    for (int e = 0; e < aggs; e++) aggIn[e] = Trace.within(a.scopes[e], block);
+                    sumIn = new boolean[sums];
+                    for (int e = 0; e < sums; e++) sumIn[e] = Trace.within(a.scopes[e], block);
                 }
             }
         }
 
-        /** Whether aggregate {@code e} is a node: a TASKS entry with an occurrence, anchored in the copy. */
-        boolean shown(int e) {
-            int k = e * Aggs.KEY;
-            return aggKey[k + Aggs.KIND] == Aggs.TASKS && aggCell[e * Aggs.CELLS + Aggs.COUNT] > 0 && aggKey[k] < rows;
-        }
-
-        /** The lane that ran the occurrences of TASKS entry {@code e}: NONE or MIXED if not one. */
-        int threadOf(int e) { return aggThread == null ? NONE : aggThread[e]; }
-
-        /** Takes a handoff submitted at {@code submit} whose task has no record out of TASKS entry {@code t}. */
-        void unsubmit(int t, long submit) {
-            aggCell[t * Aggs.CELLS + Aggs.SUBMITS]--;
-            aggCell[t * Aggs.CELLS + Aggs.SUBMIT_SUM] -= submit;
-        }
-
-        /** Adds the occurrences of RAN or UNRUN entry {@code e} of {@code from} to TASKS entry {@code t} of this. */
-        void merge(int t, Shape from, int e) {
-            int b = t * Aggs.CELLS, a = e * Aggs.CELLS;
-            long[] c = aggCell, q = from.aggCell;
-            c[b + Aggs.SUBMITS] -= q[a + Aggs.SUBMITS]; // what is left never started
-            c[b + Aggs.SUBMIT_SUM] -= q[a + Aggs.SUBMIT_SUM];
-            if (q[a + Aggs.COUNT] == 0) return; // begun, still open
-            Aggs.combine(c, b, q, a);
-            if (from.aggKey[e * Aggs.KEY + Aggs.KIND] != Aggs.RAN) return;
-            if (aggThread == null) Arrays.fill(aggThread = new int[aggs], NONE);
-            aggThread[t] = aggThread[t] == NONE || aggThread[t] == from.lane ? from.lane : MIXED;
-        }
-
-        /** Adds the handoffs of each TASKS entry that never started: no duration, waiting until {@code now}. */
-        void settle(long now) {
-            for (int t = 0; t < aggs; t++) {
-                int b = t * Aggs.CELLS;
-                long[] c = aggCell;
-                long n = c[b + Aggs.SUBMITS];
-                if (aggKey[t * Aggs.KEY + Aggs.KIND] != Aggs.TASKS || n <= 0) continue;
-                long first = c[b + Aggs.SUBMIT_FIRST];
-                long waits = n * now - c[b + Aggs.SUBMIT_SUM];
-                c[b + Aggs.FLAGS] = c[b + Aggs.COUNT] == 0 ? UNRUN | NEVER : c[b + Aggs.FLAGS] & (UNRUN | NEVER);
-                c[b + Aggs.COUNT] += n;
-                c[b + Aggs.FOLDED] += n;
-                c[b + Aggs.MIN] = 0;
-                if (c[b + Aggs.MAX_DUR] < 0) {
-                    c[b + Aggs.MAX_DUR] = 0;
-                    c[b + Aggs.MAX_AT] = first;
-                }
-                c[b + Aggs.FIRST] = Math.min(c[b + Aggs.FIRST], first);
-                c[b + Aggs.LAST] = Math.max(c[b + Aggs.LAST], now);
-                c[b + Aggs.WAIT_SUM] += waits;
-                c[b + Aggs.WAIT_MAX] = Math.max(c[b + Aggs.WAIT_MAX], Math.min(now - first, waits));
-            }
-        }
-
-        /** Start of a row (of an inline handoff, its task's), or the first start of an aggregate node. */
-        long startOf(int x) {
-            if (x >= rows) return aggCell[(x - rows - 1) * Aggs.CELLS + Aggs.FIRST];
-            return start[inline(x) ? x + 1 : x];
-        }
+        /** Start of a row; of an inline handoff, its task's. */
+        long startOf(int r) { return start[inline(r) ? r + 1 : r]; }
 
         /** Whether handoff row {@code r} ran inline: its task began as the next row, under the handoff's parent. */
         boolean inline(int r) {
@@ -2811,7 +2477,7 @@ public final class Tempo {
 
         boolean begun(int r) { return r < rows && bodyLane != null && bodyLane[r] >= 0; }
 
-        int nodes() { return rows + 1 + aggs; }
+        int nodes() { return rows + 1; }
 
         /** The child lists of this lane's own nodes in start order, numbered from {@code base}. */
         void tree() {
@@ -2836,60 +2502,9 @@ public final class Tempo {
                 if (b < 0) last[p] = r;
                 else prev[b] = r;
             }
-            attachAggregates();
             for (int x = 0; x < nodes; x++) {
                 if (first[x] >= 0) first[x] += base;
                 if (next[x] >= 0) next[x] += base;
-            }
-        }
-
-        /**
-         * Puts each shown aggregate into the child list of its parent: its anchor row, or, nested in another
-         * folded span, the first shown aggregate of that name under the same anchor; without an anchor it is a
-         * top-level node of the lane.
-         */
-        private void attachAggregates() {
-            boolean nested = false;
-            for (int e = 0; e < aggs && !nested; e++) nested = aggKey[e * Aggs.KEY + Aggs.PARENT] >= 0;
-            int mask = Integer.highestOneBit(Math.max(1, aggs)) * 4 - 1; // at most half full
-            long[] key = nested ? new long[mask + 1] : null;
-            int[] firstOf = nested ? new int[mask + 1] : null; // entry + 1, 0 free
-            for (int e = 0; e < aggs; e++) {
-                if (!shown(e)) continue;
-                int k = e * Aggs.KEY, anchor = aggKey[k], outer = aggKey[k + Aggs.PARENT], p = anchor < 0 ? rows : anchor;
-                if (outer >= 0) {
-                    long want = (long) anchor << 32 | outer & 0xFFFF_FFFFL;
-                    for (int i = slot(want, mask); firstOf[i] != 0; i = (i + 1) & mask) {
-                        if (key[i] == want) {
-                            p = rows + firstOf[i];
-                            break;
-                        }
-                    }
-                }
-                attach(rows + 1 + e, p);
-                if (key == null) continue;
-                long own = (long) anchor << 32 | aggKey[k + Aggs.NAME] & 0xFFFF_FFFFL;
-                int i = slot(own, mask);
-                while (firstOf[i] != 0 && key[i] != own) i = (i + 1) & mask;
-                if (firstOf[i] == 0) {
-                    key[i] = own;
-                    firstOf[i] = e + 1;
-                }
-            }
-        }
-
-        private static int slot(long key, int mask) { return Long.hashCode(key * 0x9E37_79B9_7F4A_7C15L) & mask; }
-
-        private void attach(int x, int p) {
-            long s = startOf(x);
-            int a = -1;
-            for (int c = first[p]; c >= 0 && startOf(c) <= s; c = next[c]) a = c;
-            if (a < 0) {
-                next[x] = first[p];
-                first[p] = x;
-            } else {
-                next[x] = next[a];
-                next[a] = x;
             }
         }
     }
@@ -2911,7 +2526,7 @@ public final class Tempo {
         private final long now;
         final long wall;
         final int headerBytes;
-        private final int dropped, folded;
+        private final int dropped;
         // The record rendered as the root: lane 0, row 0 for a trace; a nested trace's row, whose subtree
         // alone is rendered, its start (base) the zero point of every time and its thread the first.
         final int rootLane, rootRow;
@@ -2924,7 +2539,7 @@ public final class Tempo {
             shapes = new Shape[0];
             totals = null;
             now = wall = base = cutNanos = 0;
-            dropped = folded = headerBytes = rootLane = rootRow = 0;
+            dropped = headerBytes = rootLane = rootRow = 0;
             subtree = false;
         }
 
@@ -2967,17 +2582,12 @@ public final class Tempo {
             cutNanos = subtree && row < 0 ? block.elapsedNanos() : 0;
             // what a lane drops is not known by subtree; what is cut off is, counted per nested Trace Block
             dropped = subtree ? block.cutOff() : ctx.dropped() + ctx.cutOff();
-            int lostFolded = 0;
             long[] lost = ctx.lost();
             for (int i = 0; i < lost.length; i += 2) {
                 Shape s = shape(lost[i]);
                 int r = (int) lost[i];
-                if (r < 0) lostFolded++; // counted as dropped, not folded
-                if (s == null) continue;
-                if (r >= 0 && r < s.rows) s.hide(r);
-                else if (r < 0 && ~r < s.aggs) s.unsubmit(~r, lost[i + 1]);
+                if (s != null && r >= 0 && r < s.rows) s.hide(r);
             }
-            folded = subtree ? 0 : ctx.folded() - lostFolded; // a subtree counts the folded it shows
             // A task whose handoff row is not visible (a live render racing the submit) is left out.
             for (Shape s : shapes) {
                 if (s == null || s.link == null) continue;
@@ -2990,16 +2600,6 @@ public final class Tempo {
                     if (t != null && h < t.rows && (t.flags[h] & HANDOFF) != 0) t.link(h, s.lane, r);
                 }
             }
-            // The tasks of folded handoffs, kept where they ran or were cancelled, join their TASKS entry.
-            for (Shape s : shapes) {
-                for (int e = 0; s != null && e < s.aggs; e++) {
-                    int k = e * Aggs.KEY, target = s.aggKey[k];
-                    int kind = s.aggKey[k + Aggs.KIND];
-                    if (kind != Aggs.RAN && kind != Aggs.UNRUN || s.aggKey[k + Aggs.LANE] < 0) continue; // undrawn: totals only
-                    Shape t = shape((long) s.aggKey[k + Aggs.LANE] << 32);
-                    if (t != null && target < t.aggs && t.aggKey[target * Aggs.KEY + Aggs.KIND] == Aggs.TASKS) t.merge(target, s, e);
-                }
-            }
             bases = new int[shapes.length];
             for (int i = 0, n = 0; i < shapes.length; i++) {
                 Shape s = shapes[i];
@@ -3007,20 +2607,7 @@ public final class Tempo {
                 if (s == null) continue;
                 s.base = n;
                 n += s.nodes();
-                s.settle(now);
                 s.tree();
-            }
-            // A span opened in an undrawn task on another thread, or a block opened in a folded task (Lane#nest),
-            // joins the children of the span the task was submitted from; left out while that span is not visible.
-            for (Shape s : shapes) {
-                if (s == null || s.link == null) continue;
-                for (int r = 0; r < s.rows; r++) {
-                    long x = s.link[r];
-                    if (x < 0) continue; // a task's run linked to its handoff row joins it there, not here
-                    Shape t = shape(x);
-                    int p = (int) x;
-                    if (t != null && p < t.rows && (t.flags[p] & (HANDOFF | PHASE)) == 0) adopt(t, p, s.base + r);
-                }
             }
         }
 
@@ -3040,22 +2627,6 @@ public final class Tempo {
             return rowIn = Context.subtree(rootLane, rootRow, rows, parent, link);
         }
 
-        /** Puts node {@code x} into the child list of row {@code p} of {@code t}, in start order. */
-        private void adopt(Shape t, int p, int x) {
-            long s = startOf(x);
-            int a = -1;
-            for (int c = t.first[p]; c >= 0 && startOf(c) <= s; c = nextOf(c)) a = c;
-            Shape sx = shapeOf(x);
-            if (a < 0) {
-                sx.next[x - sx.base] = t.first[p];
-                t.first[p] = x;
-            } else {
-                Shape sa = shapeOf(a);
-                sx.next[x - sx.base] = sa.next[a - sa.base];
-                sa.next[a - sa.base] = x;
-            }
-        }
-
         /** The lane of node {@code x}: the last with a base at or below it (lanes not read have no nodes). */
         private int laneOf(int x) {
             int lo = 0, hi = bases.length - 1;
@@ -3067,15 +2638,8 @@ public final class Tempo {
             return lo;
         }
 
-        private Shape shapeOf(int x) { return shapes[laneOf(x)]; }
-
-        private long startOf(int x) {
-            Shape s = shapeOf(x);
-            return s.startOf(x - s.base);
-        }
-
         private int nextOf(int x) {
-            Shape s = shapeOf(x);
+            Shape s = shapes[laneOf(x)];
             return s.next[x - s.base];
         }
 
@@ -3086,16 +2650,14 @@ public final class Tempo {
         }
 
         /**
-         * Visits every span in pre-order with a reused, read-only view. The root is the top level, then the
-         * summary rows of a lane that have no recorded span to hang from (folded in a folded task). Spans
-         * open when the snapshot was taken end at that instant; a handoff is one span on the thread that ran
-         * its task. Summary rows ({@link SpanView#aggregate()}) come among their parent's children in start
-         * order; those of folded handoffs gather the tasks from every thread.
+         * Visits every recorded span in pre-order with a reused, read-only view, the root first, children in
+         * start order. Spans open when the snapshot was taken end at that instant; a handoff is one span on
+         * the thread that ran its task.
          */
         public void forEachSpan(SpanVisitor visitor) {
             SpanView v = new SpanView();
-            int limit = 0; // a record per node at most, whatever the links say
-            for (Shape s : shapes) if (s != null) limit += s.rows + s.aggs;
+            int limit = 0; // a record per row at most, whatever the links say
+            for (Shape s : shapes) if (s != null) limit += s.rows;
             int[] lane = new int[16], row = new int[16], id = new int[16]; // the path to the current record
             int n = 0;
             for (Shape top : shapes) {
@@ -3141,38 +2703,8 @@ public final class Tempo {
             v.id = id;
             v.parent = parent;
             v.depth = depth;
-            v.label = null;
-            v.attrFrom = v.attrTo = v.subFrom = v.subTo = 0;
-            v.shape = v.subShape = s;
-            v.live = s.live;
-            v.inline = v.mixed = false;
-            v.row = r > s.rows ? -1 : r;
-            if (r > s.rows) {
-                int e = r - s.rows - 1, k = e * Aggs.KEY, b = e * Aggs.CELLS, t = s.threadOf(e), f;
-                long[] c = s.aggCell;
-                v.name = Name.byId(s.aggKey[k + Aggs.NAME]);
-                v.start = c[b + Aggs.FIRST];
-                v.duration = c[b + Aggs.SUM];
-                v.cpu = c[b + Aggs.CPU];
-                v.open = false;
-                v.handoff = true;
-                v.flags = (f = (int) c[b + Aggs.FLAGS]) & ~NEVER;
-                v.begun = (f & NEVER) == 0;
-                if (t >= 0) v.shape = shapes[t];
-                v.mixed = t == Shape.MIXED;
-                v.wait = c[b + Aggs.WAIT_SUM];
-                v.waitMax = c[b + Aggs.WAIT_MAX];
-                v.aggregate = true;
-                v.count = c[b + Aggs.COUNT];
-                v.folded = c[b + Aggs.FOLDED];
-                v.min = c[b + Aggs.MIN];
-                v.max = c[b + Aggs.MAX_DUR];
-                v.extent = c[b + Aggs.LAST] - v.start;
-                v.maxAt = c[b + Aggs.MAX_AT] - v.start;
-                v.start -= base;
-                visitor.visit(v);
-                return;
-            }
+            v.subShape = s;
+            v.row = r;
             int flags = s.flags[r];
             boolean handoff = (flags & HANDOFF) != 0, begun = handoff && s.begun(r);
             Shape b = begun ? shapes[s.bodyLane[r]] : s;
@@ -3188,18 +2720,13 @@ public final class Tempo {
             v.handoff = handoff;
             v.begun = begun;
             v.inline = begun && s.inline(r);
-            v.wait = v.waitMax = begun ? (b.wait == null ? 0 : b.wait[br]) : handoff ? Math.max(0, now - v.start) : 0;
+            v.wait = begun ? (b.wait == null ? 0 : b.wait[br]) : handoff ? Math.max(0, now - v.start) : 0;
             v.cpu = b.cpu == null || handoff && !begun ? -1 : b.cpu[br];
             v.label = b.label == null ? null : b.label[br];
             v.attrFrom = b.from[br];
             v.attrTo = b.from[br + 1];
             v.subFrom = begun ? s.from[r] : 0;
             v.subTo = begun ? s.from[r + 1] : 0;
-            v.aggregate = false;
-            v.count = 1;
-            v.folded = 0;
-            v.min = v.max = v.extent = v.duration;
-            v.maxAt = 0;
             v.start -= base;
             visitor.visit(v);
         }
@@ -3229,19 +2756,16 @@ public final class Tempo {
                     min = Math.min(min, d);
                     max = Math.max(max, d);
                 }
-                for (int e = 0; e < s.aggs; e++) { // as Trace.total: never-started tasks have no wait yet
-                    if (!Aggs.counts(s.aggKey, s.aggCell, e, id) || subtree && (s.aggIn == null || !s.aggIn[e])) continue;
-                    int b = e * Aggs.CELLS, kind = s.aggKey[e * Aggs.KEY + Aggs.KIND];
-                    if (kind != Aggs.UNRUN) {
-                        count += s.aggCell[b + Aggs.COUNT];
-                        sum += s.aggCell[b + Aggs.SUM];
-                        min = Math.min(min, s.aggCell[b + Aggs.MIN]);
-                        max = Math.max(max, s.aggCell[b + Aggs.MAX_DUR]);
-                    }
-                    if (kind == Aggs.RAN || kind == Aggs.UNRUN) {
-                        waitSum += s.aggCell[b + Aggs.WAIT_SUM];
-                        waitMax = Math.max(waitMax, s.aggCell[b + Aggs.WAIT_MAX]);
-                    }
+                for (int e = 0; e < s.sums; e++) { // as Trace.total: what only the totals read
+                    if (s.sumName[e] != id || subtree && (s.sumIn == null || !s.sumIn[e])) continue;
+                    int b = e * Aggs.CELLS;
+                    long[] c = s.sumCell;
+                    count += c[b + Aggs.COUNT];
+                    sum += c[b + Aggs.SUM];
+                    min = Math.min(min, c[b + Aggs.MIN]);
+                    max = Math.max(max, c[b + Aggs.MAX_DUR]);
+                    waitSum += c[b + Aggs.WAIT_SUM];
+                    waitMax = Math.max(waitMax, c[b + Aggs.WAIT_MAX]);
                 }
             }
             return Totals.merge(totals, id, count, sum, min, max, waitSum, waitMax);
@@ -3305,9 +2829,6 @@ public final class Tempo {
 
         /** Whether this is the snapshot of a nested Trace Block cut off: no row, only its wall time and totals. */
         boolean cut() { return subtree && rootRow < 0; }
-
-        /** Tasks folded into aggregates for want of budget, open ones included. */
-        int folded() { return folded; }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -3422,10 +2943,9 @@ public final class Tempo {
     /**
      * Writes a {@link Snapshot} as a {@code Tempo-Timing} v1 value in the canonical form of FORMAT.md §7, in
      * two walks: the first numbers the threads and names, the second writes the records. Records deeper
-     * than {@link #MAX_DEPTH}, aggregates nested in aggregates (the wire has no children under one) and
-     * the lane-level nodes besides the root are left out with their subtrees and counted as dropped. Every
-     * occurrence in an aggregate on the wire counts as folded (FORMAT.md §4), as do folded tasks still
-     * open; spans cut off count as dropped. A value over its limit goes down the {@link Ladder}.
+     * than {@link #MAX_DEPTH} and the lane-level nodes besides the root are left out with their subtrees
+     * and counted as dropped, as is what was cut off. A value over its limit goes down the {@link Ladder},
+     * whose aggregates are the only ones on the wire.
      */
     static final class Header implements SpanVisitor {
         static final int MAX_DEPTH = 35, MIN_BYTES = 256;
@@ -3441,14 +2961,12 @@ public final class Tempo {
         private int names, nKeys;
         private final long[] cur = new long[MAX_DEPTH + 2];
         private final int[] threadAt = new int[MAX_DEPTH + 1];
-        private final boolean[] aggregateAt = new boolean[MAX_DEPTH + 1];
         private boolean second; // the second walk, which writes the records to out
         private StringBuilder out;
-        private int records, skip, aggregates;
-        private long rootDur, left, nonFinite; // left: spans left out, aggregates by count
-        private long aggregated, foldedSeen; // occurrences in the aggregates written; folded ones in all aggregates
-        private long folded, dropped; // x=
-        private long unwritten; // what the fallback stands for: every span but the root, as folded and dropped
+        private int records, skip;
+        private long rootDur, left, nonFinite; // left: spans left out
+        private long dropped; // x=0.dropped
+        private long unwritten; // what the fallback stands for: every span but the root, as dropped
 
         private Header(Snapshot snap) {
             this.snap = snap;
@@ -3500,19 +3018,18 @@ public final class Tempo {
             return b.append(";e=1").toString();
         }
 
-        /** More than the largest name id the snapshot uses: span names, attribute keys, aggregates. */
+        /** More than the largest name id the snapshot uses: span names and attribute keys. */
         private static int nameBound(Snapshot s) {
             int max = -1;
             for (Shape p : s.shapes) {
                 if (p == null) continue;
                 for (int r = 0; r < p.rows; r++) max = Math.max(max, p.name[r]);
                 for (int k : p.attrKey) max = Math.max(max, k >>> KIND_BITS);
-                for (int e = 0; e < p.aggs; e++) max = Math.max(max, p.aggKey[e * Aggs.KEY + Aggs.NAME]);
             }
             return max + 1;
         }
 
-        /** The first walk: numbers threads and names, counts what is folded and dropped; false without a root. */
+        /** The first walk: numbers threads and names, counts what is dropped; false without a root. */
         private boolean prepare() {
             snap.forEachSpan(this);
             if (records == 0) return false;
@@ -3523,11 +3040,8 @@ public final class Tempo {
             if (laneIndex[root] != 0) laneIndex[laneOrder[n] = root] = ++n;
             for (int l = 0; l < laneIndex.length; l++) if (l != root && laneIndex[l] != 0) laneIndex[laneOrder[n] = l] = ++n;
             laneOrder = Arrays.copyOf(laneOrder, n);
-            // aggregates left out count as dropped only; tasks folded for want of budget that are still
-            // open are in no aggregate yet and count as folded; spans cut off count as dropped (snap.dropped)
-            dropped = snap.dropped() + left + nonFinite;
-            folded = aggregated + Math.max(0, snap.folded() - foldedSeen);
-            unwritten = folded + dropped + records - 1 - aggregates;
+            dropped = snap.dropped() + left + nonFinite; // what is cut off counts as dropped (snap.dropped)
+            unwritten = dropped + records - 1;
             second = true;
             records = 0;
             skip = -1;
@@ -3540,7 +3054,7 @@ public final class Tempo {
             b.setLength(0);
             b.append("v1");
             if (snap.wall > 0) b36(b.append(";w="), snap.wall);
-            lost(b, folded, dropped);
+            lost(b, 0, dropped);
             boolean live = false;
             for (int i = 0; i < laneOrder.length; i++) {
                 if (!snap.shapes[laneOrder[i]].live) continue;
@@ -3561,33 +3075,21 @@ public final class Tempo {
         @Override
         public void visit(SpanView v) {
             int d = v.depth;
-            if (skip >= 0 && d > skip || d > MAX_DEPTH || d == 0 && records > 0 || d > 0 && aggregateAt[d - 1]) {
+            if (skip >= 0 && d > skip || d > MAX_DEPTH || d == 0 && records > 0) {
                 if (skip < 0 || d <= skip) skip = d; // left out with its subtree
-                if (!second) {
-                    left += v.count;
-                    foldedSeen += v.folded;
-                }
+                if (!second) left++;
                 return;
             }
             skip = -1;
-            aggregateAt[d] = v.aggregate;
-            if (!second) {
-                foldedSeen += v.folded;
-                if (v.aggregate) {
-                    aggregated += v.count;
-                    aggregates++;
-                }
-                count(v);
-            } else {
-                record(out, v);
-            }
+            if (!second) count(v);
+            else record(out, v);
             records++;
         }
 
         /** First walk: numbers the record's thread, name and attribute keys. */
         private void count(SpanView v) {
             if (records == 0) rootDur = v.duration;
-            if (!unrun(v) && !v.mixed) laneIndex[v.shape.lane] = 1;
+            if (!unrun(v)) laneIndex[v.shape.lane] = 1;
             if (nameIndex[v.name.id] <= 0) number(v.name.id);
             for (int i = 0, n = v.attributes(); i < n; i++) {
                 if (!first(v, i)) continue;
@@ -3608,17 +3110,15 @@ public final class Tempo {
             nameIndex[id] = names;
         }
 
-        /** Second walk: {@code depth nameIdx.startDelta.dur [@thread] [~wait] [*cpu] [+agg] [^flags] [:key=value]}. */
+        /** Second walk: {@code depth nameIdx.startDelta.dur [@thread] [~wait] [*cpu] [^flags] [:key=value]}. */
         private void record(StringBuilder b, SpanView v) {
             int d = v.depth;
             if (records > 0) b.append('/');
             long previous = cur[d], start = start(v);
             b36(b36(b36(b.append(DIGITS[d]), nameIndex[v.name.id] - 1).append('.'), start - previous).append('.'), us(v.duration));
             int thread = thread(v);
-            if (v.mixed) b.append("@_");
-            else if (d > 0 && thread != threadAt[d - 1]) b36(b.append('@'), thread);
-            tail(b, waits(v), v.aggregate, us(v.wait), us(v.waitMax), v.cpu >= 0 ? us(v.cpu) : -1,
-                    v.count, us(v.min), us(v.max), us(v.extent), us(v.maxAt), flags(v));
+            if (d > 0 && thread != threadAt[d - 1]) b36(b.append('@'), thread);
+            tail(b, v.handoff && !v.inline, false, us(v.wait), 0, v.cpu >= 0 ? us(v.cpu) : -1, 0, 0, 0, 0, 0, flags(v));
             for (int i = 0, n = v.attributes(); i < n; i++) {
                 if (!first(v, i)) continue;
                 int j = last(v, i);
@@ -3662,16 +3162,13 @@ public final class Tempo {
             return start;
         }
 
-        /** The record's wire thread index; a mixed-thread aggregate's is its parent's, as the wire omits it. */
+        /** The record's wire thread index; an unrun task's is its parent's, as the wire omits it. */
         private int thread(SpanView v) {
             int d = v.depth;
-            int thread = d == 0 ? 0 : unrun(v) || v.mixed ? threadAt[d - 1] : laneIndex[v.shape.lane] - 1;
+            int thread = d == 0 ? 0 : unrun(v) ? threadAt[d - 1] : laneIndex[v.shape.lane] - 1;
             threadAt[d] = thread;
             return thread;
         }
-
-        /** Whether the record carries a queue wait: a handoff not run inline, or an aggregate of handoffs. */
-        private static boolean waits(SpanView v) { return v.aggregate ? v.handoff : v.handoff && !v.inline; }
 
         /** The record's flags, by bit in {@link #FLAG_TEXT}'s order {@code fconwmp}. */
         private static int flags(SpanView v) {
@@ -3694,7 +3191,7 @@ public final class Tempo {
             }
         }
 
-        /** A task cancelled before it began or never started, or their aggregate: on its parent's thread (§6.5). */
+        /** A task cancelled before it began: on its parent's thread (§6.5). */
         private static boolean unrun(SpanView v) { return (v.flags & UNRUN) != 0; }
 
         /** Whether attribute {@code i} is the first of its key, which is written at its place with the last value. */
@@ -4402,12 +3899,10 @@ public final class Tempo {
 
         /**
          * Count, sum, mean and extremes of every timed occurrence of {@code name} that ended (spans and
-         * tasks, drawn or folded, phases and {@link Span#add}), and the queue waits of its tasks, begun or
+         * tasks, drawn or cut off, phases and {@link Span#add}), and the queue waits of its tasks, begun or
          * cancelled: the same whatever the trace drew. Exact once the contributing threads are done, best
-         * effort while they run. Reads the lanes in place, in time linear in the trace's rows, events and
-         * aggregates; a block's read is as large as the block. Blocks fill at most three quarters of a lane's
-         * 4,096 aggregate entries; past that a block's folded tasks count in the enclosing scope's totals, so
-         * the block's undercount while the trace's stay exact.
+         * effort while they run. Reads the lanes in place, in time linear in the trace's rows and events; a
+         * nested Trace Block's read is as large as the nested Trace Block.
          */
         public Total total(Name name) {
             if (name == null || lane == null) return Total.EMPTY;
@@ -4522,16 +4017,10 @@ public final class Tempo {
         int dropped() { return ctx.dropped(); }
 
         /**
-         * Spans, nested Trace Blocks and handoffs cut off so far, open ones included: past the budget, under
-         * one cut off, or in a folded task; of a nested Trace Block, those in it.
+         * Spans, nested Trace Blocks and handoffs cut off so far, open ones included: past the budget or under
+         * one cut off; of a nested Trace Block, those in it.
          */
         int cutOff() { return up != null ? cuts : ctx.cutOff(); }
-
-        /** Tasks folded into aggregates for want of budget so far, open ones included. */
-        int folded() { return ctx.folded(); }
-
-        /** Occurrences in blocks that went to an enclosing scope's totals for want of room ({@link Aggs#SCOPED}). */
-        int unattributed() { return ctx.unattributedCount(); }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -4601,14 +4090,11 @@ public final class Tempo {
         int depth;
         @SuppressWarnings("unused") private long stamp; // via STAMP
         Span link; // the next handle in its lane's issued list, or in its slot's pool
-        int row;    // Lane.FRAME for a span without a row (cut off, or a folded or undrawn task), which has the next seven
+        int row;    // Lane.FRAME for a span or task cut off, a frame, which has the next three
         Name frame;
-        int agg;    // its entry in the lane's aggregates; -1 cut off
-        boolean folded; // a task folded for want of budget
-        boolean hidden; // an undrawn task: only the totals read its entry
-        int flags;  // flags set while open, kept where every occurrence of the aggregate has them
-        long wait;  // the queue wait of a folded task while open; the duration once ended
+        long wait;  // 0 while open; the duration once ended
         long time;  // the start
+        int flags;  // of a Trace only, see Trace#ran
 
         Span(Lane lane, Context ctx, int depth) {
             this.lane = lane;
@@ -4629,7 +4115,6 @@ public final class Tempo {
             misuses = c.misuses;
             scope = l.scope;
             depth = d;
-            folded = hidden = false;
             STAMP.setRelease(this, c.id);
         }
 
@@ -4751,7 +4236,7 @@ public final class Tempo {
 
         /** Measures the thread's CPU time until the span closes, if the trace measures CPU ({@link Options#cpu}). */
         public Span cpu() {
-            if (live() && scope.measuresCpu() && (row != Lane.FRAME || agg >= 0)) lane.sampleCpu(depth); // a cut-off span draws none
+            if (live() && scope.measuresCpu() && row != Lane.FRAME) lane.sampleCpu(depth); // a span cut off draws none
             return this;
         }
 
@@ -4822,13 +4307,7 @@ public final class Tempo {
         public Span waiting() { return flag(WAIT); }
 
         private Span flag(int bits) {
-            if (!owned()) return this;
-            Lane l = lane;
-            if (row != Lane.FRAME) {
-                if (!l.flag(row, bits)) misuse(STALE);
-            } else if (agg >= 0 && depth < l.depth && l.handles[depth] == this) {
-                flags |= bits; // an open task frame: its aggregate shows what all occurrences had
-            }
+            if (owned() && row != Lane.FRAME && !lane.flag(row, bits)) misuse(STALE);
             return this;
         }
 
@@ -4919,7 +4398,7 @@ public final class Tempo {
         Thread owner;
         AtomicInteger misuses = Context.NONE.misuses;
         Span span; // the span this phase sections
-        int row = Lane.FRAME; // FRAME: no row, a phase of a frame (a span cut off, a folded or undrawn task) or past the row cap
+        int row = Lane.FRAME; // FRAME: no row, a phase of a frame (a span or task cut off) or past the row cap
         @SuppressWarnings("unused") private long stamp; // via STAMP
         Phase link; // the next handle in its lane's issued list, or in its slot's pool
 
@@ -5086,13 +4565,12 @@ public final class Tempo {
     /** Read-only view of one recorded span, reused across {@link SpanVisitor#visit} calls. */
     public static final class SpanView {
         Shape shape, subShape; // the span's lane; for a begun handoff the submitter's, whose attributes come first
-        int row; // its row in subShape (for a handoff, the handoff row); -1 for an aggregate
+        int row; // its row in subShape (for a handoff, the handoff row)
         int id, parent, depth, flags, attrFrom, attrTo, subFrom, subTo;
         Name name;
         String label;
-        long start, duration, wait, waitMax, cpu, count, min, max, extent, maxAt;
-        long folded; // of count, the occurrences folded for want of budget
-        boolean open, live, handoff, begun, aggregate, mixed;
+        long start, duration, wait, cpu;
+        boolean open, live, handoff, begun;
         // A handoff run inline (caller-runs): begun on the submitting thread under the handoff's parent before
         // that thread recorded anything else; never a task cancelled or rejected before it began.
         boolean inline;
@@ -5112,44 +4590,21 @@ public final class Tempo {
         /** Nanoseconds from the trace start; for a {@link #handoff()} the submit time. */
         public long startNanos() { return start; }
 
-        /** Duration, of an open span up to the walk's {@code now}; of a handoff its run; of an aggregate the sum. */
+        /** Duration, of an open span up to the walk's {@code now}; of a handoff its run. */
         public long durationNanos() { return duration; }
-
-        /**
-         * A summary row: the tasks of one name under one parent past the budget, from whichever threads
-         * ran them, a {@link #handoff()} with queue waits. Its start is the first occurrence's, its flags those every occurrence has; it has no
-         * attributes.
-         */
-        public boolean aggregate() { return aggregate; }
-
-        /** Occurrences of an {@link #aggregate()}; 1 for a span. */
-        public long count() { return count; }
-
-        public long minNanos() { return min; }
-
-        public long maxNanos() { return max; }
-
-        /** Wall time from the first occurrence's start to the last one's end; a span's duration. */
-        public long extentNanos() { return extent; }
-
-        /** Start of the slowest occurrence, from {@link #startNanos()}; 0 for a span. */
-        public long maxAtNanos() { return maxAt; }
 
         /** A {@link Task} drawn at its submit, {@link #startNanos()}: it waited, then ran on {@link #thread()}. */
         public boolean handoff() { return handoff; }
 
-        /** A handoff whose task has not begun (yet): no thread ran it, nor cancelled it; for an aggregate, none. */
+        /** A handoff whose task has not begun (yet): no thread ran it, nor cancelled it. */
         public boolean neverStarted() { return handoff && !begun; }
 
-        /** Queue wait of a handoff, submit to begin or cancel, counting on if it never started; an aggregate's sum. */
+        /** Queue wait of a handoff, submit to begin or cancel, counting on if it never started. */
         public long waitNanos() { return wait; }
-
-        /** The longest queue wait of an aggregate of handoffs; for a handoff its wait. */
-        public long waitMaxNanos() { return waitMax; }
 
         public boolean open() { return open; }
 
-        /** CPU time of the thread while the span ran, -1 if not measured ({@link Options#cpu}); an aggregate's sum. */
+        /** CPU time of the thread while the span ran, -1 if not measured ({@link Options#cpu}). */
         public long cpuNanos() { return cpu; }
 
         /** The span's lane was recording when the walk reached it, so its rows are best effort. */
@@ -5174,11 +4629,8 @@ public final class Tempo {
         /** The label of a phase ({@link Phase#label}), or {@code null}. */
         public String label() { return label; }
 
-        /** The thread that ran the span (a handoff never started: the submitter's); null if {@link #mixedThreads()}. */
-        public String thread() { return mixed ? null : shape.thread; }
-
-        /** An aggregate whose occurrences ran on more than one thread. */
-        public boolean mixedThreads() { return mixed; }
+        /** The thread that ran the span (a handoff never started: the submitter's). */
+        public String thread() { return shape.thread; }
 
         /** Attributes; a handoff has those set at submit ({@link Task#set}) first, then its task's. */
         public int attributes() { return (subTo - subFrom) + (attrTo - attrFrom); }
@@ -5221,7 +4673,8 @@ public final class Tempo {
      * innermost open span of the thread that made it, and its queue wait runs from then until it begins.
      * A task runs at most once and is never reused, so a straggler cannot record into another request.
      * Like a span, it is counted in the totals of its name, with its queue wait, and drawn against the
-     * budget: a record at its submit, with its run on the thread that ran it.
+     * budget: a record at its submit, with its run on the thread that ran it; past the budget, or under a
+     * record cut off, it is cut off with all that opens in it, wherever it runs.
      *
      * <p>Begin and {@link #cancel()} race for the task, and exactly one of them wins, inside a trace or
      * not: {@code cancel()} returns {@code true} when the body will not run. So an early exit stops what
@@ -5233,13 +4686,12 @@ public final class Tempo {
      *
      * A task made by {@link Tempo#task} has no body: a hand-written worker begins it with {@link #tryBegin()}.
      * {@link #set} and {@link #fail()} apply to its record at the submit, on the submitting thread, unless
-     * the task folded.
+     * the task was cut off.
      */
     public static class Task extends Timing {
         // state: row << ROW | flag bits | NEW, BEGUN or ENDED (cancelled or rejected), with the state of the
-        // Future of a TaskFuture in FUTURE. row: the task's record at the submit in lane; folded, ~ its TASKS
-        // entry; UNDRAWN, the row in lane that spans inside it hang from, or -1.
-        static final int NEW = 0, BEGUN = 1, ENDED = 2, STATES = 3, UNDRAWN = 1 << 2,
+        // Future of a TaskFuture in FUTURE. row: the task's record at the submit in lane; -1 cut off.
+        static final int NEW = 0, BEGUN = 1, ENDED = 2, STATES = 3,
                 FUTURE = 3, FUTURE_MASK = 7 << FUTURE, WAITERS = 1 << 6, QUIET = 1 << 7, ROW = 8;
         private static final VarHandle STATE = Handles.field(Task.class, "state", int.class);
 
@@ -5248,8 +4700,8 @@ public final class Tempo {
         Name name;
         long submit;
         volatile int state;
-        // The scope it was submitted in, the Trace of the innermost self-contained block or the trace's own
-        // root, which it carries to the lane where it runs; a folded task takes its TASKS entry's (scope()).
+        // The scope it was submitted in, the Trace of the innermost nested Trace Block or the trace's own
+        // root, which it carries to the lane where it runs.
         Trace scope;
         long wait;  // the queue wait, once it began or was cancelled; best effort off that thread
 
@@ -5274,25 +4726,14 @@ public final class Tempo {
             STATE.set(this, row << ROW | bits);
         }
 
-        /** The scope the task was submitted in, in a trace; of a folded one, its TASKS entry's. */
-        Trace scope() {
-            int s = state;
-            return (s & UNDRAWN) != 0 || s >> ROW >= 0 ? scope : lane.taskScope(~(s >> ROW));
-        }
-
         int row() { return state >> ROW; }
-
-        boolean undrawn() { return (state & UNDRAWN) != 0; }
 
         boolean hasBody() { return false; }
 
         /** Neither begun nor cancelled (nor rejected) yet; any thread. */
         boolean waiting() { return (state & STATES) == NEW; }
 
-        private void misuse(String what) {
-            Lane l = lane;
-            if (l != null) scope().misuse(what);
-        }
+        private void misuse(String what) { if (lane != null) scope.misuse(what); }
 
         /**
          * Begins the task on the calling thread and returns its span, which the caller closes; {@code null}
@@ -5369,7 +4810,7 @@ public final class Tempo {
             wait = Math.max(0, now - submit);
             Lane l = laneHere(ctx);
             Span s = l == null ? null : l.task(this, run, now);
-            if (s == null) ctx.lost(this, l == null);
+            if (s == null) ctx.lost(this, l == null && row() >= 0); // a task cut off was counted at its submit
             return s == null ? NOOP : s;
         }
 
@@ -5386,23 +4827,17 @@ public final class Tempo {
         public Task set(Name key, long value) { return event(key, ATTR_LONG, value); }
 
         /** Like {@link #set(Name, long)}, the key looked up as for {@link Tempo#span(String)}. */
-        public Task set(String key, long value) {
-            Lane l = lane;
-            return l == null ? this : set(scope().nameOf(key), value);
-        }
+        public Task set(String key, long value) { return lane == null ? this : set(scope.nameOf(key), value); }
 
         public Task set(Name key, double value) { return event(key, ATTR_DOUBLE, Double.doubleToRawLongBits(value)); }
 
         /** Like {@link #set(Name, double)}, the key looked up as for {@link Tempo#span(String)}. */
-        public Task set(String key, double value) {
-            Lane l = lane;
-            return l == null ? this : set(scope().nameOf(key), value);
-        }
+        public Task set(String key, double value) { return lane == null ? this : set(scope.nameOf(key), value); }
 
         private Task event(Name key, int kind, long value) {
             Lane l = lane;
             int s = state;
-            if (atRecord(l, s) && !l.event(s >> ROW, scope().attrKey(key) << KIND_BITS | kind, value)) misuse(Span.STALE);
+            if (atRecord(l, s) && !l.event(s >> ROW, scope.attrKey(key) << KIND_BITS | kind, value)) misuse(Span.STALE);
             return this;
         }
 
@@ -5416,7 +4851,7 @@ public final class Tempo {
 
         /** Whether the task has a record at the submit and this is its lane's owner; a foreign thread is misuse. */
         private boolean atRecord(Lane l, int s) {
-            if (l == null || (s & UNDRAWN) != 0 || s >> ROW < 0) return false; // nothing recorded at the submit
+            if (l == null || s >> ROW < 0) return false; // nothing recorded at the submit
             if (Thread.currentThread() == l.owner) return true;
             misuse("task used on a foreign thread");
             return false;

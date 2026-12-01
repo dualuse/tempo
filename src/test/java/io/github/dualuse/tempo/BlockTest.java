@@ -60,7 +60,7 @@ class BlockTest {
         span(LOAD, 100);                 // the request's, before the block
         Trace in = Tempo.trace(RERANK);
         span(LOAD, 30);
-        span(LOAD, 5);                   // past the budget: folded, an entry of the block
+        span(LOAD, 5);                   // past the budget: cut off, an entry of the block
         in.add(LOAD, 2);                 // measured elsewhere, under the block
         in.close();
         span(LOAD, 7);                   // the request's, after the block
@@ -145,7 +145,7 @@ class BlockTest {
 
     /**
      * The totals of every block, read in place from the block's own lanes, match its snapshot, which
-     * decides its subtree over every lane: blocks nested at random, with tasks drawn and folded,
+     * decides its subtree over every lane: blocks nested at random, with tasks drawn and cut off,
      * run on other threads, inline in other blocks, after their block ended and from inside other tasks,
      * cancelled, and blocks opened in them.
      */
@@ -284,7 +284,7 @@ class BlockTest {
     /**
      * A task belongs, with everything in it, to the scope it was submitted from, wherever it runs: one
      * submitted in a block that closed and run inline in a sibling block counts in the first only, drawn
-     * or folded, and its spans are drawn where it was submitted.
+     * or cut off, and its spans are drawn where it was submitted.
      */
     @Test
     void aTaskSubmittedInOneBlockAndRunInAnotherBelongsToTheFirst() {
@@ -294,9 +294,8 @@ class BlockTest {
                         "    match 0+3 handoff~2",
                         "      load 2+3",
                         "  shard 0+5"),
-                lines("search 0+5",            // folded, and its span past the budget cut off
+                lines("search 0+5",            // cut off with its span
                         "  index 0+0",
-                        "    match 0+3 agg*1 min=3 max=3 maxAt=0 extent=5 handoff~2/2",
                         "  shard 0+5")};
         for (int kind = 0; kind < 2; kind++) {
             Trace req = Tempo.trace(SEARCH, opts().cpu(false).budget(kind == 1 ? 0 : 512));
@@ -340,7 +339,7 @@ class BlockTest {
     }
 
     @Test
-    void aFoldedTaskInABlockCountsInTheBlock() {
+    void aCutOffTaskInABlockCountsInTheBlock() {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false).budget(0));
         Trace in = Tempo.trace(RERANK);
         RunnableTask r = Tempo.runnable(MATCH, () -> span(LOAD, 5));
@@ -348,7 +347,7 @@ class BlockTest {
         RunnableTask cancelled = Tempo.runnable(MATCH, () -> fail("cancelled"));
         clock.add(3);
         assertTrue(cancelled.cancel());
-        r.run();                                       // inline, folded
+        r.run();                                       // inline, cut off
         in.close();
         req.close();
         assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=26 waitMax=23", in.total(MATCH).toString()); // the cancelled one waited 3
@@ -357,11 +356,11 @@ class BlockTest {
     }
 
     /**
-     * A block opened in a folded task hangs from the span the task was submitted from: the block's report is
-     * complete, and the request's tree leaves out the task between them, whose time counts in its summary row.
+     * A nested Trace Block opened in a task cut off is cut off with all in it: it renders the fallback with
+     * its wall time, and counts its own totals and what is cut off in it.
      */
     @Test
-    void aBlockInAFoldedTaskHangsFromTheSpanThatSubmittedIt() throws Exception {
+    void aBlockInACutOffTaskIsCutOff() throws Exception {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false).budget(0));
         AtomicReference<Trace> block = new AtomicReference<>();
         RunnableTask r = Tempo.runnable(MATCH, () -> {
@@ -374,116 +373,47 @@ class BlockTest {
             block.set(in);
             clock.add(1);
         });
-        RunnableTask folded = Tempo.runnable(MATCH, () -> clock.add(2));
+        RunnableTask other = Tempo.runnable(MATCH, () -> clock.add(2));
         clock.add(10);
         assertNull(onThread("worker-1", r::run));
-        assertNull(onThread("worker-1", folded::run));
+        assertNull(onThread("worker-1", other::run));
         req.close();
         Trace in = block.get();
-        assertEquals(lines(
-                "rerank 0+3",
-                "  decode 0+3 phase 'Decode'"), tree(in)); // load is past the budget, as everything here: cut off
-        assertEquals("Decode", in.toRuntime(-1).replaceAll(".*\\((.*)\\)", "$1"));
-        assertEquals(lines(
-                "search 0+17",
-                "  match 0+7 agg*2 min=2 max=5 maxAt=0 extent=17 handoff~25/15 @_", // two threads named worker-1
-                "  rerank 11+3 @worker-1",
-                "    decode 11+3 phase 'Decode' @worker-1"), tree(req));
+        assertEquals("", tree(in));
+        assertEquals("v1;x=0.1;T=%3F;N=%3F;S=00.0.0;e=1", in.toHeader()); // 3 ns of wall time: 0 µs
+        assertEquals(3, in.elapsedNanos());
+        assertEquals("3.0E-9s", in.toRuntime(-1)); // no row, so no labelled phase
+        assertEquals(lines("search 0+17"), tree(req));
         assertEquals("count=2 sum=7 mean=3 min=2 max=5 waitSum=25 waitMax=15", req.total(MATCH).toString());
         assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", in.total(LOAD).toString());
+        assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", in.total(DECODE).toString());
         assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", req.total(LOAD).toString());
+        assertEquals(1, in.cutOff());  // the load
+        assertEquals(4, req.cutOff()); // and the two tasks and the nested Trace Block
         assertEquals(0, req.misuses() + req.dropped());
         req.release();
     }
 
-    /**
-     * A folded task begun as its trace is released may read its submitter's TASKS table after the retired
-     * lane gave it to its thread's next lane, of another trace (emulated by pointing the submitter at that
-     * table): the task never takes that trace's scope, so it neither counts nor throws there.
-     */
+    /** A nested Trace Block opened on a lane at its row cap records nothing, as a block at the cap anywhere. */
     @Test
-    void aLateFoldedTaskNeverTakesTheScopeOfAnotherTrace() throws Exception {
-        Context first = new Context(opts().budget(0).cpu(false));
-        Lane sub = first.register(new Lane(first, new ThreadSlot()));
-        sub.openRoot(SEARCH, 0, -1);
-        Trace block = new Trace(sub, first, sub.depth, sub.scope, new Options());
-        sub.nest(block, RERANK, 0);
-        Task late = new Task(sub, MATCH, null, 0);     // folded: TASKS entry 0, in the block
-        assertSame(block, late.scope());
-
-        Context second = new Context(opts().budget(0).cpu(false));
-        Lane next = second.register(new Lane(second, new ThreadSlot()));
-        next.openRoot(SEARCH, 0, -1);
-        Trace strict = new Trace(next, second, next.depth, next.scope, new Options().strict(true));
-        next.nest(strict, RERANK, 0);
-        new Task(next, MATCH, null, 0);                // TASKS entry 0 of the second trace, in its strict block
-        java.lang.reflect.Field aggs = Lane.class.getDeclaredField("aggs");
-        aggs.setAccessible(true);
-        aggs.set(sub, aggs.get(next));                 // the recycled table, as a late reader holds it
-
-        assertSame(first.root, late.scope());
-        Lane worker = first.register(new Lane(first, new ThreadSlot()));
-        Span s = worker.task(late, true, 5);
-        assertNotSame(NOOP, s);
-        worker.openSpan((Name) null, 0).close();       // misuse: in the first trace, lenient; never the strict block's
-        s.close();
-        assertEquals(1, first.misuses.get());
-        assertEquals(0, second.misuses.get());
-    }
-
-    /** Every block opened in a folded task hangs from the span the task was submitted from, however many. */
-    @Test
-    void everyBlockInAFoldedTaskHangsFromTheSpanThatSubmittedIt() throws Exception {
-        Trace req = Tempo.trace(SEARCH, opts().cpu(false).budget(0));
-        List<Trace> blocks = Collections.synchronizedList(new ArrayList<>());
-        List<RunnableTask> tasks = new ArrayList<>();
-        for (int i = 0; i < 10; i++) {
-            tasks.add(Tempo.runnable(MATCH, () -> {
-                Trace in = Tempo.trace(RERANK);
-                span(LOAD, 1);
-                in.close();
-                blocks.add(in);
-            }));
-        }
-        clock.add(5);
-        assertNull(onThread("worker-1", () -> tasks.forEach(RunnableTask::run)));
-        req.close();
-        for (Trace in : blocks) assertEquals(lines("rerank 0+1"), tree(in)); // its load cut off
-        String t = tree(req);
-        assertEquals(10, t.lines().filter(l -> l.startsWith("  rerank ")).count(), t);
-        assertTrue(t.contains("  match 0+10 agg*10 min=1 max=1 maxAt="), t); // every task stays folded
-        assertEquals("count=10 sum=10 mean=1 min=1 max=1 waitSum=0 waitMax=0", req.total(LOAD).toString());
-        assertEquals(10, req.total(MATCH).count());
-        assertEquals(req.total(MATCH).toString(), req.snapshot().total(MATCH).toString());
-        assertEquals(0, req.misuses() + req.dropped());
-        req.release();
-    }
-
-    /** A block opened in a folded task on a lane at its row cap records nothing, as a block at the cap anywhere. */
-    @Test
-    void aBlockInAFoldedTaskAtTheRowCapRecordsNothing() throws Exception {
+    void aBlockAtTheRowCapRecordsNothing() throws Exception {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false).budget(1));
+        AtomicReference<Trace> block = new AtomicReference<>();
         RunnableTask drawn = Tempo.runnable(MATCH, () -> {
             Span w = Tempo.current();
             for (int i = 1; i < Lane.MAX_ROWS; i++) w.phase(LOAD); // the task's row and these phases fill the lane
-        });
-        AtomicReference<Trace> block = new AtomicReference<>();
-        RunnableTask folded = Tempo.runnable(MATCH, () -> {
             Trace in = Tempo.trace(RERANK);
             span(LOAD, 1);
             in.close();
             block.set(in);
         });
-        assertNull(onThread("worker-1", () -> {
-            drawn.run();
-            folded.run();
-        }));
+        assertNull(onThread("worker-1", drawn::run));
         req.close();
         Trace in = block.get();
         assertFalse(in.recording());
         assertEquals("", in.toHeader());
         assertEquals(0, in.total(LOAD).count());
-        assertEquals(Lane.MAX_ROWS, req.total(LOAD).count());  // the trace still counts the load, folded
+        assertEquals(Lane.MAX_ROWS, req.total(LOAD).count());  // the trace still counts the load, cut off
         assertEquals(1, req.dropped());                         // the block's row
         req.release();
     }
@@ -736,29 +666,27 @@ class BlockTest {
     }
 
     /**
-     * A block called thousands of times in one request, each call with a task: the request's totals stay
-     * exact. Past the budget each call's task folds into entries of the block's own until blocks fill their
-     * share of the lane's aggregates; past it a call's task counts in the request's entries, unattributed,
-     * and that block's total undercounts. The aggregate cap bounds it: 512 drawn calls, 1,536 that fill the
-     * blocks' share with two entries each (the submit and the run), 512 in the rest.
+     * A block called thousands of times in one request, each call with a task: the totals of the request
+     * and of every call stay exact. Past the budget each call's task is cut off, its run and queue wait in
+     * an entry of the call's own; past the entries nested Trace Blocks may take, in the call's lane-less
+     * totals.
      */
     @Test
-    void manyBlockCallsKeepTheRequestsTotalsExact() {
+    void manyBlockCallsKeepTheirTotalsExact() {
+        int n = 512 + Tempo.Aggs.SCOPED + 100;
         Trace req = Tempo.trace(SEARCH, opts().cpu(false));
-        Trace first = null, last = null;
-        for (int i = 0; i < 2_560; i++) {
+        Trace[] calls = new Trace[n];
+        for (int i = 0; i < n; i++) {
             Trace in = Tempo.trace(RERANK);
             Tempo.runnable(MATCH, () -> clock.add(1)).run();
             in.close();
-            if (i == 0) first = in;
-            last = in;
+            calls[i] = in;
         }
         req.close();
-        assertEquals("count=2560 sum=2560 mean=1 min=1 max=1 waitSum=0 waitMax=0", req.total(MATCH).toString());
+        assertEquals("count=" + n + " sum=" + n + " mean=1 min=1 max=1 waitSum=0 waitMax=0", req.total(MATCH).toString());
         assertEquals(0, req.dropped());
-        assertEquals(2_560 - 512 - Tempo.Aggs.SCOPED / 2, req.unattributed());
-        assertEquals(1, first.total(MATCH).count());
-        assertEquals(0, last.total(MATCH).count());
+        assertEquals(n - 512, req.cutOff());
+        for (Trace c : calls) assertEquals(1, c.total(MATCH).count());
         req.release();
     }
 
@@ -777,7 +705,7 @@ class BlockTest {
         for (Trace b : blocks) assertEquals(1, b.total(MATCH).count());
         Tempo.Aggs a = req.lane.table();
         long probes = 0;
-        for (Trace b : blocks) probes += a.probes(-1, 0, -1, MATCH.id, Tempo.Aggs.HIDDEN, b);
+        for (Trace b : blocks) probes += a.probes(MATCH.id, b);
         assertTrue(probes <= 2L * n, probes + " probes to find " + n + " entries");
         req.release();
     }

@@ -16,7 +16,7 @@ import static org.openjdk.jcstress.annotations.Expect.FORBIDDEN;
 
 /**
  * jcstress tests of the task state: begin against cancel, release and the cancel of the task's future, for
- * drawn and folded tasks, and the interrupt of {@code Future.cancel(true)}.
+ * drawn and cut-off tasks, and the interrupt of {@code Future.cancel(true)}.
  */
 public final class TaskStress {
 
@@ -184,8 +184,8 @@ public final class TaskStress {
     }
 
     /**
-     * The race of {@link Cancel} for a task past the budget: no row at the submit, its run or cancel an
-     * occurrence of its aggregate. Result: the cancel won (1), the body ran (1), and the totals (see
+     * The race of {@link Cancel} for a task past the budget: no row at the submit, its run or cancel in
+     * the totals only. Result: the cancel won (1), the body ran (1), and the totals (see
      * {@link #counted}): the wait always, the run only if it ran.
      */
     @JCStressTest
@@ -193,7 +193,7 @@ public final class TaskStress {
     @Outcome(id = "0, 1, 3", expect = ACCEPTABLE, desc = "Begun first: its wait and its run counted")
     @Outcome(expect = FORBIDDEN, desc = "Both or neither won, the totals disagree with the body, or misuse")
     @State
-    public static class FoldedCancel {
+    public static class CutOffCancel {
         final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().clock(new AtomicLong()::incrementAndGet)
                 .cpu(false).budget(0));
         volatile int ran;

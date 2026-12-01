@@ -128,15 +128,13 @@ public final class BudgetAndFolding {
     /** The budget's rows, the rest of the score loop and encode cut off: in the totals, not drawn. */
     private static void checkCutOff(Tempo.Trace t, int budget) {
         int rootId = 0;
-        long[] rows = {0}, scoreRows = {0}, aggregates = {0};
+        long[] rows = {0}, scoreRows = {0};
         t.forEachSpan(v -> {
             if (v.id() != rootId) rows[0]++;
-            if (v.aggregate()) aggregates[0]++;
             if (v.name() == SCORE) scoreRows[0]++;
         });
         String which = budget == COARSE ? "coarse: " : "detailed: ";
         Demo.check(rows[0] == budget, which + "exactly the budget of " + budget + " spans are rows under the root");
-        Demo.check(aggregates[0] == 0, which + "spans past the budget leave no summary row");
         Demo.check(t.total(SCORE).count() == ITERATIONS && scoreRows[0] < ITERATIONS,
                 which + "the totals count all " + ITERATIONS + " scores, the rows fewer");
         Demo.check(Demo.count(t, ENCODE) == 0 && t.total(ENCODE).count() == 1, which + "encode, past the budget, is cut off and counted");

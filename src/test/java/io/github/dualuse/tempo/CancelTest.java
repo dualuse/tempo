@@ -306,7 +306,7 @@ class CancelTest {
                 int[] record = new int[tasks]; // 1 ran, 2 cancelled before it began
                 t.forEachSpan(v -> {
                     if (v.name() != MATCH) return;
-                    assertTrue(v.handoff() && !v.aggregate() && !v.neverStarted(), "every task began or was cancelled");
+                    assertTrue(v.handoff() && !v.neverStarted(), "every task began or was cancelled");
                     int n = (int) v.longAttribute(0);
                     assertEquals(INDEX, v.attributeKey(0));
                     assertEquals(0, record[n], "one record per task");

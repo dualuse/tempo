@@ -194,7 +194,7 @@ class SetupTimeTest {
 
     @Test
     void aTasksQueueWaitEndsBeforeItsCpuRead() throws Exception {
-        for (int budget : new int[] {512, 0}) { // a recorded handoff, and one folded past the budget
+        for (int budget : new int[] {512, 0}) { // a recorded handoff, and one cut off past the budget
             TempoTest.Clock clock = new TempoTest.Clock();
             long[] cpu = {0};
             LongSupplier costly = () -> { // every CPU read costs 7 ns of wall time
@@ -214,7 +214,8 @@ class SetupTimeTest {
             t.close();                           // 66
             Tempo.Total a = t.total(MATCH);
             assertEquals(30, a.waitSum(), "budget " + budget + ": the wait is the time in the queue, no read in it");
-            assertEquals(12, a.sum(), "budget " + budget + ": the start's CPU read is the task's run time");
+            // the start's CPU read is the task's run time; a task cut off draws no CPU time and reads none
+            assertEquals(budget > 0 ? 12 : 5, a.sum(), "budget " + budget + ": the run time");
             if (budget > 0) {
                 assertEquals(lines(
                         "search 0+66",
@@ -224,7 +225,7 @@ class SetupTimeTest {
             t.forEachSpan(v -> {
                 if (v.name() == MATCH) cpus.add(v.cpuNanos());
             });
-            assertEquals(List.of(3L), cpus);
+            assertEquals(budget > 0 ? List.of(3L) : List.of(), cpus);
         }
     }
 
@@ -235,7 +236,7 @@ class SetupTimeTest {
      */
     @Test
     void aTasksQueueWaitEndsBeforeItsLaneIsSetUp() throws Exception {
-        for (int budget : new int[] {512, 0}) { // a recorded handoff, and one folded past the budget
+        for (int budget : new int[] {512, 0}) { // a recorded handoff, and one cut off past the budget
             Trace[] trace = new Trace[1];
             AtomicLong base = new AtomicLong(1_000_000_000L);
             LongSupplier clock = () -> {
