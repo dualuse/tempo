@@ -3,6 +3,7 @@ import javax.inject.Inject
 
 plugins {
     `java-library`
+    `maven-publish`
 }
 
 group = "io.github.dualuse"
@@ -10,6 +11,26 @@ version = "0.1.0"
 
 repositories {
     mavenCentral()
+}
+
+// ./gradlew publishToMavenLocal   the jar with its sources and Javadoc into ~/.m2/repository, for local
+// builds that depend on io.github.dualuse:tempo; no remote repository is configured.
+java {
+    withSourcesJar()
+    withJavadocJar()
+}
+
+// The Javadoc is prose; a member without @param and @return tags is not a warning.
+tasks.javadoc {
+    (options as StandardJavadocDocletOptions).addStringOption("Xdoclint:all,-missing", "-quiet")
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("maven") {
+            from(components["java"])
+        }
+    }
 }
 
 // The jmh source set holds the benchmarks; it sees main but ships nowhere.
