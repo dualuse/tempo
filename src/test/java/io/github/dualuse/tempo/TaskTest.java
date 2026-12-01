@@ -569,6 +569,7 @@ class TaskTest {
             clock.add(5);
             finish.countDown();
             assertEquals(3, cs.take().get() + cs.take().get());
+            pool.submit(() -> { }).get(); // a result is queued before its task ends: wait until both have ended
             t.close();
             assertEquals(lines(
                     "search 0+10",
