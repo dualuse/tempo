@@ -59,6 +59,9 @@ node tests/check_site_headless.mjs   # Tempo Timeline in headless Chrome: sample
 - **One style in examples.** The README, the demos and the Javadoc open spans with the static
   call `Tempo.span`, try-with-resources first and `Tempo.run` / `Tempo.call` as the compact form. No example passes a trace or a span into a method; code
   that needs the innermost span asks `Tempo.current()`.
+- **One-statement methods on one line.** In `Tempo.java` a method or constructor whose body is a
+  single statement is written on one line, `@Override` included, as long as the line stays within
+  145 characters: `@Override public String toString() { return text; }`.
 - **Invented names only.** Examples, tests, samples and commit messages use made-up span names,
   hosts and timings, never ones taken from a real service.
 
