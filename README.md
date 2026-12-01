@@ -683,7 +683,7 @@ gates, on JDK 11, 17 and 21 (`./gradlew jmhGate`): 0 B per recorded span, one ob
 plus a one-time lane setup of at most 256 B for each trace and worker thread (248 B measured,
 gated like `traceLifecycle`), and a static span, cut off past the budget or recorded, at most
 6.4 clock reads with 0 B. The same holds inside a self-contained block, where a span and an
-`add` allocate nothing, a task its one object, and a nested trace its one `Trace`, 112 B; a
+`add` allocate nothing, a task its one object, and a nested trace its one `Trace`, 104 B; a
 block called hundreds of times in a trace, each call with a task, allocates the `Trace` and the
 task per call, and costs the same at the 500th call as at the 100th.
 

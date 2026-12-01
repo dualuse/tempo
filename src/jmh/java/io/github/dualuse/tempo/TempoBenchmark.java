@@ -177,7 +177,7 @@ public class TempoBenchmark {
 
     /** A trace with a limit of 0: every span and task is cut off. */
     @State(Scope.Thread)
-    public static class Folding {
+    public static class PastLimit {
         Tempo.Trace trace;
 
         @Setup(Level.Trial)
@@ -193,8 +193,8 @@ public class TempoBenchmark {
     }
 
     /**
-     * Like {@link Cycling}, with a self-contained block (a nested trace) open in the trace the whole time, so
-     * every operation records inside the block's scope.
+     * Like {@link Cycling}, with a nested Trace Block open in the trace the whole time, so every operation
+     * records inside the nested Trace Block's scope.
      */
     @State(Scope.Thread)
     public static class InBlock {
@@ -228,7 +228,7 @@ public class TempoBenchmark {
         }
     }
 
-    /** Like {@link CyclingTwice}, with a self-contained block open in the trace the whole time: its tasks are the block's. */
+    /** Like {@link CyclingTwice}, with a nested Trace Block open in the trace the whole time: its tasks are the nested Trace Block's. */
     @State(Scope.Thread)
     public static class TwiceInBlock {
         @Param({"1000", "8000"})
@@ -262,8 +262,8 @@ public class TempoBenchmark {
     }
 
     /**
-     * A trace that calls a self-contained block {@code cycle} times, then the next trace. A call that writes
-     * an event (an {@code add} in the block, which the block's totals read) grows the lane's events with the
+     * A trace that calls a nested Trace Block {@code cycle} times, then the next trace. A call that writes an
+     * event (an {@code add} in the nested Trace Block, which its totals read) grows the lane's events with the
      * calls, in pooled chunks; the cycles keep the per-trace setup the same at both.
      */
     @State(Scope.Thread)
@@ -377,7 +377,7 @@ public class TempoBenchmark {
      * and run cut off into the totals of its name.
      */
     @Benchmark
-    public void taskFolded(Folding s) {
+    public void taskCutOff(PastLimit s) {
         Tempo.runnable(CHILD, NOTHING).run();
     }
 
@@ -429,7 +429,7 @@ public class TempoBenchmark {
     }
 
     /**
-     * A recorded span through the static API inside an open self-contained block: the block's scope is the
+     * A recorded span through the static API inside an open nested Trace Block: its scope is the
      * lane's, so it costs what a span outside does, 0 B in steady state.
      */
     @Benchmark
@@ -439,8 +439,8 @@ public class TempoBenchmark {
     }
 
     /**
-     * A nested trace, opened and closed in a trace: a self-contained block, whose one allocation is its
-     * {@code Trace}, the block's span handle and scope in one object.
+     * A nested Trace Block, opened and closed in a trace, whose one allocation is its {@code Trace}, its span
+     * handle and scope in one object.
      */
     @Benchmark
     public Tempo.Trace nestedTrace(Cycling s) {
@@ -451,7 +451,7 @@ public class TempoBenchmark {
     }
 
     /**
-     * A drawn task run inline in an open block: its record at the submit and its run, in the block's scope,
+     * A drawn task run inline in an open nested Trace Block: its record at the submit and its run, in its scope,
      * and the one {@code RunnableTask} object (cost promise 2).
      */
     @Benchmark
@@ -461,7 +461,7 @@ public class TempoBenchmark {
     }
 
     /**
-     * A block called many times in one trace, each call with a drawn task run inline: the block's {@code
+     * A nested Trace Block called many times in one trace, each call with a drawn task run inline: its {@code
      * Trace} and the {@code RunnableTask} are the call's allocations, and its cost does not grow with the
      * calls before it.
      */
@@ -475,8 +475,8 @@ public class TempoBenchmark {
     }
 
     /**
-     * {@code add} in a block called many times: the duration is an event on the lane, attached to the
-     * block's row, in the lane's pooled chunks, so the call allocates its {@code Trace} only.
+     * {@code add} in a nested Trace Block called many times: the duration is an event on the lane, attached to
+     * the nested Trace Block's row, in the lane's pooled chunks, so the call allocates its {@code Trace} only.
      */
     @Benchmark
     public Tempo.Trace addInBlock(Blocks s) {
@@ -488,8 +488,8 @@ public class TempoBenchmark {
     }
 
     /**
-     * A block called many times in one trace, each call reading its own total when it ends: the read covers
-     * the block's rows and events on its lane, not the trace's, so it costs the same however many calls
+     * A nested Trace Block called many times in one trace, each call reading its own total when it ends: the
+     * read covers its rows and events on its lane, not the trace's, so it costs the same however many calls
      * came before.
      */
     @Benchmark
@@ -506,13 +506,13 @@ public class TempoBenchmark {
      * reads and an update of the totals of its name, 0 B, at most 6.4 times {@link #baselineNanoTime()}.
      */
     @Benchmark
-    public void spanFolded(Folding s) {
+    public void spanCutOff(PastLimit s) {
         Tempo.span(CHILD).close();
     }
 
     /** Explicit handle, a trace past its limit: a span cut off (two clock reads, an update of the totals). */
     @Benchmark
-    public Tempo.Span folded(Folding s) {
+    public Tempo.Span cutOff(PastLimit s) {
         Tempo.Span d = s.trace.span(CHILD);
         d.close();
         return d;
@@ -642,6 +642,54 @@ public class TempoBenchmark {
     @Benchmark
     public String snapshotToHeaderLadder(Rendered s) {
         return s.snapshot.toHeader(1000);
+    }
+
+    /**
+     * A closed trace of 10,000 and 100,000 rows, shaped like {@link Rendered}: {@code rows / 10} spans of 9
+     * children each, a long attribute on every third child and a double on every fifth. Unlimited, so every
+     * span is a row; the default header limit of 3,000 bytes, so {@link #toHeaderLarge} goes down the ladder.
+     */
+    @State(Scope.Thread)
+    public static class RenderedLarge {
+        @Param({"10000", "100000"})
+        int rows;
+        Tempo.Trace trace;
+
+        @Setup(Level.Trial)
+        public void setUp() {
+            trace = Tempo.trace(ROOT, UNLIMITED);
+            for (int i = 0; i < rows / 10; i++) {
+                try (Tempo.Span parent = Tempo.span(CHILD)) {
+                    for (int j = 0; j < 9; j++) {
+                        Tempo.Span c = parent.span(j % 2 == 0 ? CHILD : KEY);
+                        if (j % 3 == 0) c.set(KEY, 1000L * i + j);
+                        if (j % 5 == 0) c.set(RATIO, i / 7.0);
+                        c.close();
+                    }
+                }
+            }
+            trace.close();
+        }
+
+        @TearDown(Level.Trial)
+        public void tearDown() {
+            trace.release();
+        }
+    }
+
+    /** {@code Trace.snapshot()} of a large trace: the copy of its rows and events, per row. */
+    @Benchmark
+    public Tempo.Snapshot snapshotLarge(RenderedLarge s) {
+        return s.trace.snapshot();
+    }
+
+    /**
+     * {@code Trace.toHeader()} of a large trace: the snapshot, the encoder's whole value, and the ladder of
+     * FORMAT.md §7.1 down to 3,000 bytes. Its time grows with the rows, not faster.
+     */
+    @Benchmark
+    public String toHeaderLarge(RenderedLarge s) {
+        return s.trace.toHeader();
     }
 
     @Benchmark

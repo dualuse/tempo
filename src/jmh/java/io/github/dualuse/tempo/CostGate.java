@@ -29,10 +29,13 @@ import java.util.TreeMap;
  * in the thread's allocation counter of a loop that allocates nothing) land in one and would otherwise
  * be read as per-trace setup at the shorter cycle.
  *
- * <p>Time is gated only as a ratio to {@link TempoBenchmark#baselineNanoTime()}, one {@code
- * System.nanoTime()}, measured in the same run on the same machine: absolute times differ between
- * machines, the ratio much less. Each time is the median of the measurement iterations (of the longer
- * cycle for a cycling benchmark), so one slow iteration on a busy machine does not decide the gate.
+ * <p>Time is gated only as a ratio, never absolute: the cost promises as a ratio to {@link
+ * TempoBenchmark#baselineNanoTime()}, one {@code System.nanoTime()} ({@code TIMES_BASELINE}), and the
+ * {@code GROWTH} gates as the ratio of a benchmark's time at its larger parameter to its time at the
+ * smaller one (500 calls per trace to 100, {@code FLAT}; 100,000 rows to 10,000, {@code LINEAR}), each
+ * measured in the same run on the same machine: absolute times differ between machines, the ratios much
+ * less. Each time is the median of the measurement iterations (of the longer cycle for a cycling
+ * benchmark gated against the baseline), so one slow iteration on a busy machine does not decide the gate.
  *
  * <ol>
  * <li>0 B per recorded span in steady state. A recorded span takes a handle from its thread's pool, which
@@ -48,42 +51,53 @@ import java.util.TreeMap;
  * a task. There the worker sets up its lane of each trace once: that per-trace setup is solved out of the
  * per-task figure and held to a ceiling of its own ({@code ACROSS_SETUP}, both threads together).
  * <li>A span past the limit through the static API, cut off and counted in the totals of its name ({@code
- * spanFolded}: {@code Tempo.span(name).close()} in a trace past its limit), allocates nothing and
- * costs at most 6.4 times one clock read, gated as promise 4 is.
+ * spanCutOff}: {@code Tempo.span(name).close()} in a trace past its limit), allocates nothing and
+ * costs at most 6.4 times one clock read, gated as promise 4 is; {@code cutOff} does the same through a
+ * span handle (allocation gated), and {@code taskCutOff} is a task cut off, its one object.
  * <li>A recorded span through the static API, {@code Tempo.span(name).close()}, costs at most 6.4 times
  * one clock read.
  * </ol>
  *
- * <p>Self-contained blocks (nested traces) keep the same promises with a block open: a recorded span
- * inside an open block ({@code spanInBlock}) allocates nothing in steady state, a task in it ({@code
- * taskInBlock}) its one {@code RunnableTask}, and a nested trace ({@code nestedTrace}) one object, its {@code
- * Trace}, which is the block's span handle and its scope at once: 112 B (64-bit JVM, compressed oops). The
- * time of a span in a block is reported beside {@code spanStatic}. A block called many times in one trace:
- * {@code blockCallWithTask} (a call with a drawn task) is held to its {@code Trace} and task, and {@code
- * addInBlock} (a call with an {@code add}, an event per call) to its {@code Trace}, both at 100
- * and 500 calls per trace. Their time is held flat in the
- * calls per trace ({@code GROWTH}: the longer cycle's ns/op at most {@code FLAT} times the shorter's), and
- * so is a call that reads its block's total when it ends ({@code blockTotal}), whose bytes are reported.
+ * <p>Nested Trace Blocks keep the same promises with one open: a recorded span inside an open nested
+ * Trace Block ({@code spanInBlock}) allocates nothing in steady state, a task in it ({@code taskInBlock})
+ * its one {@code RunnableTask}, and a nested Trace Block opened and closed ({@code nestedTrace}) one object,
+ * its {@code Trace}, which is its span handle and its scope at once: 104 B (64-bit JVM, compressed oops).
+ * The time of a span in a nested Trace Block is reported beside {@code spanStatic}. A nested Trace Block
+ * called many times in one trace: {@code blockCallWithTask} (a call with a drawn task) is held to its {@code
+ * Trace} and task, and {@code addInBlock} (a call with an {@code add}, an event per call) to its {@code
+ * Trace}, both at 100 and 500 calls per trace. Their time is held flat in the calls per trace ({@code
+ * GROWTH}: the longer cycle's ns/op at most {@code FLAT} times the shorter's), and so is a call that reads
+ * its nested Trace Block's total when it ends ({@code blockTotal}), whose bytes are reported. Each {@code
+ * GROWTH} gate carries its own limit.
  *
  * <p>Rendering the 300-span trace of {@code Rendered} is held to ceilings: the encoder alone ({@code
  * snapshotToHeader}) to its one output String (3,440 characters, 3.5 KB) plus about 2 KB of per-render
  * tables and walk state; {@code toHeader} adds the copy of the trace that {@code snapshot()} takes. That
  * copy is an accepted deviation from "one output String": a render runs once per request, and avoiding
- * it would need a second walker over the live lanes. BENCHMARKS.md records the numbers.
+ * it would need a second walker over the live lanes.
+ *
+ * <p>Large traces, {@code RenderedLarge} of 10,000 and 100,000 rows: the copy {@code snapshot()} takes
+ * ({@code snapshotLarge}) is held to {@code SNAPSHOT_ROW} bytes per row, and {@code toHeaderLarge} (the
+ * snapshot, the encoder's whole value and the ladder down to 3,000 bytes) to {@code HEADER_ROW} bytes per
+ * row, each at both sizes ({@code PER_ROW}), and its time to at most {@code LINEAR} times the 10,000-row
+ * figure at 100,000 rows ({@code GROWTH}): ten times the rows, so it grows about linearly, not faster.
+ * BENCHMARKS.md records the numbers.
  */
 public final class CostGate {
 
     static final double NOTHING = 0.01;  // B/op: allocates nothing
     static final double TASK = 48, RUNNABLE_TASK = 56; // B per task: exactly one object
-    static final double NESTED = 112;    // B per nested trace: exactly one object, its Trace
+    static final double NESTED = 104;    // B per nested Trace Block: exactly one object, its Trace
     static final double SETUP = 1024;    // B per trace start + close + release
     static final double ACROSS_SETUP = 1024; // B per trace of the across groups: the submitter's trace and the worker's lane
     static final double ENCODE = 6 * 1024, RENDER = 24 * 1024; // B per render of the 300-span trace
-    static final double SPAN_FOLDED = 6.4, SPAN_STATIC = 6.4; // times one clock read
+    static final double SNAPSHOT_ROW = 80, HEADER_ROW = 250; // B per row of a large trace, per snapshot and per render
+    static final double SPAN_CUT_OFF = 6.4, SPAN_STATIC = 6.4; // times one clock read
     static final double FLAT = 1.5;      // times: an operation at the longer cycle to the same at the shorter
+    static final double LINEAR = 13;     // times: a render of 100,000 rows to one of 10,000
     static final String BASELINE = "baselineNanoTime";
 
-    enum Unit { PER_OP, SETUP_PER_TRACE, PER_TRACE, PER_RENDER, TIMES_BASELINE, GROWTH }
+    enum Unit { PER_OP, SETUP_PER_TRACE, PER_TRACE, PER_RENDER, PER_ROW, TIMES_BASELINE, GROWTH }
 
     /** One check: a benchmark, what is measured, and its limit; {@code limit < 0} only reports. */
     static final class Gate {
@@ -103,8 +117,10 @@ public final class CostGate {
             P2 = "Promise 2: one object per task",
             P3 = "Promise 3: a static span past the limit allocates nothing and costs at most 6.4 clock reads",
             P4 = "Promise 4: a recorded static span costs at most 6.4 clock reads",
-            BLOCKS = "Blocks: in a block, spans and adds allocate nothing, a task itself; a nested trace is one object, its cost flat in the calls",
-            REST = "Allocation of the other operations, and the render ceilings";
+            BLOCKS = "Nested Trace Blocks: spans and adds in one allocate nothing, a task itself;"
+                    + " each is one object, its cost flat in the calls",
+            REST = "Allocation of the other operations, and the render ceilings",
+            LARGE = "Large traces: a snapshot and a render per row, the render's time about linear in the rows";
 
     static final List<Gate> GATES = List.of(
             new Gate(P1, "span", Unit.PER_OP, NOTHING),
@@ -120,15 +136,15 @@ public final class CostGate {
             new Gate(P2, "supplierInline", Unit.PER_OP, TASK + NOTHING),
             new Gate(P2, "taskInline", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "callableInline", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
-            new Gate(P2, "taskFolded", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
+            new Gate(P2, "taskCutOff", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "executorSubmit", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "executorCall", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "executorCallableTask", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "across", Unit.PER_OP, TASK / 2 + NOTHING),
             new Gate(P2, "across", Unit.SETUP_PER_TRACE, ACROSS_SETUP),
 
-            new Gate(P3, "spanFolded", Unit.PER_OP, NOTHING),
-            new Gate(P3, "spanFolded", Unit.TIMES_BASELINE, SPAN_FOLDED),
+            new Gate(P3, "spanCutOff", Unit.PER_OP, NOTHING),
+            new Gate(P3, "spanCutOff", Unit.TIMES_BASELINE, SPAN_CUT_OFF),
 
             new Gate(P4, "spanStatic", Unit.TIMES_BASELINE, SPAN_STATIC),
             new Gate(P4, "span", Unit.TIMES_BASELINE, -1),
@@ -143,11 +159,15 @@ public final class CostGate {
             new Gate(BLOCKS, "blockTotal", Unit.GROWTH, FLAT),
             new Gate(BLOCKS, "blockTotal", Unit.PER_OP, -1),
 
-            new Gate(REST, "folded", Unit.PER_OP, NOTHING),
+            new Gate(REST, "cutOff", Unit.PER_OP, NOTHING),
             new Gate(REST, "add", Unit.PER_OP, NOTHING),
             new Gate(REST, "traceLifecycle", Unit.PER_TRACE, SETUP),
             new Gate(REST, "snapshotToHeader", Unit.PER_RENDER, ENCODE),
-            new Gate(REST, "toHeader", Unit.PER_RENDER, RENDER));
+            new Gate(REST, "toHeader", Unit.PER_RENDER, RENDER),
+
+            new Gate(LARGE, "snapshotLarge", Unit.PER_ROW, SNAPSHOT_ROW),
+            new Gate(LARGE, "toHeaderLarge", Unit.PER_ROW, HEADER_ROW),
+            new Gate(LARGE, "toHeaderLarge", Unit.GROWTH, LINEAR));
 
     public static void main(String[] args) throws RunnerException {
         StringJoiner include = new StringJoiner("|", TempoBenchmark.class.getName() + "\\.(", ")$");
@@ -162,12 +182,12 @@ public final class CostGate {
                 .measurementIterations(3).measurementTime(TimeValue.seconds(1))
                 .build()).run();
 
-        Map<String, Map<Integer, Double>> bytes = new TreeMap<>(); // benchmark -> cycle (0 if none) -> B/op
-        Map<String, Map<Integer, Double>> nanos = new TreeMap<>(); // benchmark -> cycle -> median ns/op
+        Map<String, Map<Integer, Double>> bytes = new TreeMap<>(); // benchmark -> cycle or rows (0 if none) -> B/op
+        Map<String, Map<Integer, Double>> nanos = new TreeMap<>(); // benchmark -> cycle or rows -> median ns/op
         for (RunResult r : results) {
             BenchmarkParams p = r.getParams();
             String name = p.getBenchmark().substring(p.getBenchmark().lastIndexOf('.') + 1);
-            String c = p.getParam("cycle");
+            String c = p.getParam("cycle") != null ? p.getParam("cycle") : p.getParam("rows");
             int cycle = c == null ? 0 : Integer.parseInt(c);
             bytes.computeIfAbsent(name, k -> new TreeMap<>()).put(cycle, allocNorm(r));
             nanos.computeIfAbsent(name, k -> new TreeMap<>()).put(cycle, r.getPrimaryResult().getStatistics().getPercentile(50));
@@ -216,6 +236,18 @@ public final class CostGate {
                 case PER_RENDER:
                     ok &= check(g, byCycle.get(0), String.format("%.0f B/render", byCycle.get(0)));
                     break;
+                case PER_ROW: {
+                    // the most bytes per row of the sizes, each shown
+                    double most = 0;
+                    StringJoiner shown = new StringJoiner(", ");
+                    for (Map.Entry<Integer, Double> e : byCycle.entrySet()) {
+                        double perRow = e.getValue() / e.getKey();
+                        most = Math.max(most, perRow);
+                        shown.add(String.format("%.1f B/row at %d rows", perRow, e.getKey()));
+                    }
+                    ok &= check(g, most, shown.toString());
+                    break;
+                }
                 case TIMES_BASELINE:
                     double ns = byCycle.get(longest), ratio = ns / baseline;
                     ok &= check(g, ratio, String.format("%.1f ns = %.2f x %s %.1f ns", ns, ratio, BASELINE, baseline));
@@ -223,7 +255,7 @@ public final class CostGate {
                 case GROWTH: {
                     int c1 = Collections.min(byCycle.keySet());
                     double n1 = byCycle.get(c1), n2 = byCycle.get(longest);
-                    ok &= check(g, n2 / n1, String.format("%.1f ns at %d per trace = %.2f x %.1f ns at %d", n2, longest, n2 / n1, n1, c1));
+                    ok &= check(g, n2 / n1, String.format("%.1f ns at %d = %.2f x %.1f ns at %d", n2, longest, n2 / n1, n1, c1));
                     break;
                 }
             }
