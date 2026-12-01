@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -116,17 +117,10 @@ public final class Tempo {
         return low < d && d <= high;
     }
 
-    /** Adds an ADD ({@code sum[0..3]}: count, sum, min, max) or ADD_WAIT ({@code sum[4..5]}: wait sum, max) event's {@code nanos}. */
-    static void added(int key, long nanos, long[] sum) {
-        if ((key & KIND_MASK) == ADD) {
-            sum[0]++;
-            sum[1] += nanos;
-            sum[2] = Math.min(sum[2], nanos);
-            sum[3] = Math.max(sum[3], nanos);
-        } else {
-            sum[4] += nanos;
-            sum[5] = Math.max(sum[5], nanos);
-        }
+    /** Adds an ADD (an occurrence) or ADD_WAIT (a queue wait) event's {@code nanos} to {@code sums} ({@link Totals#sums()}). */
+    static void added(int key, long nanos, long[] sums) {
+        if ((key & KIND_MASK) == ADD) Totals.occurrence(sums, nanos);
+        else Totals.waited(sums, nanos);
     }
 
     static final LongSupplier SYSTEM_CLOCK = System::nanoTime;
@@ -273,16 +267,13 @@ public final class Tempo {
      *
      * @throws NullPointerException if {@code pool} is null
      */
-    public static ExecutorService executor(ExecutorService pool, Name name) { return new TaskExecutor(pool(pool), name); }
+    public static ExecutorService executor(ExecutorService pool, Name name) {
+        return new TaskExecutor(Objects.requireNonNull(pool, "pool"), name);
+    }
 
     /** Like {@link #executor(ExecutorService, Name)}; the name is added to the global table if new. */
     public static ExecutorService executor(ExecutorService pool, String name) {
-        return new TaskExecutor(pool(pool), name == null ? null : Name.intern(name, false));
-    }
-
-    private static ExecutorService pool(ExecutorService pool) {
-        if (pool == null) throw new NullPointerException("pool");
-        return pool;
+        return new TaskExecutor(Objects.requireNonNull(pool, "pool"), name == null ? null : Name.intern(name, false));
     }
 
     /** Thread CPU time, in a holder of its own: without {@code java.management} every read is -1 (not measured). */
@@ -534,11 +525,10 @@ public final class Tempo {
             root = new Trace(this);
         }
 
-        /** {@code zero}: the clock read as {@link Tempo#trace} was entered, the zero point and the root's start. */
-        Context(Options o) { // tests: a context without a trace, its zero point now
-            this(o, o.clock.getAsLong());
-        }
+        /** Tests: a context without a trace, its zero point now. */
+        Context(Options o) { this(o, o.clock.getAsLong()); }
 
+        /** {@code zero}: the clock read as {@link Tempo#trace} was entered, the zero point and the root's start. */
         Context(Options o, long zero) {
             epoch = zero;
             wall = o.wallClock.getAsLong();
@@ -613,7 +603,10 @@ public final class Tempo {
             return n;
         }
 
-        /** {@link Snapshot#total} read in place; a read racing {@link #release()} is thrown away, as a Snapshot's. */
+        /**
+         * {@link Snapshot#total} read in place, allocating only the result; a read racing {@link #release()} is
+         * thrown away, as a Snapshot's.
+         */
         Total total(int id) {
             if (released) return Total.EMPTY;
             long count = 0, sum = 0, min = Long.MAX_VALUE, max = 0, waitSum = 0, waitMax = 0;
@@ -625,7 +618,7 @@ public final class Tempo {
                     Rows[] rs = l.rowChunks();
                     Events[] es = l.eventChunks();
                     for (int r = 0; r < rows; r++) {
-                        long d = Lane.counted(rs[r >>> Lane.CHUNK_BITS], r & Lane.MASK, id);
+                        long d = Lane.counted(rs, r, id);
                         if (d == Lane.OPEN) continue;
                         count++;
                         sum += d;
@@ -659,14 +652,12 @@ public final class Tempo {
         /** The totals of {@code id} in nested Trace Block {@code block}, read via {@link Reach}; as racy as {@link #total(int)}. */
         Total total(int id, Trace block) {
             if (released) return Total.EMPTY;
-            long[] sum = {0, 0, Long.MAX_VALUE, 0, 0, 0}; // count, sum, min, max, waitSum, waitMax
+            long[] sum = Totals.sums();
             try {
                 if (block.row == Lane.FRAME) { // cut off: no rows, only the events of its lane written in it
                     Lane l = block.lane;
                     if (!l.retired()) {
-                        long commit = l.committed();
-                        int to = block.endedAt();
-                        to = to < 0 ? (int) commit : Math.min(to, (int) commit);
+                        int to = block.eventsTo((int) l.committed());
                         Events[] es = l.eventChunks();
                         for (int e = block.eventsBefore(); e < to; e++) {
                             Events c = es[e >>> Lane.CHUNK_BITS];
@@ -684,7 +675,7 @@ public final class Tempo {
                 throw e;
             }
             VarHandle.acquireFence();
-            return released ? Total.EMPTY : Totals.merge(block.totals, id, sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]);
+            return released ? Total.EMPTY : Totals.merge(block.totals, id, sum);
         }
 
         /**
@@ -887,25 +878,15 @@ public final class Tempo {
                 Rows[] rs = l.rowChunks(); // after the commit, read in of()
                 Events[] es = l.eventChunks();
                 for (int r = from[k]; r < to[k]; r++) {
-                    if (!has(k, r)) continue;
-                    long d = Lane.counted(rs[r >>> Lane.CHUNK_BITS], r & Lane.MASK, id);
-                    if (d == Lane.OPEN) continue;
-                    sum[0]++;
-                    sum[1] += d;
-                    sum[2] = Math.min(sum[2], d);
-                    sum[3] = Math.max(sum[3], d);
+                    long d = has(k, r) ? Lane.counted(rs, r, id) : Lane.OPEN;
+                    if (d != Lane.OPEN) Totals.occurrence(sum, d);
                 }
                 for (int e = events[k]; e < eventsTo[k]; e++) { // every task row, begun or cancelled, has one QWAIT
                     Events c = es[e >>> Lane.CHUNK_BITS];
                     int i = e & Lane.MASK, r = c.row[i], key = c.key[i], kind = key & KIND_MASK;
                     if (!has(k, r)) continue; // an ADD without an anchor (row -1) is not in a nested Trace Block's subtree
-                    if (kind == QWAIT && Lane.nameOf(rs, r) == id) {
-                        long w = c.value[i];
-                        sum[4] += w;
-                        sum[5] = Math.max(sum[5], w);
-                    } else if ((kind == ADD || kind == ADD_WAIT) && addName(key) == id) {
-                        added(key, c.value[i], sum);
-                    }
+                    if (kind == QWAIT && Lane.nameOf(rs, r) == id) Totals.waited(sum, c.value[i]);
+                    else if ((kind == ADD || kind == ADD_WAIT) && addName(key) == id) added(key, c.value[i], sum);
                 }
             }
         }
@@ -969,6 +950,28 @@ public final class Tempo {
                 max(c, b + MIN, Long.MAX_VALUE - nanos);
                 CELL.getAndAdd(c, b + COUNT, 1L);
             }
+        }
+
+        /** Sums of one name, by cell: an occurrence's count, sum, min (from {@link Long#MAX_VALUE}) and max, a queue wait's sum and max. */
+        static long[] sums() { return new long[] {0, 0, Long.MAX_VALUE, 0, 0, 0}; }
+
+        /** Adds an occurrence lasting {@code nanos} to {@code sums}. */
+        static void occurrence(long[] sums, long nanos) {
+            sums[COUNT]++;
+            sums[SUM] += nanos;
+            sums[MIN] = Math.min(sums[MIN], nanos);
+            sums[MAX] = Math.max(sums[MAX], nanos);
+        }
+
+        /** Adds a queue wait of {@code nanos} to {@code sums}. */
+        static void waited(long[] sums, long nanos) {
+            sums[WAIT_SUM] += nanos;
+            sums[WAIT_MAX] = Math.max(sums[WAIT_MAX], nanos);
+        }
+
+        /** The lane sums of {@code id} ({@link #sums()}) plus its entry in {@code totals}. */
+        static Total merge(Totals totals, int id, long[] s) {
+            return merge(totals, id, s[COUNT], s[SUM], s[MIN], s[MAX], s[WAIT_SUM], s[WAIT_MAX]);
         }
 
         /** The lane sums of {@code id} (min {@link Long#MAX_VALUE} at count 0) plus its entry in {@code totals}. */
@@ -1159,8 +1162,7 @@ public final class Tempo {
         int[] outerAt;
         Kit link; // the next kit in its slot's pool
 
-        Kit() {
-        }
+        Kit() {}
 
         /** Tests: directories of {@code chunks} entries to begin with, so that a few rows and events grow them. */
         Kit(int chunks) {
@@ -1631,13 +1633,14 @@ public final class Tempo {
         /**
          * Opens a span cut off, or with {@code t} not null a nested Trace Block: no row, and NO_ROW for all
          * that opens under it; its start kept in the handle, its duration and phases go to the totals of
-         * its scope only ({@link #end}). Counted as cut off; at the depth cap dropped ({@code t}: null).
+         * its scope only ({@link #end}). Counted as cut off; a span at the depth cap is dropped ({@link #nest}
+         * drops a nested Trace Block there before it comes here).
          */
         Span cut(Name n, Trace t) {
             int d = depth;
             if (d == MAX_DEPTH) {
                 dropped++;
-                return t == null ? NOOP : null;
+                return NOOP;
             }
             countCut(scope);
             if (t != null) enterScope(t, d);
@@ -2060,8 +2063,10 @@ public final class Tempo {
         /** Duration {@code dur} of a row that started at {@code start}, or while it is {@link #OPEN} its age at {@code now}. */
         static long duration(long dur, long start, long now) { return dur != OPEN ? dur : Math.max(0, now - start); }
 
-        /** What row {@code i} of chunk {@code c} adds to the totals of {@code id}: its duration, or {@link #OPEN}. */
-        static long counted(Rows c, int i, int id) {
+        /** What row {@code r} of directory {@code rows} adds to the totals of {@code id}: its duration, or {@link #OPEN}. */
+        static long counted(Rows[] rows, int r, int id) {
+            Rows c = rows[r >>> CHUNK_BITS];
+            int i = r & MASK;
             return c.name[i] != id || (c.flags[i] & (HANDOFF | UNRUN)) != 0 ? OPEN : (long) DUR.getOpaque(c.dur, i);
         }
 
@@ -2389,7 +2394,7 @@ public final class Tempo {
             from = new int[rows + 1];
             // of a nested Trace Block cut off, the events from its opening to its end, read with its key's depths
             boolean cut = block != null && block.row == Lane.FRAME;
-            int ended = cut ? block.endedAt() : -1, sumFrom = cut ? block.eventsBefore() : 0, sumTo = ended >= 0 ? ended : nEvents, sums = 0;
+            int sumFrom = cut ? block.eventsBefore() : 0, sumTo = cut ? block.eventsTo(nEvents) : nEvents, sums = 0;
             for (int e = 0; e < nEvents; e++) {
                 Events k = events[e >>> Lane.CHUNK_BITS];
                 int i = e & Lane.MASK, kind = k.key[i] & KIND_MASK, r = k.row[i];
@@ -2725,7 +2730,7 @@ public final class Tempo {
         public Total total(Name name) {
             if (name == null) return Total.EMPTY;
             int id = name.id;
-            long count = 0, sum = 0, min = Long.MAX_VALUE, max = 0, waitSum = 0, waitMax = 0;
+            long[] sum = Totals.sums();
             boolean[][] rowIn = subtree ? rowIn() : null;
             for (Shape s : shapes) {
                 if (s == null) continue;
@@ -2733,36 +2738,18 @@ public final class Tempo {
                 for (int r = 0; r < s.rows; r++) {
                     int f = s.flags[r];
                     if (s.name[r] != id || (f & HANDOFF) != 0 || in != null && !in[r]) continue;
-                    boolean task = (f & TASK) != 0;
-                    if (task) {
-                        long w = s.wait == null ? 0 : s.wait[r];
-                        waitSum += w;
-                        waitMax = Math.max(waitMax, w);
-                    }
+                    if ((f & TASK) != 0) Totals.waited(sum, s.wait == null ? 0 : s.wait[r]);
                     long d = s.dur[r];
-                    if (d == Lane.OPEN || (f & UNRUN) != 0) continue;
-                    count++;
-                    sum += d;
-                    min = Math.min(min, d);
-                    max = Math.max(max, d);
+                    if (d != Lane.OPEN && (f & UNRUN) == 0) Totals.occurrence(sum, d);
                 }
                 for (int e = 0; e < s.sumKey.length; e++) { // as Trace.total: what only the totals read
                     int r = s.sumRow[e], key = s.sumKey[e];
                     // a nested Trace Block's by its anchor; one cut off has no rows, its events were chosen as they were copied
                     if (addName(key) != id || in != null && !cut() && (r < 0 || r >= in.length || !in[r])) continue;
-                    long v = s.sumValue[e];
-                    if ((key & KIND_MASK) == ADD) {
-                        count++;
-                        sum += v;
-                        min = Math.min(min, v);
-                        max = Math.max(max, v);
-                    } else {
-                        waitSum += v;
-                        waitMax = Math.max(waitMax, v);
-                    }
+                    added(key, s.sumValue[e], sum);
                 }
             }
-            return Totals.merge(totals, id, count, sum, min, max, waitSum, waitMax);
+            return Totals.merge(totals, id, sum);
         }
 
         /** {@link #total(Name)} of the name {@code name}; empty for a name never interned. */
@@ -3810,14 +3797,20 @@ public final class Tempo {
             if (((int) RAN.getOpaque(this) & bit) == 0) RAN.getAndBitwiseOr(this, bit);
         }
 
-        /** The events of its lane before it opened. */
+        /** The events of its lane before it opened; 0 for a trace's root. */
         int eventsBefore() { return before; }
 
         /** Of a recorded nested Trace Block, {@link #closed} packed, or 0 while open. Any thread. */
         long closedAt() { return (long) CLOSED.getAcquire(this); }
 
-        /** Of a nested Trace Block cut off, the events of its lane as it ended ({@link #ended}), or -1 while open. Any thread. */
-        int endedAt() { return (int) RAN.getAcquire(this) - 1; }
+        /**
+         * Of a nested Trace Block cut off, where the events of its lane written in it end, at most {@code events}
+         * (the lane's commit): as it ended ({@link #ended}), or {@code events} while it is open. Any thread.
+         */
+        int eventsTo(int events) {
+            int ended = (int) RAN.getAcquire(this) - 1;
+            return ended < 0 ? events : Math.min(ended, events);
+        }
 
         /** Of a recorded nested Trace Block, the lanes by bit, see {@link #ran}. Any thread. */
         int lanesRan() { return (int) RAN.getAcquire(this); }
@@ -3954,14 +3947,11 @@ public final class Tempo {
         /** The labelled phases and wall time; of a nested Trace Block cut off, which has no row, the wall time alone. */
         Tops tops() {
             if (lane == null) return Tops.EMPTY;
-            if (row != Lane.FRAME) return lane.tops(row, labelsFrom());
+            if (row != Lane.FRAME) return lane.tops(row, eventsBefore());
             Tops t = new Tops();
             t.total = elapsedNanos();
             return t;
         }
-
-        /** The first event of its lane that can label one of its phases: {@link #eventsBefore} of a nested Trace Block, 0 for a trace's root. */
-        int labelsFrom() { return up != null ? eventsBefore() : 0; }
 
         /**
          * Passes {@code <label>: } and the {@link #toRuntime(int) toRuntime(-1)} text to {@code out} as one
@@ -4347,7 +4337,6 @@ public final class Tempo {
             if (l != null && Thread.currentThread() == owner && depth < l.depth && l.handles[depth] == this) l.close(depth);
             else if (!(this instanceof Trace) || Thread.currentThread() != owner) live(); // counts the misuse
         }
-
 
         /** Owner thread and still open. */
         private boolean live() {
