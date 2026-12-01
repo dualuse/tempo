@@ -3311,8 +3311,8 @@ public final class Tempo {
      * </ol>
      * The tables shrink to what the remaining records use. A record left out counts as dropped, an
      * aggregate by its count, which then no longer counts as folded. A step with too many records left to
-     * fit is not written, so a large value is written only near its last steps. It reads only values its
-     * own encoder wrote, so it checks nothing.
+     * fit is not written, so a large value is written only near its last steps. It reads only values
+     * {@link Header#write} wrote, so it checks nothing, and those have no aggregates: only its folds make them.
      */
     static final class Ladder {
         private static final int F = 1, P = 64; // failed, phase
@@ -3326,7 +3326,12 @@ public final class Tempo {
         private int pos, attrs;
         private final int[] depth, parent, name, thread, flags, attrFrom, attrTo;
         // wait: -1 for none (an aggregate's wait sum); cpu: -1 for none; count: 0 for a single record
-        private final long[] start, dur, wait, waitMax, cpu, count, min, max, extent, maxAt;
+        private final long[] start, dur, wait, cpu, count;
+        // An aggregate's other fields, FIELDS longs from agg[record] in aggs: only aggregates have them, few of the records
+        private static final int MIN = 0, MAX = 1, EXTENT = 2, MAX_AT = 3, WAIT_MAX = 4, FIELDS = 5;
+        private final int[] agg; // by record: where its aggregate fields start in aggs, while its count is not 0
+        private long[] aggs = new long[16 * FIELDS];
+        private int aggsUsed;
         private int[] attrKey = new int[16], valueFrom = new int[16], valueTo = new int[16];
         private final boolean[] removed;
         private final int[] kept; // the records not removed as of the last compact(), in order: keptCount of them
@@ -3371,13 +3376,9 @@ public final class Tempo {
             start = new long[n];
             dur = new long[n];
             wait = new long[n];
-            waitMax = new long[n];
             cpu = new long[n];
             count = new long[n];
-            min = new long[n];
-            max = new long[n];
-            extent = new long[n];
-            maxAt = new long[n];
+            agg = new int[n];
             removed = new boolean[n];
             nameNew = new int[names.length];
             nameOrder = new int[names.length];
@@ -3396,24 +3397,10 @@ public final class Tempo {
                 pos++;
                 dur[i] = num();
                 thread[i] = d == 0 ? 0 : thread[parent[i]];
-                wait[i] = waitMax[i] = cpu[i] = -1;
+                wait[i] = cpu[i] = -1;
                 if (at('@')) thread[i] = at('_') ? -1 : (int) num();
-                if (at('~')) {
-                    wait[i] = num();
-                    if (at('.')) waitMax[i] = num();
-                }
+                if (at('~')) wait[i] = num();
                 if (at('*')) cpu[i] = num();
-                if (at('+')) {
-                    count[i] = num();
-                    pos++;
-                    min[i] = num();
-                    pos++;
-                    max[i] = num();
-                    pos++;
-                    extent[i] = num();
-                    pos++;
-                    maxAt[i] = num();
-                }
                 if (at('^')) for (int k; pos < e && (k = Header.FLAG_CHARS.indexOf(value.charAt(pos))) >= 0; pos++) flags[i] |= 1 << k;
                 attrFrom[i] = attrs;
                 while (at(':')) {
@@ -3479,11 +3466,20 @@ public final class Tempo {
 
         private boolean waits(int r) { return wait[r] >= 0; }
 
+        /** New aggregate fields for record {@code r}, which a fold makes an aggregate: where they start in {@code aggs}. */
+        private int slot(int r) {
+            if (aggsUsed == aggs.length) aggs = Arrays.copyOf(aggs, 2 * aggs.length);
+            agg[r] = aggsUsed;
+            aggsUsed += FIELDS;
+            return agg[r];
+        }
+
         /**
          * Step 1's groups: the children of one parent with one name, handoffs (records with a queue wait)
          * apart from the rest, phases never. Each lists its first record, then those it folds: all but the
-         * failed single records and the slowest single one (the first of equals). Only groups that fold two
-         * or more, the most first, then by their first record.
+         * failed records and the slowest one (the first of equals). Only groups that fold two or more, the
+         * most first, then by their first record. No record is an aggregate yet, and none is in two groups,
+         * so each fold folds single records only.
          */
         private int[][] groups() {
             // The records but phases ordered by (parent, name, waits, record): the key packed in a long, then its
@@ -3496,71 +3492,72 @@ public final class Tempo {
                 at[m] = i;
                 key[m++] = (long) parent[i] << 32 | (long) name[i] << 1 | (waits(i) ? 1 : 0);
             }
-            long[] sorted = Arrays.copyOf(key, m), by = new long[m];
+            long[] sorted = Arrays.copyOf(key, m), by = key; // by: each key's rank and record, in place of the key
             Arrays.sort(sorted);
             for (int k = 0; k < m; k++) by[k] = (long) Arrays.binarySearch(sorted, key[k]) << 32 | at[k];
-            Arrays.sort(by);
+            Arrays.sort(by, 0, m);
             List<int[]> groups = new ArrayList<>();
             for (int i = 0, j; i < m; i = j) {
                 for (j = i + 1; j < m && by[j] >>> 32 == by[i] >>> 32; j++) ;
                 int slowest = -1;
                 for (int k = i; k < j; k++) {
                     int r = (int) by[k];
-                    if (count[r] == 0 && (slowest < 0 || dur[r] > dur[slowest])) slowest = r;
+                    if (slowest < 0 || dur[r] > dur[slowest]) slowest = r;
                 }
-                int[] g = new int[j - i + 1];
                 int size = 1;
+                for (int k = i; k < j; k++) if (folds((int) by[k], slowest)) size++;
+                if (size <= 2) continue;
+                int[] g = new int[size];
                 g[0] = (int) by[i];
-                for (int k = i; k < j; k++) {
-                    int r = (int) by[k];
-                    if (r != slowest && (count[r] > 0 || (flags[r] & F) == 0)) g[size++] = r;
-                }
-                if (size > 2) groups.add(Arrays.copyOf(g, size));
+                size = 1;
+                for (int k = i; k < j; k++) if (folds((int) by[k], slowest)) g[size++] = (int) by[k];
+                groups.add(g);
             }
             groups.sort((a, c) -> a.length != c.length ? c.length - a.length : a[0] - c[0]);
             return groups.toArray(new int[0][]);
         }
 
-        /** Folds group {@code g} into its first record, dropping their subtrees; false if already dropped. */
+        /** Whether record {@code r} of a group folds: all but the failed records and the group's slowest one. */
+        private boolean folds(int r, int slowest) { return r != slowest && (flags[r] & F) == 0; }
+
+        /** Folds group {@code g}, single records, into its first record, dropping their subtrees; false if already dropped. */
         private boolean fold(int[] g) {
             int t = g[1], th = thread[t], fl = -1;
             if (removed[t]) return false;
-            long c = 0, sum = 0, lo = Long.MAX_VALUE, hi = -1, end = 0, slowAt = 0, waitSum = 0, waitHi = 0, cpuSum = -1;
+            long sum = 0, lo = Long.MAX_VALUE, hi = -1, end = 0, slowAt = 0, waitSum = 0, waitHi = 0, cpuSum = -1;
             for (int k = 1; k < g.length; k++) {
                 int r = g[k];
-                boolean agg = count[r] > 0;
-                long longest = agg ? max[r] : dur[r];
-                if (longest > hi) {
-                    hi = longest;
-                    slowAt = agg ? start[r] + maxAt[r] : start[r];
+                if (dur[r] > hi) {
+                    hi = dur[r];
+                    slowAt = start[r];
                 }
-                c += agg ? count[r] : 1;
                 sum += dur[r];
-                lo = Math.min(lo, agg ? min[r] : dur[r]);
-                end = Math.max(end, agg ? start[r] + extent[r] : start[r] + Math.max(0, wait[r]) + dur[r]);
+                lo = Math.min(lo, dur[r]);
+                end = Math.max(end, start[r] + Math.max(0, wait[r]) + dur[r]);
                 if (waits(r)) {
                     waitSum += wait[r];
-                    waitHi = Math.max(waitHi, agg ? waitMax[r] : wait[r]);
+                    waitHi = Math.max(waitHi, wait[r]);
                 }
                 if (cpu[r] >= 0) cpuSum = Math.max(0, cpuSum) + cpu[r];
                 if (thread[r] != th) th = -1;
                 fl &= flags[r];
-                if (!agg) folded++;
                 for (int i = r + 1; i < n && depth[i] > depth[r]; i++) if (!removed[i]) remove(i);
                 if (r != t) {
                     removed[r] = true;
                     alive--;
                 }
             }
-            count[t] = c;
+            int a = slot(t);
+            count[t] = g.length - 1;
+            folded += count[t];
             dur[t] = sum;
-            min[t] = lo;
-            max[t] = hi;
-            extent[t] = end - start[t];
-            maxAt[t] = slowAt - start[t];
+            aggs[a + MIN] = lo;
+            aggs[a + MAX] = hi;
+            aggs[a + EXTENT] = end - start[t];
+            aggs[a + MAX_AT] = slowAt - start[t];
             if (waits(t)) {
                 wait[t] = waitSum;
-                waitMax[t] = waitHi;
+                aggs[a + WAIT_MAX] = waitHi;
             }
             cpu[t] = cpuSum;
             thread[t] = th;
@@ -3655,7 +3652,13 @@ public final class Tempo {
                     if (thread[i] < 0) b.append("@_");
                     else Header.b36(b.append('@'), threadNew[thread[i]]);
                 }
-                Header.tail(b, waits(i), count[i] > 0, wait[i], waitMax[i], cpu[i], count[i], min[i], max[i], extent[i], maxAt[i], flags[i]);
+                if (count[i] > 0) {
+                    int a = agg[i];
+                    Header.tail(b, waits(i), true, wait[i], aggs[a + WAIT_MAX], cpu[i], count[i], aggs[a + MIN], aggs[a + MAX],
+                            aggs[a + EXTENT], aggs[a + MAX_AT], flags[i]);
+                } else {
+                    Header.tail(b, waits(i), false, wait[i], -1, cpu[i], 0, 0, 0, 0, 0, flags[i]);
+                }
                 for (int a = attrFrom[i]; a < attrTo[i] && attributes; a++) {
                     Header.b36(b.append(':'), nameNew[attrKey[a]]).append('=').append(value, valueFrom[a], valueTo[a]);
                 }
