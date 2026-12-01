@@ -13,7 +13,8 @@ Two shapes, both produced by a small discrete-event simulation of thread pools:
             not cancelled and show up as never-started "n"), then encode.
             Background jobs from other requests occupy the cpu pool according
             to --saturation, so queue wait grows when the pool is overloaded.
-            Detail spans beyond --budget fold into aggregates.
+            Detail spans beyond --detail fold into aggregates, as the ladder
+            (FORMAT.md 7.1) folds same-name siblings to fit a byte limit.
 
   pipeline  PUT /video with a 4-stage frame pipeline (read, decode, describe,
             store) across io and cpu pools, with per-stage aggregates, in the
@@ -181,18 +182,18 @@ def handoff_span(job, render, tid):
                 flags="f" if job.failed else "", attrs=attrs)
 
 
-def fold(parent, spans, budget):
-    """Attach spans to parent: the first `budget` ones individually, the rest folded
+def fold(parent, spans, detail):
+    """Attach spans to parent: the first `detail` ones individually, the rest folded
     into one aggregate per (name, flag). Failed and open spans always stay individual;
     cancelled and never-started ones fold into aggregates flagged c or n.
-    Returns (budget left, number folded)."""
+    Returns (detail left, number folded)."""
     groups = {}
     order = []
     for s in sorted(spans, key=lambda s: s.start):
         if "f" in s.flags or "o" in s.flags:
             parent.add(s)
-        elif budget > 0:
-            budget -= 1
+        elif detail > 0:
+            detail -= 1
             parent.add(s)
         else:
             key = (s.name, s.flags)
@@ -217,7 +218,7 @@ def fold(parent, spans, budget):
         cpu = sum(s.cpu for s in g if s.cpu is not None) if any(s.cpu is not None for s in g) else None
         thread = threads.pop() if len(threads) == 1 else -1
         parent.add(Span(name, first, sum(s.dur for s in g), thread, cpu=cpu, agg=agg, flags=flags))
-    return budget, folded
+    return detail, folded
 
 
 def to_doc(root, threads, wall, folded=0, dropped=0, live=()):
@@ -279,7 +280,7 @@ def lognorm(rng, median, sigma):
 
 # ---------------------------------------------------------------- find
 
-def find_trace(seed=1, candidates=40, cpu=4, io=8, saturation=0.5, budget=48, crops=None,
+def find_trace(seed=1, candidates=40, cpu=4, io=8, saturation=0.5, detail=48, crops=None,
                collections=None, shared_pool=False, need=2, window=None, leaky_cancel=False):
     rng = random.Random(seed)
     sim = Sim()
@@ -400,10 +401,10 @@ def find_trace(seed=1, candidates=40, cpu=4, io=8, saturation=0.5, budget=48, cr
     render = t + d + 30
 
     sim.run_to(render)
-    return build_find(rng, request_thread, pools, jobs, phases, waits, render, budget, seed)
+    return build_find(rng, request_thread, pools, jobs, phases, waits, render, detail, seed)
 
 
-def build_find(rng, request_thread, pools, jobs, phases, waits, render, budget, seed):
+def build_find(rng, request_thread, pools, jobs, phases, waits, render, detail, seed):
     th = Threads(request_thread, pools)
     for _, j in jobs:
         if j.start is not None and j.start <= render:
@@ -431,7 +432,7 @@ def build_find(rng, request_thread, pools, jobs, phases, waits, render, budget, 
         if "o" in s.flags:
             live.add(s.thread)
         spans.append(s)
-    _, folded = fold(root, spans, budget)
+    _, folded = fold(root, spans, detail)
     wall = WALL_BASE + seed * 7919
     return to_doc(root, names, wall, folded=folded, live=live)
 
@@ -442,7 +443,7 @@ STAGES = [("read", "io", 2500, 0.08), ("decode", "cpu", 5200, 0.97),
           ("describe", "cpu", 9000, 0.97), ("store", "io", 1800, 0.1)]
 
 
-def pipeline_trace(seed=1, frames=120, cpu=4, io=4, saturation=0.3, budget=32, inflight=8):
+def pipeline_trace(seed=1, frames=120, cpu=4, io=4, saturation=0.3, detail=32, inflight=8):
     rng = random.Random(seed)
     sim = Sim()
     cpu_pool, io_pool = Pool("cpu", cpu), Pool("io", io)
@@ -500,21 +501,21 @@ def pipeline_trace(seed=1, frames=120, cpu=4, io=4, saturation=0.3, budget=32, i
     root.add(Span("await", pstart + 5 + 3 * min(inflight, frames), end - pstart - 3 * min(inflight, frames),
                   None, flags="w"))
     spans = [handoff_span(j, render, lambda job: index[(job.pool, job.thread)]) for j in jobs]
-    _, folded = fold(root, spans, budget)
+    _, folded = fold(root, spans, detail)
     return to_doc(root, names, WALL_BASE + seed * 7919, folded=folded)
 
 
 # ---------------------------------------------------------------- output
 
 def fit(make, max_bytes, **kw):
-    """Lower the span budget until the header fits (ladder step 1: fold more)."""
-    budget = kw.pop("budget")
+    """Lower the detail until the header fits (ladder step 1: fold more)."""
+    detail = kw.pop("detail")
     while True:
-        doc = make(budget=budget, **kw)
+        doc = make(detail=detail, **kw)
         header = tempo_ref.encode(doc)
-        if max_bytes <= 0 or len(header) <= max_bytes or budget == 0:
+        if max_bytes <= 0 or len(header) <= max_bytes or detail == 0:
             return doc, header
-        budget = max(0, budget - 4)
+        detail = max(0, detail - 4)
 
 
 def write_pair(base, doc, header):
@@ -528,14 +529,14 @@ def write_pair(base, doc, header):
 
 
 SAMPLES = [
-    ("small", find_trace, dict(seed=7, candidates=6, cpu=4, io=4, saturation=0.2, budget=64, crops=1, collections=2)),
-    ("find-healthy", find_trace, dict(seed=11, candidates=48, cpu=8, io=8, saturation=0.3, budget=48)),
-    ("find-saturated", find_trace, dict(seed=11, candidates=48, cpu=4, io=8, saturation=1.05, budget=48, leaky_cancel=True)),
-    ("pipeline", pipeline_trace, dict(seed=5, frames=120, cpu=4, io=4, saturation=0.4, budget=24)),
-    ("diff/before", find_trace, dict(seed=21, candidates=48, cpu=6, io=6, saturation=0.9, budget=40, shared_pool=True)),
-    ("diff/after", find_trace, dict(seed=21, candidates=48, cpu=6, io=6, saturation=0.9, budget=40)),
+    ("small", find_trace, dict(seed=7, candidates=6, cpu=4, io=4, saturation=0.2, detail=64, crops=1, collections=2)),
+    ("find-healthy", find_trace, dict(seed=11, candidates=48, cpu=8, io=8, saturation=0.3, detail=48)),
+    ("find-saturated", find_trace, dict(seed=11, candidates=48, cpu=4, io=8, saturation=1.05, detail=48, leaky_cancel=True)),
+    ("pipeline", pipeline_trace, dict(seed=5, frames=120, cpu=4, io=4, saturation=0.4, detail=24)),
+    ("diff/before", find_trace, dict(seed=21, candidates=48, cpu=6, io=6, saturation=0.9, detail=40, shared_pool=True)),
+    ("diff/after", find_trace, dict(seed=21, candidates=48, cpu=6, io=6, saturation=0.9, detail=40)),
 ] + [("batch/find-%02d" % (i + 1), find_trace,
-      dict(seed=100 + i, candidates=40, cpu=4, io=8, saturation=0.8, budget=40)) for i in range(30)]
+      dict(seed=100 + i, candidates=40, cpu=4, io=8, saturation=0.8, detail=40)) for i in range(30)]
 
 
 def write_samples(out, max_bytes):
@@ -558,7 +559,7 @@ def main(argv=None):
     ap.add_argument("--io", type=int, default=8, help="io pool size")
     ap.add_argument("--saturation", type=float, default=0.5,
                     help="background utilisation of the cpu pool by other requests (>1 overloads it)")
-    ap.add_argument("--budget", type=int, default=48, help="individual detail spans before folding")
+    ap.add_argument("--detail", type=int, default=48, help="individual detail spans before folding")
     ap.add_argument("--shared-pool", action="store_true", help="find: run io work on the cpu pool too")
     ap.add_argument("--leaky-cancel", action="store_true",
                     help="find: early exit cancels queued loads only; queued matches run on as stragglers")
@@ -582,11 +583,11 @@ def main(argv=None):
         return 0
     if a.mode == "find":
         doc, header = fit(find_trace, a.max_bytes, seed=a.seed, candidates=a.candidates, cpu=a.cpu, io=a.io,
-                          saturation=a.saturation, budget=a.budget, shared_pool=a.shared_pool,
+                          saturation=a.saturation, detail=a.detail, shared_pool=a.shared_pool,
                           leaky_cancel=a.leaky_cancel)
     else:
         doc, header = fit(pipeline_trace, a.max_bytes, seed=a.seed, frames=a.frames, cpu=a.cpu, io=a.io,
-                          saturation=a.saturation, budget=a.budget)
+                          saturation=a.saturation, detail=a.detail)
     if a.link is not None:
         try:
             text = tempo_ref.encode_link(header, base=a.link or tempo_ref.default_base()) + "\n"

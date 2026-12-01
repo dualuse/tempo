@@ -33,7 +33,7 @@ import java.util.function.Predicate;
  * task objects; blocking waits; a hot loop of spans, all of them rows within the limit; an early exit that takes
  * back every task that has not begun ({@code Task.cancel()} either wins, and the task never runs, or
  * loses to a task already running); a straggler; and the four response headers. It puts together what
- * {@code WorkerPool}, {@code BudgetAndFolding} and {@code ResponseHeaders} show one at a time.
+ * {@code WorkerPool}, {@code LimitAndCutOff} and {@code ResponseHeaders} show one at a time.
  *
  * <pre>
  * ./gradlew -q demo -Pdemo=SearchRequest                   the story and the response

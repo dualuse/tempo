@@ -23,8 +23,9 @@ import java.util.concurrent.LinkedBlockingQueue;
  * each worker records one lane. It also shows per-frame spans that run past the trace's limit and are
  * cut off, counted in the totals only, end of stream with poison pills, a summary for the response body
  * built from {@code t.total(name)} (count, sum, mean and slowest), a header kept to its byte limit by
- * folding, and backpressure as {@code waiting()} spans that show where the pipeline is throttled. The header's aggregates carry count, sum, min and max. It builds on {@code
- * WorkerPool} and {@code MetricsAndTotals}.
+ * folding at output, and backpressure as {@code waiting()} spans that show where the pipeline is
+ * throttled. The header's aggregates carry count, sum, min and max. It builds on {@code WorkerPool} and
+ * {@code MetricsAndTotals}.
  *
  * <pre>
  * ./gradlew -q demo -Pdemo=IngestPipeline                      the story, the response and its body
@@ -62,10 +63,10 @@ public final class IngestPipeline {
     static final int READ_MS = 1, DECODE_US = 1_500, DESCRIBE_US = 4_000, STORE_US = 100, FLUSH_MS = 3;
 
     /**
-     * Rows drawn one by one; past them spans are cut off. 120 frames make over 480 spans, so the limit
-     * keeps the trace bounded however long the stream is. It still records more than a
-     * header of {@link #HEADER_BYTES} can hold, so the header folds further. Lenient: in strict mode a span
-     * past the limit throws.
+     * Rows a trace records at most; past them spans are cut off. 120 frames make over 480 spans, so the
+     * limit keeps the trace bounded however long the stream is. It still records more than a header of
+     * {@link #HEADER_BYTES} can hold, so the ladder folds the header at output. Lenient: in strict mode a
+     * span past the limit throws.
      */
     static final int LIMIT = 320, HEADER_BYTES = 3_000;
 

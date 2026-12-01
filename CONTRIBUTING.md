@@ -21,29 +21,33 @@ node tests/check_site_headless.mjs   # Tempo Timeline in headless Chrome: sample
 - **One file.** The library is `Tempo.java`. It targets Java 11 and has no runtime dependencies.
 - **Four cost promises.** They are gates, not goals, and `./gradlew jmhGate` (`CostGate.java`)
   checks each one; see [BENCHMARKS.md](BENCHMARKS.md).
-  1. A recorded span allocates 0 B once warm: its handle comes from the thread's pool. So do
-     phases, attributes and flags.
+  1. A recorded span allocates 0 B once warm: its handle comes from the thread's pool, its row
+     from the lane's pooled chunks, which grow with the trace and go back to the pool when it is
+     released. So do phases, attributes and flags, also in a trace of 100,000 spans.
   2. A task allocates one object, itself: the `RunnableTask`, `CallableTask` or supplier task,
      which through `Tempo.executor` is also the `Future`. Running it allocates nothing, on the
      submitting thread or on a thread of its own once that thread has its lane in the trace; the
      lane, set up once per trace and thread, reuses the arrays of the thread's earlier lanes.
-  3. A span past the budget, cut off and counted in the totals of its name only, allocates 0 B
-     and costs at most 6.4 times one `System.nanoTime()` through the static API, measured in the
-     same run.
+  3. A span past the limit (`Options.limit`), cut off and counted in the totals of its name
+     only, allocates 0 B and costs at most 6.4 times one `System.nanoTime()` through the static
+     API, measured in the same run.
   4. A recorded span through the static API costs at most 6.4 times one `System.nanoTime()`,
      measured in the same run.
 
-  The promises hold with a self-contained block (a nested trace) open as well: a recorded span,
-  a span cut off or an `add` inside a block allocates nothing, a task its one object, and a
-  nested trace one object, its `Trace`, which is both the block's span and its scope. What only
-  a block's totals read (its spans and tasks cut off, its `add`s) is an event on its lane, in the
-  lane's pooled chunks, so a block called many times per trace allocates per call its `Trace`
-  only, and a call costs the same however many came before, while the lane has room for those
-  events (fewer events of any kind than four per row and 4,096 besides). Past that room, and for an
-  `add` to a nested Trace Block from a task of a nested Trace Block inside it on another thread,
-  they go to lane-less totals that each nested Trace Block allocates once. Without a block the
-  recording path pays nothing for blocks; with one, at most the scope bookkeeping. Reading a
-  block's totals is as large as the block, not the trace.
+  The promises hold with a nested Trace Block (a trace started while another trace is open on
+  the thread) open as well: a recorded span, a span cut off or an `add` inside a nested Trace
+  Block allocates nothing, a task its one object, and a nested Trace Block one object, its
+  `Trace`, which is both its span and its scope. What only a nested Trace Block's totals read
+  (its spans and tasks cut off, its `add`s) is an event on its lane, in the lane's pooled chunks,
+  so a nested Trace Block called many times per trace allocates per call its `Trace` only, and a
+  call costs the same however many came before, while the lane has room for those events (fewer
+  events of any kind than four per row and 4,096 besides). Past that room, and for an `add` to a
+  nested Trace Block from a task of a nested Trace Block inside it on another thread, they go to
+  lane-less totals that each nested Trace Block allocates once. Without a nested Trace Block the
+  recording path pays nothing for them; with one, at most the scope bookkeeping. Reading a nested
+  Trace Block's totals is as large as the nested Trace Block, not the trace. A render of a large
+  trace stays within a gated number of bytes per row, and its time grows about linearly with
+  the rows.
 
   A change that cannot keep a promise is discussed first; a gate is never loosened to let it
   pass. Rendering may allocate its output, within the ceilings of the gate.

@@ -266,7 +266,7 @@ class HeaderTest {
 
     /** Tasks past the limit are cut off with the tasks submitted in them: none is drawn, all count as dropped. */
     @Test
-    void tasksPastTheBudgetAreCutOffAndCountAsDropped() {
+    void tasksPastTheLimitAreCutOffAndCountAsDropped() {
         Trace t = Tempo.trace(SEARCH, opts().limit(0).cpu(false));
         for (int i = 0; i < 3; i++) {
             clock.add(1000);

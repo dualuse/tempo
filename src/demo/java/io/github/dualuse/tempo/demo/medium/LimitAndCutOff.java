@@ -22,8 +22,8 @@ import java.util.Locale;
  * the trace drew. The hot loop uses a {@code Tempo.name} constant, which needs no lookup per span.
  *
  * <pre>
- * ./gradlew -q demo -Pdemo=BudgetAndFolding                     three requests, then the first response
- * ./gradlew -q demo -Pdemo=BudgetAndFolding | tools/tempo --tree   or --agg, or open the printed Tempo-Link
+ * ./gradlew -q demo -Pdemo=LimitAndCutOff                       three requests, then the first response
+ * ./gradlew -q demo -Pdemo=LimitAndCutOff | tools/tempo --tree     or --agg, or open the printed Tempo-Link
  * </pre>
  *
  * Look for: the header size of each request in the story; in the response, {@code x=} with the score rows
@@ -31,8 +31,8 @@ import java.util.Locale;
  * {@code p99} on {@code rank}, which a request without opt-in does not compute.
  */
 @SuppressWarnings("try") // blocks that only time their work never name the span; see src/demo/README.md
-public final class BudgetAndFolding {
-    private BudgetAndFolding() {
+public final class LimitAndCutOff {
+    private LimitAndCutOff() {
     }
 
     static final Tempo.Name SEARCH = Tempo.name("GET /search"), PARSE = Tempo.name("parse"),

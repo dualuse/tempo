@@ -23,7 +23,7 @@ import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** The byte-budget ladder of FORMAT.md §7.1. */
+/** The ladder of FORMAT.md §7.1, which fits a value to its byte limit. */
 class LadderTest {
 
     @AfterEach

@@ -48,7 +48,7 @@ import java.util.zip.Deflater;
  *         s.set("bytes", image.length);
  *     }
  * }
- * response.header("Tempo-Timing", t.toHeader()); // after the block: the root has closed
+ * response.header("Tempo-Timing", t.toHeader()); // after the try block: the root has closed
  * t.release();
  * }</pre>
  *
@@ -58,7 +58,10 @@ import java.util.zip.Deflater;
  * everything under it: not drawn, but still counted in the totals, a task with its queue wait, and
  * counted as cut off ({@link Trace#cutOff()}). A task begun or cancelled on a thread past the trace's limit
  * of lanes ({@link Options#lanes(int)}) is cut off too, but counts in the totals only with its queue wait
- * and its body's run, not with what opens in it. In strict mode a record past either limit throws instead.
+ * and its body's run (none for {@link Task#tryBegin()}), not with what opens in it. In strict mode a record
+ * past either limit throws instead. A span, task or nested Trace Block opened while 35 records of the trace
+ * are open on its thread (the depth cap) is dropped: not drawn, not cut off, and not in the totals but for
+ * a task's queue wait.
  *
  * <p><b>Handles.</b> A {@link Span} is a handle that only its lane's owner thread may use. A recorded
  * span has a handle of its own for the whole trace, so {@code set}, {@code fail} and {@code cancel} after
@@ -76,8 +79,8 @@ import java.util.zip.Deflater;
  *
  * <p>Work for another thread is a {@link Task}: {@link #runnable}, {@link #callable} or {@link
  * #supplier} where it is submitted, or a {@link #executor} that makes one of every submit; it records its
- * queue wait. A trace started inside another one is a self-contained block (see {@link Trace}). Build
- * with {@code -Xlint} and a span opened by try-with-resources but not used in its block warns; {@code
+ * queue wait. A trace started inside another one is a nested Trace Block (see {@link Trace}). Build
+ * with {@code -Xlint} and a span opened by try-with-resources but not used in its try block warns; {@code
  * @SuppressWarnings("try")} silences it, or {@link #run} and {@link #call} are the compact form.
  */
 public final class Tempo {
@@ -152,7 +155,7 @@ public final class Tempo {
      * Starts a trace whose root span is opened on the calling thread; the {@code Trace} is that span. The
      * clock is read first, before anything else (not even a class Tempo loads on first use): that reading
      * is the trace's zero point and the root's start, so all of Tempo's setup is counted in the root's time.
-     * On a thread inside a trace already it opens a self-contained block of that trace instead (see {@link
+     * On a thread inside a trace already it opens a nested Trace Block of that trace instead (see {@link
      * Trace}). A trace left open on a pool thread takes in every later trace there: close each one.
      */
     public static Trace trace(Name name, Options options) {
@@ -379,8 +382,8 @@ public final class Tempo {
      * setting derived from it never leaks back:
      *
      * <pre>{@code
-     * static final Tempo.Options BLOCK = Tempo.Options.DEFAULTS.headerBytes(1024).strict(true);
-     * static final Tempo.Options DEBUG = BLOCK.cpu(true); // BLOCK still takes the trace's CPU setting
+     * static final Tempo.Options COMPONENT = Tempo.Options.DEFAULTS.headerBytes(1024).strict(true);
+     * static final Tempo.Options DEBUG = COMPONENT.cpu(true); // COMPONENT still takes the trace's CPU setting
      * }</pre>
      *
      * A nested Trace Block (see {@link Trace}) takes {@code clock}, {@code lanes} and {@code limit} from the
@@ -426,9 +429,9 @@ public final class Tempo {
          * a task two (its record at the submit and its run). Past the limit a span, phase, nested Trace Block
          * or task is cut off with everything under it: not drawn, but counted in the totals of its name (a
          * task with its queue wait) and as cut off ({@link Trace#cutOff()}, {@code x=} on the wire). With
-         * {@link #strict} the record past the limit throws instead. Lanes take the limit in blocks of {@code
+         * {@link #strict} the record past the limit throws instead. Lanes take the limit in batches of {@code
          * min(64, max(1, limit / 1024))} rows and give back what they hold when they go idle, so a trace may
-         * record fewer rows than its limit while a lane holds a block. Attributes and labels are kept while
+         * record fewer rows than its limit while a lane holds a batch. Attributes and labels are kept while
          * the lane they are written on holds fewer than 8 events per row and 8,192 besides; past that a {@code
          * set} or {@code label} is dropped and counted as dropped ({@code x=}).
          */
@@ -510,9 +513,9 @@ public final class Tempo {
 
         final long id, epoch, wall; // wall: epoch milliseconds at the start
         final LongSupplier clock, cpuClock;
-        final int maxLanes, limit, block; // block: the rows a lane takes of the limit at a time
+        final int maxLanes, limit, batch; // batch: the rows a lane takes of the limit at a time
         final AtomicInteger misuses = new AtomicInteger();
-        /** The trace's own scope, its root {@link Trace}, where every block's chain ({@link Trace#up}) ends. */
+        /** The trace's own scope, its root {@link Trace}, where every nested Trace Block's chain ({@link Trace#up}) ends. */
         final Trace root;
         volatile boolean released;
         private volatile Lane lanes;    // CAS-linked registry, newest first
@@ -527,7 +530,7 @@ public final class Tempo {
             // or Tempo.NOOP would be built while Context.NONE is still null.
             clock = System::nanoTime;
             cpuClock = null;
-            maxLanes = limit = block = 0;
+            maxLanes = limit = batch = 0;
             root = new Trace(this);
         }
 
@@ -544,7 +547,7 @@ public final class Tempo {
             cpuClock = o.cpuClock;
             maxLanes = o.lanes;
             credits = limit = o.limit;
-            block = Math.min(64, Math.max(1, limit / 1024));
+            batch = Math.min(64, Math.max(1, limit / 1024));
             root = new Trace(this, o);
         }
 
@@ -653,7 +656,7 @@ public final class Tempo {
             return released ? Total.EMPTY : Totals.merge(root.totals, id, count, sum, min, max, waitSum, waitMax);
         }
 
-        /** The totals of {@code id} in block {@code block}, read via {@link Reach}; as racy as {@link #total(int)}. */
+        /** The totals of {@code id} in nested Trace Block {@code block}, read via {@link Reach}; as racy as {@link #total(int)}. */
         Total total(int id, Trace block) {
             if (released) return Total.EMPTY;
             long[] sum = {0, 0, Long.MAX_VALUE, 0, 0, 0}; // count, sum, min, max, waitSum, waitMax
@@ -769,11 +772,11 @@ public final class Tempo {
     }
 
     /**
-     * The rows of a block's subtree, read for its totals on the lanes they can be on: its own lane from its
+     * The rows of a nested Trace Block's subtree, read for its totals on the lanes they can be on: its own lane from its
      * row to where it ended (to the commit while it is open, or once a task of it ran there after it
      * ended), and each lane where a task of it began or was cancelled, whole ({@link Trace#lanesRan}). A
      * row is in as {@link Context#subtree} decides. One bit per row read, so the read is as large as the
-     * block, not the trace; links are followed until nothing changes.
+     * nested Trace Block, not the trace; links are followed until nothing changes.
      */
     static final class Reach {
         final Lane[] lane;
@@ -790,7 +793,7 @@ public final class Tempo {
             in = new long[lanes][];
         }
 
-        /** The subtree of block {@code block}, its rows decided; null if its row is not published yet. */
+        /** The subtree of nested Trace Block {@code block}, its rows decided; null if its row is not published yet. */
         static Reach of(Trace block) {
             Lane own = block.lane;
             Context ctx = own.ctx;
@@ -852,7 +855,7 @@ public final class Tempo {
                     if ((b[(r - lo) >>> 6] & 1L << (r - lo)) != 0) continue;
                     boolean y;
                     if (k == 0 && r == lo) {
-                        y = true; // the block's own row
+                        y = true; // the nested Trace Block's own row
                     } else if (link >= 0) {
                         int j = index((int) (link >>> 32)), t = (int) link;
                         y = j >= 0 && has(j, t);
@@ -895,7 +898,7 @@ public final class Tempo {
                 for (int e = events[k]; e < eventsTo[k]; e++) { // every task row, begun or cancelled, has one QWAIT
                     Events c = es[e >>> Lane.CHUNK_BITS];
                     int i = e & Lane.MASK, r = c.row[i], key = c.key[i], kind = key & KIND_MASK;
-                    if (!has(k, r)) continue; // an ADD without an anchor (row -1) is not in a block's subtree
+                    if (!has(k, r)) continue; // an ADD without an anchor (row -1) is not in a nested Trace Block's subtree
                     if (kind == QWAIT && Lane.nameOf(rs, r) == id) {
                         long w = c.value[i];
                         sum[4] += w;
@@ -1318,10 +1321,11 @@ public final class Tempo {
         long cpuMask;
         long[] cpuAt;
 
-        // The scope: the innermost block open here, or the trace's own root, which the spans at depths >=
-        // scopeAt belong to and record by. A block switches it at its depth, and so does a task submitted in
-        // another scope: outer[d] and outerAt[d] keep the scope and scopeAt from before the switch at depth
-        // d, until the span there closes. Without blocks scopeAt stays -1 and nothing here is touched.
+        // The scope: the innermost nested Trace Block open here, or the trace's own root, which the spans at
+        // depths >= scopeAt belong to and record by. A nested Trace Block switches it at its depth, and so does a
+        // task submitted in another scope: outer[d] and outerAt[d] keep the scope and scopeAt from before the
+        // switch at depth d, until the span there closes. Without nested Trace Blocks scopeAt stays -1 and
+        // nothing here is touched.
         Trace scope;
         int scopeAt = -1;
         private Trace[] outer;
@@ -1383,7 +1387,7 @@ public final class Tempo {
             scopeAt = d;
         }
 
-        /** Tells the blocks from depth {@code d} up, just ended, where they end on this lane ({@link Trace#closed}). */
+        /** Tells the nested Trace Blocks from depth {@code d} up, just ended, where they end on this lane ({@link Trace#closed}). */
         private void closeBlocks(int d) {
             for (int at = scopeAt; at >= d; at = outerAt[at]) {
                 Span h = handles[at];
@@ -1391,7 +1395,7 @@ public final class Tempo {
             }
         }
 
-        /** A task of scope {@code sc} begins or is cancelled here: marks this lane on its recorded blocks, for their totals. */
+        /** A task of scope {@code sc} begins or is cancelled here: marks this lane on its recorded nested Trace Blocks, for their totals. */
         private void ran(Trace sc) {
             for (Trace s = sc; s.up != null; s = s.up) {
                 if (s.row == FRAME || s.lane == this && s.depth < depth && handles[s.depth] == s) continue;
@@ -1460,12 +1464,12 @@ public final class Tempo {
 
         /**
          * Takes {@code n} rows of the limit for a record in scope {@code sc}, from those this lane holds,
-         * refilled a block at a time; false past the limit, where a strict scope throws instead.
+         * refilled a batch at a time; false past the limit, where a strict scope throws instead.
          */
         private boolean admit(int n, Trace sc) {
             int c = credit;
             if (c < n) {
-                c += ctx.credits(Math.max(ctx.block, n - c));
+                c += ctx.credits(Math.max(ctx.batch, n - c));
                 if (c < n) {
                     credit = c;
                     if (sc.strict) sc.misuse("a record past the limit of " + ctx.limit + " rows");
@@ -1669,8 +1673,8 @@ public final class Tempo {
         // add in a nested Trace Block) or the queue wait of a task cut off is an ADD or ADD_WAIT event, which
         // costs nothing once the lane's event chunks are warm. It counts for its scope and every scope enclosing
         // it, and no other: for the trace's root, as every event does; for a recorded nested Trace Block, by
-        // the row it is attached to, its anchor, which the block's subtree holds or not (Reach); for a nested
-        // Trace Block cut off, which has no row, by the two depths in its key, read only on the block's own
+        // the row it is attached to, its anchor, which the nested Trace Block's subtree holds or not (Reach);
+        // for a nested Trace Block cut off, which has no row, by the two depths in its key, read only on its own
         // lane, between its opening and its end (Context#total(int, Trace)). The scope's entry on this lane is
         // where the scope was entered, by a nested Trace Block or a task, at depth `high` (-1: the lane's
         // base, the trace's root); below it, the entries of nested Trace Blocks cut off down to the first
@@ -2283,7 +2287,7 @@ public final class Tempo {
                 int n = (int) (c >>> 32), nEvents = (int) c;
                 Rows[] rs = rowChunks();
                 Events[] es = eventChunks();
-                long now = ctx.now(), base = 0; // the root's start: 0 for a trace's, a nested trace's own
+                long now = ctx.now(), base = 0; // the root's start: 0 for a trace's, a nested Trace Block's own
                 Tops t = new Tops();
                 for (int r = root; r < n; r++) {
                     Rows k = rs[r >>> CHUNK_BITS];
@@ -2496,7 +2500,7 @@ public final class Tempo {
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * An immutable copy of a trace stitched into one tree, as {@link Trace#snapshot()} took it; of a block,
+     * An immutable copy of a trace stitched into one tree, as {@link Trace#snapshot()} took it; of a nested Trace Block,
      * its subtree, with times from its start. It references no lane, so it stays complete after {@link
      * Trace#release()}, and any thread may read it; its methods read as the trace's do at that instant. A
      * handoff row is drawn as one record with the task linked to it; a handoff without a task, never started.
@@ -2511,13 +2515,13 @@ public final class Tempo {
         final long wall;
         final int headerBytes;
         private final int dropped, cutOff; // dropped: what a lane dropped and what was cut off
-        // The record rendered as the root: lane 0, row 0 for a trace; a nested trace's row, whose subtree
+        // The record rendered as the root: lane 0, row 0 for a trace; a nested Trace Block's row, whose subtree
         // alone is rendered, its start (base) the zero point of every time and its thread the first.
         final int rootLane, rootRow;
         final long base;
         final boolean subtree;
         private final long cutNanos; // of a nested Trace Block cut off, which has no row (rootRow < 0): its wall time
-        private volatile boolean[][] rowIn; // of a block's snapshot: by lane id and row, the rows in its subtree; see rowIn()
+        private volatile boolean[][] rowIn; // of a nested Trace Block's snapshot: by lane id and row, the rows in its subtree; see rowIn()
 
         private Snapshot() {
             shapes = new Shape[0];
@@ -2550,7 +2554,7 @@ public final class Tempo {
             headerBytes = own.headerBytes;
             Lane[] lanes = ctx.lanesById();
             shapes = new Shape[lanes.length];
-            // A block's: its own lane and those where a task of it began or was cancelled, as Reach#of reads them;
+            // A nested Trace Block's: its own lane and those where a task of it began or was cancelled, as Reach#of reads them;
             // of one cut off, its own lane alone
             int ran = block == null ? -1 : block.row == Lane.FRAME ? 0 : block.lanesRan();
             for (int i = 0; i < lanes.length; i++) {
@@ -2597,7 +2601,7 @@ public final class Tempo {
             }
         }
 
-        /** Of a block's snapshot, the rows its totals read, by lane id and row; made by the first {@link #total}. */
+        /** Of a nested Trace Block's snapshot, the rows its totals read, by lane id and row; made by the first {@link #total}. */
         private boolean[][] rowIn() {
             boolean[][] in = rowIn;
             if (in != null) return in;
@@ -2744,7 +2748,7 @@ public final class Tempo {
                 }
                 for (int e = 0; e < s.sumKey.length; e++) { // as Trace.total: what only the totals read
                     int r = s.sumRow[e], key = s.sumKey[e];
-                    // a block's by its anchor; one cut off has no rows, its events were chosen as they were copied
+                    // a nested Trace Block's by its anchor; one cut off has no rows, its events were chosen as they were copied
                     if (addName(key) != id || in != null && !cut() && (r < 0 || r >= in.length || !in[r])) continue;
                     long v = s.sumValue[e];
                     if ((key & KIND_MASK) == ADD) {
@@ -3299,7 +3303,7 @@ public final class Tempo {
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * The byte-budget ladder of FORMAT.md §7.1, for a value over its limit. It reads the value as a decoder
+     * The ladder of FORMAT.md §7.1, for a value over its byte limit. It reads the value as a decoder
      * does (absolute starts in microseconds, threads and names by their index in the value's tables) and
      * walks the steps, writing the value anew after each change and stopping at the first that fits:
      * <ol>
@@ -3674,8 +3678,8 @@ public final class Tempo {
      * Tempo.span(n)} does. Not pooled. Reads stay valid after {@link #close()} until {@link #release()}; a
      * render reads a {@link #snapshot()}, so the spans still open end at one instant.
      *
-     * <p><b>Self-contained blocks.</b> A trace started on a thread inside another trace joins it as a
-     * subtree, a block, which works for that subtree as if it were top-level: its totals and renders are
+     * <p><b>Nested Trace Blocks.</b> A trace started on a thread inside another trace joins it as a
+     * subtree, a nested Trace Block, which works for that subtree as if it were top-level: its totals and renders are
      * the subtree's, its tasks on other threads included (a task belongs with everything in it to where it
      * was submitted, wherever it runs), and its {@link Options} hold in the subtree. The outer trace still
      * counts and draws everything. The limit is the outer trace's, and a nested Trace Block's row counts
@@ -3684,14 +3688,14 @@ public final class Tempo {
      * {@link #release()} of a nested Trace Block does nothing. Nested Trace Blocks nest, and opening one allocates its {@code Trace}.
      *
      * <pre>{@code
-     * static final Tempo.Options BLOCK = Tempo.Options.DEFAULTS.headerBytes(1024);
+     * static final Tempo.Options INDEXER = Tempo.Options.DEFAULTS.headerBytes(1024);
      *
-     * Tempo.Trace in = Tempo.trace("rebuild-index", BLOCK); // top-level, or a block of the caller's trace
+     * Tempo.Trace in = Tempo.trace("rebuild-index", INDEXER); // top-level, or a nested Trace Block of the caller's
      * try (in) {
      *     index.rebuild();
      * }
-     * log.info(in.toRuntime(3) + ", " + in.total("load").count() + " loads"); // the block's own
-     * in.release(); // nothing to give back when it is a block: the buffers are the outer trace's
+     * log.info(in.toRuntime(3) + ", " + in.total("load").count() + " loads"); // its own subtree's
+     * in.release(); // nothing to give back when nested: the buffers are the outer trace's
      * }</pre>
      */
     public static final class Trace extends Span {
@@ -3702,9 +3706,9 @@ public final class Tempo {
 
         Consumer<String> printer;     // printOnClose; written and read by the owner thread
 
-        // The scope: what the trace's subtree records by, and what it keeps; a block's inside up's, carried
+        // The scope: what the trace's subtree records by, and what it keeps; a nested Trace Block's inside up's, carried
         // by its lane while open and by its tasks where they run (Lane#scope). Effective values.
-        final Trace up;               // the enclosing scope; null for the trace's root. A block renders its subtree, releases nothing
+        final Trace up;               // the enclosing scope; null for the trace's root. A nested Trace Block renders its subtree only
         final boolean strict;         // strict here: its own, or any enclosing scope's
         final boolean cpu;            // CPU time of lane roots and of the spans that ask
         final int headerBytes;        // of its own output
@@ -3732,7 +3736,7 @@ public final class Tempo {
             headerBytes = 0;
         }
 
-        /** A block opening at {@code depth} of {@code lane}, inside scope {@code up}, with options {@code o}. */
+        /** A nested Trace Block opening at {@code depth} of {@code lane}, inside scope {@code up}, with options {@code o}. */
         Trace(Lane lane, Context ctx, int depth, Trace up, Options o) {
             super(lane, ctx, depth);
             scope = this;
@@ -3760,7 +3764,7 @@ public final class Tempo {
             return t;
         }
 
-        /** A block of the trace of {@code cur}, the thread's current lane: a span on top, a scope of its own. */
+        /** A nested Trace Block of the trace of {@code cur}, the thread's current lane: a span on top, a scope of its own. */
         private static Trace nest(Lane cur, Name name, String text, Options options) {
             Context ctx = cur.ctx;
             Trace t = new Trace(cur, ctx, cur.depth, cur.scope, options);
@@ -3800,7 +3804,7 @@ public final class Tempo {
         /** Lane, as a nested Trace Block cut off ends: the events its lane has now. */
         void ended(int events) { RAN.setRelease(this, events + 1); }
 
-        /** Any thread: a task of this block began or was cancelled on lane {@code laneId}. */
+        /** Any thread: a task of this nested Trace Block began or was cancelled on lane {@code laneId}. */
         void ran(int laneId) {
             int bit = 1 << Math.min(laneId, 31);
             if (((int) RAN.getOpaque(this) & bit) == 0) RAN.getAndBitwiseOr(this, bit);
@@ -3867,10 +3871,12 @@ public final class Tempo {
          * Count, sum, mean and extremes of every timed occurrence of {@code name} that ended (spans and
          * tasks, drawn or cut off, phases and {@link Span#add}), and the queue waits of its tasks, begun or
          * cancelled: the same whatever the trace drew. A task past the {@link Options#lanes(int) lane limit} is
-         * the exception: it counts only with its queue wait and its body's run (none for {@link Task#tryBegin()}),
-         * and nothing that opens in it counts. Exact once the contributing threads are done, best
-         * effort while they run. Reads the lanes in place, in time linear in the trace's rows and events; a
-         * nested Trace Block's read is as large as the nested Trace Block.
+         * one exception: it counts only with its queue wait and its body's run (none for {@link Task#tryBegin()}),
+         * and nothing that opens in it counts. The depth cap is the other: a span, task or nested Trace Block
+         * opened while 35 records of the trace are open on its thread is dropped and counts not at all but for
+         * a task's queue wait. Exact once the contributing threads are done, best effort while they run. Reads
+         * the lanes in place, in time linear in the trace's rows and events; a nested Trace Block's read is as
+         * large as the nested Trace Block.
          */
         public Total total(Name name) {
             if (name == null || lane == null) return Total.EMPTY;
@@ -3918,7 +3924,7 @@ public final class Tempo {
         /** Visits every recorded span in pre-order with a reused, read-only view; see {@link Snapshot#forEachSpan}. */
         public void forEachSpan(SpanVisitor visitor) { snapshot().forEachSpan(visitor); }
 
-        /** An immutable copy of the trace as it is now, readable after {@link #release()}; of a block, its subtree. */
+        /** An immutable copy of the trace as it is now, readable after {@link #release()}; of a nested Trace Block, its subtree. */
         public Snapshot snapshot() {
             if (lane == null) return Snapshot.EMPTY;
             return Snapshot.of(ctx, lane.id, row, up != null ? this : null);
@@ -3954,7 +3960,7 @@ public final class Tempo {
             return t;
         }
 
-        /** The first event of its lane that can label one of its phases: {@link #eventsBefore} of a block, 0 for a trace's root. */
+        /** The first event of its lane that can label one of its phases: {@link #eventsBefore} of a nested Trace Block, 0 for a trace's root. */
         int labelsFrom() { return up != null ? eventsBefore() : 0; }
 
         /**
@@ -3993,7 +3999,8 @@ public final class Tempo {
          * their submit) past the {@link Options#limit(int) limit} or under a record cut off, and tasks begun
          * or cancelled on a thread past the {@link Options#lanes(int) lane limit}; of a nested Trace Block,
          * those in it. They are counted as dropped ({@code x=}), not drawn, and in the totals, a task past the
-         * lane limit only with its queue wait and its body's run ({@link #total(Name)}). 0 once released.
+         * lane limit only with its queue wait and its body's run ({@link #total(Name)}). A record past the depth
+         * cap is dropped, not cut off, and not counted here. 0 once released.
          */
         public int cutOff() { return lane == null || ctx.released ? 0 : rowCuts() + laneCuts(); }
 
@@ -4049,8 +4056,8 @@ public final class Tempo {
      * #cancel} and {@link #waiting} work after close too, as in the catch block right after; a span cut off
      * past the limit keeps no attributes and no flags. Other calls after close are
      * misuse, and the methods that open spans then return {@link #NOOP}. A call through a handle the thread
-     * pooled and issued again acts on the new span, undetected: keep a handle inside the block that opened
-     * it.
+     * pooled and issued again acts on the new span, undetected: keep a handle inside the code block that
+     * opened it.
      *
      * <p>A span opens children only as the innermost open span of its thread: opening one under a span with
      * others open above it closes those first, flagged healed (misuse). Its {@link #phase phases} section
@@ -4068,7 +4075,7 @@ public final class Tempo {
         Context ctx;
         Thread owner;
         AtomicInteger misuses; // of the trace it was last issued in; kept while pooled, for stale uses
-        // The scope its children open in, as its lane's was when it was issued; a block's is the block itself.
+        // The scope its children open in, as its lane's was when it was issued; a nested Trace Block's is itself.
         // Its strictness decides every misuse of it. Context.NONE's root while pooled.
         Trace scope;
         int depth;
@@ -4248,7 +4255,7 @@ public final class Tempo {
 
         /**
          * Adds one occurrence of {@code name} lasting {@code nanos}, measured elsewhere, to the totals ({@link
-         * Trace#total}) of the trace and of the block this span is in. Any thread, also after close.
+         * Trace#total}) of the trace and of the nested Trace Block this span is in. Any thread, also after close.
          */
         public Span add(Name name, long nanos) {
             // Any thread, so it reads the binding between two reads of the stamp (see bind and detach).
@@ -4731,8 +4738,9 @@ public final class Tempo {
         /**
          * Begins the task on the calling thread and returns its span, which the caller closes; {@code null}
          * if it was cancelled or rejected first, or began before (misuse), so the work is skipped; {@link
-         * Tempo#NOOP} when nothing is recorded. On a thread already inside the trace (caller runs) the span is
-         * a child of that thread's innermost open span, otherwise the root of the thread's lane.
+         * Tempo#NOOP} when nothing is recorded, as on a thread past the {@link Options#lanes(int) lane limit},
+         * where the task is cut off and its run not counted. On a thread already inside the trace (caller runs)
+         * the span is a child of that thread's innermost open span, otherwise the root of the thread's lane.
          *
          * <pre>{@code
          * Tempo.Span s = task.tryBegin();

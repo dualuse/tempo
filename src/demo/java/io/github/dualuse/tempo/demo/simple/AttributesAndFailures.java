@@ -137,7 +137,7 @@ public final class AttributesAndFailures {
             }
         });
 
-        // Optional work under a time budget. try-with-resources closes the span before the catch block
+        // Optional work under a deadline. try-with-resources closes the span before the catch block
         // runs; set, fail and cancel still apply to it there (the handle stays this span's until the
         // trace is released). cancel(), not fail(): nothing broke, the work was given up.
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(4);

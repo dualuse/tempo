@@ -21,7 +21,7 @@ public final class BlockStress {
 
     static final Tempo.Name N = Tempo.name("stress"), B = Tempo.name("stress-block");
 
-    /** An open root lane of {@code ctx} with a block open on it, of {@code options}. */
+    /** An open root lane of {@code ctx} with a nested Trace Block open on it, of {@code options}. */
     static Tempo.Trace block(Tempo.Context ctx, Tempo.Lane lane, Tempo.Options options) {
         lane.openRoot(N, 0, -1);
         Tempo.Trace t = new Tempo.Trace(lane, ctx, lane.depth, lane.scope, options);
@@ -39,13 +39,13 @@ public final class BlockStress {
     }
 
     /**
-     * Two workers run, each on its own thread, a task submitted in the block and one submitted after it
-     * closed: each task carries its scope to the lane it runs in, and its run is linked to its record in
-     * the block, so the block counts its own task only, wherever it ran, and the trace both. Result: the
-     * block's count, the trace's count.
+     * Two workers run, each on its own thread, a task submitted in the nested Trace Block and one submitted
+     * after it closed: each task carries its scope to the lane it runs in, and its run is linked to its
+     * record in the nested Trace Block, so the nested Trace Block counts its own task only, wherever it ran,
+     * and the trace both. Result: the nested Trace Block's count, the trace's count.
      */
     @JCStressTest
-    @Outcome(id = "1, 2", expect = ACCEPTABLE, desc = "The block counts its task, the trace both")
+    @Outcome(id = "1, 2", expect = ACCEPTABLE, desc = "The nested Trace Block counts its task, the trace both")
     @Outcome(expect = FORBIDDEN, desc = "A task counted in the wrong scope, or lost")
     @State
     public static class TaskScope {
@@ -78,12 +78,13 @@ public final class BlockStress {
     }
 
     /**
-     * A task of the block cut off past the limit runs on a worker while the submitter keeps cutting off
-     * tasks in the block. The task still runs in the block, its run in an entry of the worker's lane that
-     * the block's totals read. Result: the block's count, the trace's count of tasks that ran.
+     * A task of the nested Trace Block cut off past the limit runs on a worker while the submitter keeps
+     * cutting off tasks in the nested Trace Block. The task still runs in the nested Trace Block, its run in
+     * an entry of the worker's lane that its totals read. Result: the nested Trace Block's count, the
+     * trace's count of tasks that ran.
      */
     @JCStressTest
-    @Outcome(id = "1, 1", expect = ACCEPTABLE, desc = "The task cut off ran in the block")
+    @Outcome(id = "1, 1", expect = ACCEPTABLE, desc = "The task cut off ran in the nested Trace Block")
     @Outcome(expect = FORBIDDEN, desc = "It ran in the wrong scope, or was lost")
     @State
     public static class CutOffTaskScope {
@@ -116,7 +117,7 @@ public final class BlockStress {
     }
 
     /**
-     * A block's totals, read in place and through a snapshot, while its task records a span in it on
+     * A nested Trace Block's totals, read in place and through a snapshot, while its task records a span in it on
      * another thread: each read sees the span ended or not, never fails, and once the task is done both
      * count it. Result: the live count, the snapshot's count, the count once done.
      */

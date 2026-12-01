@@ -525,22 +525,35 @@ class TempoTest {
                 "   0+0"), tree(t));
     }
 
+    /**
+     * A span or task opened while 35 records are open on the thread is dropped: not drawn, not cut off, and not
+     * in the totals, but for the task's queue wait (the depth cap, the documented exception to exact totals).
+     */
     @Test
     void depthIsCappedAt35() {
         try (Trace t = Tempo.trace(SEARCH, opts())) {
             Span s = t;
             for (int d = 1; d < 35; d++) s = s.span(LOAD);
             assertTrue(s.recording());
+            clock.add(1);
             assertSame(NOOP, s.span(MATCH));
-            assertEquals(1, t.dropped());
+            Task k = Tempo.task(MATCH); // its submit is a row under the 35th record
+            clock.add(2);
+            assertSame(NOOP, k.tryBegin()); // caller runs, at the cap
+            assertEquals(2, t.dropped());
             assertEquals(0, t.misuses());
+            Tempo.Total m = t.total(MATCH);
+            assertEquals(0, m.count());
+            assertEquals(2, m.waitSum());
+            assertEquals(0, t.cutOff());
             t.close();
+            assertEquals(34, t.total(LOAD).count());
             int[] spans = {0}, maxDepth = {0};
             t.forEachSpan(v -> {
                 spans[0]++;
                 maxDepth[0] = Math.max(maxDepth[0], v.depth());
             });
-            assertEquals(35, spans[0]);
+            assertEquals(35, spans[0]); // the root and 34 loads
             assertEquals(34, maxDepth[0]);
             assertEquals(1, t.misuses()); // one close healed the 34 open spans
         }
@@ -1530,7 +1543,7 @@ class TempoTest {
         Trace inner;
         try (Span d = Tempo.span(DECODE)) {
             clock.add(5_000);
-            inner = Tempo.trace(RERANK, strict()); // a block: strict in its subtree, on the outer trace's clock
+            inner = Tempo.trace(RERANK, strict()); // a nested Trace Block: strict in its subtree, on the outer trace's clock
             assertSame(inner, Tempo.current());
             inner.phase(LOAD).label("Load");
             clock.add(3_000);
@@ -1564,7 +1577,7 @@ class TempoTest {
         assertEquals("load;dur=0.003, total;dur=0.005", inner.toServerTiming());
         assertEquals(5_000, inner.elapsedNanos());
         assertEquals(5_000, inner.snapshot().elapsedNanos());
-        assertEquals("count=1 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", inner.total(MATCH).toString()); // the block's own subtree (BlockTest has more)
+        assertEquals("count=1 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", inner.total(MATCH).toString()); // its own subtree (BlockTest has more)
         assertEquals(1, outer.total(MATCH).count());
         assertEquals(0, outer.misuses());
         outer.release();
@@ -2185,7 +2198,10 @@ class TempoTest {
         assertSame(NOOP, Tempo.current());
     }
 
-    /** A task begun on a thread past the lane limit is cut off with its queue wait; one begun with tryBegin, its run not counted. */
+    /**
+     * A task begun on a thread past the lane limit is cut off with its queue wait; one begun with tryBegin, its run
+     * not counted, and what the worker opens before it closes the task's span stays out of the trace.
+     */
     @Test
     void tasksPastTheLaneLimitAreCutOffWithTheirWait() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts().lanes(2).cpu(false));
@@ -2194,18 +2210,26 @@ class TempoTest {
         clock.add(4);
         assertNull(onThread("w1", () -> a.tryBegin().close()));
         clock.add(3);
-        assertNull(onThread("w2", () -> assertSame(NOOP, b.tryBegin())));
+        assertNull(onThread("w2", () -> {
+            Span s = b.tryBegin();
+            assertSame(NOOP, s);
+            try (s; Span l = Tempo.span(LOAD)) {
+                assertSame(NOOP, l); // the worker's thread is in no trace
+                clock.add(5); // the run, not counted
+            }
+        }));
         c.tryBegin().close(); // inline on a lane the trace has
         t.close();
         assertEquals(0, t.dropped());
         assertEquals(1, t.cutOff());
         assertEquals(0, t.misuses());
         // the two tasks that ran recorded, and the waits of all three
-        assertEquals("count=2 sum=0 mean=0 min=0 max=0 waitSum=18 waitMax=7", t.total(MATCH).toString());
+        assertEquals("count=2 sum=0 mean=0 min=0 max=0 waitSum=23 waitMax=12", t.total(MATCH).toString());
+        assertEquals(0, t.total(LOAD).count());
         assertEquals(lines(
-                "search 0+7",
+                "search 0+12",
                 "  match 0+0 handoff~4 @w1",
-                "  match 0+0 handoff~7"), tree(t));
+                "  match 0+0 handoff~12"), tree(t));
     }
 
     /** Pool threads interleave tasks of concurrent traces; every span lands in its own trace (real threads and clock). */
@@ -2816,7 +2840,7 @@ class TempoTest {
     }
 
     @Test
-    void spansPastTheBudgetAllocateNothing() {
+    void spansPastTheLimitAllocateNothing() {
         Trace t = Tempo.trace(SEARCH, opts().limit(0));
         Span c = t;
         Runnable calls = () -> {

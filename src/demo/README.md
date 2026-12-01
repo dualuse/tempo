@@ -35,7 +35,7 @@ how to run it, and what to look for in the output.
 
 All demos write their code the same way:
 
-- **try-with-resources first.** A block is timed by `try (Tempo.Span s = Tempo.span("load")) { ... }`.
+- **try-with-resources first.** A block of code is timed by `try (Tempo.Span s = Tempo.span("load")) { ... }`.
   `Tempo.run("store", () -> ...)` and `Tempo.call("render", () -> ...)` are the compact form for a
   lambda; a throw from the body flags the span failed and is rethrown as it was.
 - **Static calls.** `Tempo.span` opens a span under the innermost open span of the calling thread,
@@ -65,8 +65,8 @@ span anyway (to set a number on it), or `Tempo.run` fits, no annotation is neede
 ## Reading order
 
 Read them in the order of the tables below. Each grade builds on the one before: the simple
-demos run on one thread, the medium ones introduce one concept each (the budget, thread pools,
-totals, headers, self-contained blocks), and the complex ones combine them into a service.
+demos run on one thread, the medium ones introduce one concept each (the limit, thread pools,
+totals, headers, nested Trace Blocks), and the complex ones combine them into a service.
 
 ### Simple: one thread, one trace
 
@@ -80,17 +80,17 @@ totals, headers, self-contained blocks), and the complex ones combine them into 
 
 | Demo | What it teaches | Tempo API it introduces |
 |---|---|---|
-| `BudgetAndFolding` | The limit as a safety net, the same for every request: a hot loop drawn whole and folded into the header at output, 3,000 bytes or more when the client asks for it, a runaway loop cut off past the limit, and totals that count every span whatever the trace drew. | `Options.limit`, `Options.headerBytes`, `Trace.cutOff`, `Trace.total`, `Total.mean`, `x=` |
+| `LimitAndCutOff` | The limit as a safety net, the same for every request: a hot loop drawn whole and folded into the header at output, 3,000 bytes or more when the client asks for it, a runaway loop cut off past the limit, and totals that count every span whatever the trace drew. | `Options.limit`, `Options.headerBytes`, `Trace.cutOff`, `Trace.total`, `Total.mean`, `x=` |
 | `WorkerPool` | Work submitted to thread pools: queue wait, CPU time per task, a blocking join, and the ways a task ends without running on the pool (caller-runs, rejected, cancelled through its future by an early exit). | `Tempo.executor`, `Future.cancel`, `waiting`, `Tempo.current` in a task, `Options.cpu` |
 | `MetricsAndTotals` | Spans that also feed a service's metrics once the trace is done, totals of spans and of pool tasks, with the tasks' queue wait, and a measurement taken elsewhere. | `Trace.forEachSpan`, `Trace.total` (`count`, `mean`, `waitSum`, `waitMax`), `Span.add`, `Trace.elapsedNanos` |
 | `ResponseHeaders` | Getting a trace out of a service: four headers under one byte limit, a link to a self-hosted viewer, reading a trace in code. | `toHeader(maxBytes)`, `toLink(base)`, `snapshot`, `x=folded.dropped` |
-| `SelfContainedBlocks` | A component that starts its own trace, run alone by a nightly job and inside a request: as a block of the request it keeps its own totals and settings, its tasks on a pool included, and logs the same report either way. | nested `Tempo.trace` as a block, block `total`, a shared immutable `Options` constant (sub-budget, `strict`), `printOnClose` |
+| `NestedTraceBlocks` | A component that starts its own trace, run alone by a nightly job and inside a request: as a nested Trace Block of the request it keeps its own totals and settings (all but the limit, which is the request's), its tasks on a pool included, and logs the same report either way. | `Tempo.trace` inside a trace as a nested Trace Block, its `total`, a shared immutable `Options` constant (`strict`), `printOnClose` |
 
 ### Complex: a service
 
 | Demo | What it teaches | Combines |
 |---|---|---|
-| `SearchRequest` | One request through a filter and a handler with an `io` pool and a `cpu` pool: a chain of tasks request → `io-N` → `cpu-N`, a handler that reaches the request span with `Tempo.current()` to mark its phases, an early exit that cancels every task not yet begun (`Task.cancel`), a straggler still open at render. | `BudgetAndFolding`, `WorkerPool`, `ResponseHeaders` |
+| `SearchRequest` | One request through a filter and a handler with an `io` pool and a `cpu` pool: a chain of tasks request → `io-N` → `cpu-N`, a handler that reaches the request span with `Tempo.current()` to mark its phases, an early exit that cancels every task not yet begun (`Task.cancel`), a straggler still open at render. | `LimitAndCutOff`, `WorkerPool`, `ResponseHeaders` |
 | `IngestPipeline` | An upload processed by stage workers connected by bounded queues: hand-written workers that take jobs from their own queue and begin the request's tasks with `Task.tryBegin`, backpressure, end of stream, a summary from totals. | `WorkerPool`, `MetricsAndTotals`, `ResponseHeaders` |
 | `BatchUpload` | A batch processed in parallel with nested fan-out (two hops), one corrupt item, a bounded pool that refuses work, and a deadline enforced by the workers and the request thread at once, one cancel winning per item; each item is a `Tempo.callable` task and its own future. | `WorkerPool`, `AttributesAndFailures` |
 | `PoolDiagnosis` | One pool or two? The same concurrent load under both layouts, compared by reading the traces in code (totals for the queue waits, a walk for threads and CPU), with `--diff`, `--stats` and `--pools`. | `WorkerPool`, `MetricsAndTotals`, reading a trace (`ResponseHeaders`) |
@@ -129,8 +129,8 @@ In a `Tempo-Timing` value and in `--tree`, a span's flags follow `^`:
 
 A record with `~` is a task, followed by its queue wait. A record with `*` carries the thread's
 CPU time, and `--tree` shows it next to the wall time and the time off CPU. `x=` in the value
-counts the spans folded into aggregates and the spans dropped to keep a byte limit
-(`folded.dropped`, base 36). [FORMAT.md](../../FORMAT.md) has the full grammar.
+counts the spans folded into aggregates and the spans dropped to keep a byte limit or cut off
+past the trace's limit (`folded.dropped`, base 36). [FORMAT.md](../../FORMAT.md) has the full grammar.
 
 ## Adding a demo
 

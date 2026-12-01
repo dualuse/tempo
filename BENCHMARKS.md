@@ -43,7 +43,7 @@ render (8 B more) and the `across` setup 600 B per trace (2 B less).
 ## Nested Trace Blocks
 
 A trace started while another trace is open on the thread is a nested Trace Block (README,
-"Self-contained blocks"). The four promises hold with one open, and the gate checks the paths of
+"Nested Trace Blocks"). The four promises hold with one open, and the gate checks the paths of
 nested Trace Blocks in a group of their own (the same run):
 
 | Path | Benchmark | Measured | Gate |
@@ -69,8 +69,7 @@ Block it counts in, so a nested Trace Block called many times allocates nothing 
 `blockCallWithTask` and `addInBlock` calls allocate nothing besides their `Trace` and task; the
 gate holds them to it at 100 and 500 calls per trace, and their time to at most 1.5 times the
 100-call figure at 500 calls. A lane writes such an event while it holds fewer events of any kind
-(attributes, labels and CPU readings included) than four per row and 4,096 besides, and fewer than
-three quarters of its event cap, which stay for the events that draw tasks and CPU. Past that an
+(attributes, labels and CPU readings included) than four per row and 4,096 besides. Past that an
 occurrence goes to lane-less totals, which a scope allocates once (about 470 B) and threads update
 with atomics, so all totals stay exact; a nested Trace Block called so often that its lane runs out
 of that room allocates them with each call. So does an `add` to a nested Trace Block from a task of a
@@ -151,8 +150,8 @@ lanes of earlier traces.
 The 300-span render writes a value of about 3,440 characters (its times vary by run). The encoder alone
 (`snapshotToHeader`) allocates the output `String` (about 3.5 KB) and about 1.8 KB of
 tables sized to the trace's own names and threads, plus walk state; its builder is reused
-per thread. `toHeader` also takes the snapshot, which copies the trace's rows, events and
-aggregates (about 17 KB here), so it is above "one output String". Rendering straight from
+per thread. `toHeader` also takes the snapshot, which copies the trace's rows and events
+(about 17 KB here), so it is above "one output String". Rendering straight from
 the live lanes would avoid that copy, at the cost of a second walker that repeats the
 snapshot's consistency handling, including its race with `release()`.
 
@@ -190,7 +189,7 @@ Apple M3 Max, macOS, Amazon Corretto 24.0.2, JMH 1.37, one fork, 3 × 1 s warm-u
 5 × 1 s measurement, `cycle=1000`, 2026-11-19. The rows `baselineNanoTime`, `span`,
 `spanStatic`, `phase`, `done`, `setLong`, `executorCall`, `executorCallableTask`, `across` and
 `traceLifecycle` are from a later run of the same day, after the review fixes; `spanCutOff` and
-`cutOff` (then named `spanFolded` and `folded`) from a run on 2026-11-21. The ratios in the promise
+`cutOff` (under earlier names) from a run on 2026-11-21. The ratios in the promise
 table above come from the `./gradlew jmhGate` run of 2026-12-01 on another machine.
 
 | Benchmark | ns/op | Note |
@@ -210,7 +209,7 @@ table above come from the `./gradlew jmhGate` run of 2026-12-01 on another machi
 | `taskInline` | 67.7 ± 19.7 | a drawn `RunnableTask` run on the submitting thread: submit, begin, close |
 | `callableInline` | 68.1 ± 3.7 | the same for a `CallableTask` |
 | `supplierInline` | 66.2 ± 7.2 | the same for a `SupplierTask` |
-| `taskCutOff` | 65.5 ± 15.0 | the same past the limit: no row, the task cut off (then named `taskFolded`) |
+| `taskCutOff` | 65.5 ± 15.0 | the same past the limit: no row, the task cut off (under an earlier name) |
 | `executorSubmit` | 68.9 ± 4.7 | `submit(Runnable)` to `Tempo.executor` over a pool that runs it at once |
 | `executorCall` | 71.6 ± 3.2 | `submit(Callable)` to the same |
 | `executorCallableTask` | 69.9 ± 7.1 | `submit` of a `Tempo.callable` task to the same: the task itself goes to the pool |

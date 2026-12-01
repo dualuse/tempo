@@ -14,17 +14,17 @@ import java.util.concurrent.Future;
  * itself with a stopwatch of its own; now it starts its own trace, and does not care whether it runs
  * alone or inside a request.
  *
- * <p>It shows a nested trace as a self-contained block. Top-level, the renderer's {@code Tempo.trace} is
- * a trace like any other. Inside the request it joins the request's trace as a subtree, and still works
- * for the renderer exactly as if it were top-level: its {@code total(name)} counts its own subtree only,
- * its tasks on the pool included; its {@code Options} (strict mode here) hold inside it and in its
- * tasks, all but the limit, which is the request's; and {@code printOnClose} logs its own runtime line. The request's totals still count
- * everything, and its header shows the block's spans where they ran. The renderer's settings are one
- * shared, immutable {@code Options} constant.
+ * <p>It shows a nested Trace Block. Top-level, the renderer's {@code Tempo.trace} is a trace like any
+ * other. Inside the request it joins the request's trace as a subtree, a nested Trace Block, and still
+ * works for the renderer exactly as if it were top-level: its {@code total(name)} counts its own subtree
+ * only, its tasks on the pool included; its {@code Options} (strict mode here) hold inside it and in its
+ * tasks, all but the limit, which is the request's; and {@code printOnClose} logs its own runtime line.
+ * The request's totals still count everything, and its header shows the renderer's spans where they
+ * ran. The renderer's settings are one shared, immutable {@code Options} constant.
  *
  * <pre>
- * ./gradlew -q demo -Pdemo=SelfContainedBlocks                 the story, then the request's headers
- * ./gradlew -q demo -Pdemo=SelfContainedBlocks | tools/tempo   the request's trace as lanes
+ * ./gradlew -q demo -Pdemo=NestedTraceBlocks                   the story, then the request's headers
+ * ./gradlew -q demo -Pdemo=NestedTraceBlocks | tools/tempo     the request's trace as lanes
  * </pre>
  *
  * Look for: the two {@code render} lines report the same counts, one from the nightly job and one from
@@ -33,8 +33,8 @@ import java.util.concurrent.Future;
  * its {@code decode} spans and its {@code scale} tasks on the {@code scale-*} threads, followed by the
  * request's own {@code check} spans. Or open the printed {@code Tempo-Link} in a browser.
  */
-public final class SelfContainedBlocks {
-    private SelfContainedBlocks() {
+public final class NestedTraceBlocks {
+    private NestedTraceBlocks() {
     }
 
     static final Tempo.Name GALLERY = Tempo.name("GET /gallery"), NIGHTLY = Tempo.name("nightly"),
@@ -123,8 +123,8 @@ public final class SelfContainedBlocks {
     }
 
     /**
-     * The self-contained component. It knows nothing about requests: it starts its own trace, which is a
-     * trace of its own when nothing else runs, or a block of the caller's trace when there is one, and
+     * The component. It knows nothing about requests: it starts its own trace, which is a trace of its
+     * own when nothing else runs, or a nested Trace Block of the caller's trace when there is one, and
      * reads its own totals either way. No trace or span is passed in.
      */
     static final class Renderer {

@@ -25,7 +25,7 @@ import static io.github.dualuse.tempo.TempoTest.tree;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * A trace started inside another one: a self-contained block, which joins the outer trace as a subtree and
+ * A trace started inside another one: a nested Trace Block, which joins the outer trace as a subtree and
  * works for itself as if it were top-level, with its own totals, strictness, CPU setting and output;
  * the limit is the outer trace's.
  */
@@ -52,25 +52,25 @@ class BlockTest {
         }
     }
 
-    // ---- totals: the block's subtree, computed on read ------------------------------------------------
+    // ---- totals: the nested Trace Block's subtree, computed on read -----------------------------------
 
     @Test
     void aBlockCountsItsOwnSubtreeAndTheRequestCountsEverything() {
         Trace req = Tempo.trace(SEARCH, opts().limit(2));
-        span(LOAD, 100);                 // the request's, before the block
+        span(LOAD, 100);                 // the request's, before the nested Trace Block
         Trace in = Tempo.trace(RERANK);
         span(LOAD, 30);
-        span(LOAD, 5);                   // past the limit: cut off, an event of the block
-        in.add(LOAD, 2);                 // measured elsewhere, under the block
+        span(LOAD, 5);                   // past the limit: cut off, an event of the nested Trace Block
+        in.add(LOAD, 2);                 // measured elsewhere, under the nested Trace Block
         in.close();
-        span(LOAD, 7);                   // the request's, after the block
+        span(LOAD, 7);                   // the request's, after the nested Trace Block
         req.add(LOAD, 1);
         req.close();
         assertEquals("count=3 sum=37 mean=12 min=2 max=30 waitSum=0 waitMax=0", in.total(LOAD).toString());
         assertEquals("count=6 sum=145 mean=24 min=1 max=100 waitSum=0 waitMax=0", req.total(LOAD).toString());
         assertEquals(in.total(LOAD).toString(), in.snapshot().total(LOAD).toString()); // a snapshot reads the same
         assertEquals(req.total(LOAD).toString(), req.snapshot().total(LOAD).toString());
-        assertEquals(1, in.total(RERANK).count()); // the block's own root is in its subtree
+        assertEquals(1, in.total(RERANK).count()); // the nested Trace Block's own root is in its subtree
         assertEquals(0, in.total(SEARCH).count());
         assertEquals(0, req.misuses());
         req.release();
@@ -117,8 +117,9 @@ class BlockTest {
     }
 
     /**
-     * A block's total reads the block, not the request: on its lane only from its open to its end, so the
-     * same block reads the same whether the request recorded a hundred spans before it or ten thousand.
+     * A nested Trace Block's total reads the nested Trace Block, not the request: on its lane only from its
+     * open to its end, so the same nested Trace Block reads the same whether the request recorded a hundred
+     * spans before it or ten thousand.
      */
     @Test
     void aBlocksTotalReadsTheBlockNotTheRequest() {
@@ -128,14 +129,14 @@ class BlockTest {
         for (int k = 0; k < 2; k++) {
             for (int i = 0; i < (k == 0 ? 100 : 10_000); i++) span(MATCH, 1);
             Trace in = blocks[k] = Tempo.trace(RERANK);
-            in.add(LOAD, 2);                           // an entry of the block
+            in.add(LOAD, 2);                           // an entry of the nested Trace Block
             for (int i = 0; i < 3; i++) span(LOAD, 1);
             in.close();
             in.total(LOAD);
             bytes[k] = allocatedBy(() -> in.total(LOAD));
         }
         req.close();
-        assertEquals(bytes[0], bytes[1], "bytes of a block's total read after 100 and after 10,000 spans");
+        assertEquals(bytes[0], bytes[1], "bytes of a nested Trace Block's total read after 100 and after 10,000 spans");
         for (Trace in : blocks) {
             assertEquals("count=4 sum=5 mean=1 min=1 max=2 waitSum=0 waitMax=0", in.total(LOAD).toString());
             assertEquals(in.total(LOAD).toString(), in.snapshot().total(LOAD).toString());
@@ -144,10 +145,10 @@ class BlockTest {
     }
 
     /**
-     * The totals of every block, read in place from the block's own lanes, match its snapshot, which
-     * decides its subtree over every lane: blocks nested at random, with tasks drawn and cut off,
-     * run on other threads, inline in other blocks, after their block ended and from inside other tasks,
-     * cancelled, and blocks opened in them.
+     * The totals of every nested Trace Block, read in place from its own lanes, match its snapshot, which
+     * decides its subtree over every lane: nested Trace Blocks nested at random, with tasks drawn and cut
+     * off, run on other threads, inline in other nested Trace Blocks, after their nested Trace Block ended
+     * and from inside other tasks, cancelled, and nested Trace Blocks opened in them.
      */
     @Test
     void aBlocksTotalsReadInPlaceMatchItsSnapshot() throws Exception {
@@ -258,9 +259,9 @@ class BlockTest {
         req.release();
     }
 
-    // ---- blocks and tasks on other threads -----------------------------------------------------------
+    // ---- nested Trace Blocks and tasks on other threads -----------------------------------------------
 
-    /** A task submitted in a block carries it to the thread where it runs, also after the block closed. */
+    /** A task submitted in a nested Trace Block carries it to the thread where it runs, also after the nested Trace Block closed. */
     @Test
     void aBlocksTasksCountAfterTheBlockClosed() throws Exception {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false));
@@ -283,13 +284,13 @@ class BlockTest {
 
     /**
      * A task belongs, with everything in it, to the scope it was submitted from, wherever it runs: one
-     * submitted in a block that closed and run inline in a sibling block counts in the first only, drawn
-     * or cut off, and its spans are drawn where it was submitted.
+     * submitted in a nested Trace Block that closed and run inline in a sibling nested Trace Block counts in
+     * the first only, drawn or cut off, and its spans are drawn where it was submitted.
      */
     @Test
     void aTaskSubmittedInOneBlockAndRunInAnotherBelongsToTheFirst() {
         String[] trees = {
-                lines("search 0+5",            // drawn: at its record in the first block
+                lines("search 0+5",            // drawn: at its record in the first nested Trace Block
                         "  index 0+0",
                         "    match 0+3 handoff~2",
                         "      load 2+3",
@@ -320,7 +321,7 @@ class BlockTest {
         }
     }
 
-    /** A task cut off in one block and cancelled in another counts its queue wait in the first only. */
+    /** A task cut off in one nested Trace Block and cancelled in another counts its queue wait in the first only. */
     @Test
     void aCutOffTaskCancelledInAnotherBlockCountsItsWaitInTheFirst() {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false).limit(0));
@@ -339,7 +340,7 @@ class BlockTest {
         req.release();
     }
 
-    /** A task of the request run inline inside a block is the request's, not the block's. */
+    /** A task of the request run inline inside a nested Trace Block is the request's, not the nested Trace Block's. */
     @Test
     void aRequestsTaskRunInsideABlockIsNotTheBlocks() {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false));
@@ -413,7 +414,7 @@ class BlockTest {
         req.release();
     }
 
-    // ---- the block's options -------------------------------------------------------------------------
+    // ---- the nested Trace Block's options -------------------------------------------------------------
 
     /**
      * A nested Trace Block has no limit of its own: its row and all in it count against the trace's limit,
@@ -442,7 +443,7 @@ class BlockTest {
         req.release();
     }
 
-    /** What a block's Options leave unset comes from the request; what they set applies. */
+    /** What a nested Trace Block's Options leave unset comes from the request; what they set applies. */
     @Test
     void aBlockInheritsWhatItsOptionsLeaveUnset() {
         TempoTest.Clock cpu = new TempoTest.Clock();
@@ -451,7 +452,7 @@ class BlockTest {
         for (int i = 0; i < 550; i++) span(LOAD, 1); // the request's limit of 600, not the default
         in.close();
         assertEquals(0, req.cutOff());
-        assertEquals(49, req.ctx.unspent()); // the block's row and its loads; a lane takes one row at a time at this limit
+        assertEquals(49, req.ctx.unspent()); // the nested Trace Block's row and its loads; a lane takes one row at a time at this limit
         assertTrue(in.measuresCpu());
         assertTrue(in.toHeader().length() <= 256 && in.toHeader().contains("x="), in.toHeader());
 
@@ -489,7 +490,7 @@ class BlockTest {
         req.close();
         assertEquals(2, req.misuses());
         req.release();
-        assertThrows(AssertionError.class, () -> kept.set(DECODE, 1)); // a strict block never pools its handles
+        assertThrows(AssertionError.class, () -> kept.set(DECODE, 1)); // a strict nested Trace Block never pools its handles
 
         Trace strict = Tempo.trace(SEARCH, opts().strict(true));
         Trace lenient = Tempo.trace(RERANK, new Options().strict(false));
@@ -550,13 +551,13 @@ class BlockTest {
         req.release();
     }
 
-    /** CPU time is off by default; a block takes the request's setting unless it sets its own. */
+    /** CPU time is off by default; a nested Trace Block takes the request's setting unless it sets its own. */
     @Test
     void aBlockTakesTheRequestsCpuSettingUnlessItSetsItsOwn() {
         TempoTest.Clock cpu = new TempoTest.Clock();
         Trace req = Tempo.trace(SEARCH, opts().cpuClock(cpu));   // off by default
         Trace on = Tempo.trace(RERANK, new Options().cpu(true)); // its own: on
-        Trace inner = Tempo.trace(INDEX);                         // unset: the enclosing block's, on
+        Trace inner = Tempo.trace(INDEX);                         // unset: the enclosing nested Trace Block's, on
         Span load = Tempo.span(LOAD).cpu();                       // asks, and is measured
         cpu.add(3);
         load.close();
@@ -585,13 +586,13 @@ class BlockTest {
     // ---- top-level and nested, the same code ---------------------------------------------------------
 
     /**
-     * The same block, top-level and inside a request, reports the same for itself, when the request's
+     * The same nested Trace Block, top-level and inside a request, reports the same for itself, when the request's
      * limit leaves it the rows its own limit gives it top-level (its own limit is ignored nested).
      */
     @Test
     void theSameBlockReportsTheSameTopLevelAndNested() {
         String top = block(null);
-        Trace req = Tempo.trace(SEARCH, opts().limit(4)); // the load, the block's row, and two rows in it
+        Trace req = Tempo.trace(SEARCH, opts().limit(4)); // the load, the nested Trace Block's row, and two rows in it
         span(LOAD, 50);
         String nested = block(req);
         req.close();
@@ -619,7 +620,7 @@ class BlockTest {
         boolean warm = false;
         for (int round = 0; round < 8 && !warm; round++) {
             Trace req = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE));
-            Trace first = Tempo.trace(RERANK); // the lane's first block sets up its scope arrays, once per lane
+            Trace first = Tempo.trace(RERANK); // the lane's first nested Trace Block sets up its scope arrays, once per lane
             span(LOAD, 1);
             first.close();
             long nested = allocatedBy(() -> {
@@ -632,7 +633,7 @@ class BlockTest {
             long spans = allocatedBy(() -> {
                 for (int i = 0; i < n; i++) {
                     Tempo.span(LOAD).close();
-                    in.add(MATCH, 1);          // an entry in the block's scope
+                    in.add(MATCH, 1);          // an entry in the nested Trace Block's scope
                 }
             });
             in.close();
@@ -640,8 +641,8 @@ class BlockTest {
             req.release();
             warm = round >= 3 && nested > 0 && nested % n == 0 && nested / n <= 160 && spans == 0;
             if (round == 7) {
-                assertTrue(nested > 0 && nested % n == 0 && nested / n <= 160, "a nested trace allocated " + nested + " B for " + n);
-                assertEquals(0, spans, "bytes allocated by spans and adds in a block");
+                assertTrue(nested > 0 && nested % n == 0 && nested / n <= 160, "a nested Trace Block allocated " + nested + " B for " + n);
+                assertEquals(0, spans, "bytes allocated by spans and adds in a nested Trace Block");
             }
         }
     }
@@ -690,7 +691,7 @@ class BlockTest {
         }
     }
 
-    /** Adds in many blocks are events on each block's own row: each block counts its own, the request all of them. */
+    /** Adds in many nested Trace Blocks are events on each one's own row: each counts its own, the request all of them. */
     @Test
     void addsInManyBlocksEachCountInTheirOwn() {
         int n = 2_000;
@@ -698,7 +699,7 @@ class BlockTest {
         Trace[] blocks = new Trace[n];
         for (int i = 0; i < n; i++) {
             blocks[i] = Tempo.trace(RERANK);
-            blocks[i].add(MATCH, i + 1);                // an event on the block's row
+            blocks[i].add(MATCH, i + 1);                // an event on the nested Trace Block's row
             blocks[i].close();
         }
         req.close();
@@ -713,8 +714,9 @@ class BlockTest {
     }
 
     /**
-     * An add counts in the block it names and the blocks enclosing it, not in a block nested in it: from
-     * inside an inner block, one of the outer block's counts in the outer one only, drawn or cut off.
+     * An add counts in the nested Trace Block it names and the ones enclosing it, not in one nested in it:
+     * from inside an inner nested Trace Block, one of the outer one's counts in the outer one only, drawn or
+     * cut off.
      */
     @Test
     void anAddInAnOuterBlockFromAnInnerOneCountsInTheOuterOnly() {
@@ -873,7 +875,7 @@ class BlockTest {
     }
 
     /**
-     * A request that calls a block hundreds of times, each with a task, allocates per call the block's
+     * A request that calls a nested Trace Block hundreds of times, each with a task, allocates per call its
      * Trace and the task only.
      */
     @Test
@@ -898,23 +900,23 @@ class BlockTest {
             req.close();
             req.release();
             if (round >= 3 && both == tasks + blocks && blocks % n == 0 && tasks % n == 0) return;
-            if (round == 9) assertEquals(tasks + blocks, both, "bytes of " + n + " block calls with a task each");
+            if (round == 9) assertEquals(tasks + blocks, both, "bytes of " + n + " nested Trace Block calls with a task each");
         }
     }
 
-    /** Add counts in its block and the scopes enclosing it, from inside the block, its task and after it. */
+    /** Add counts in its nested Trace Block and the scopes enclosing it, from inside it, its task and after it. */
     @Test
     void addCountsInTheBlockFromInsideItsTasksAndAfter() throws Exception {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false));
         Trace outer = Tempo.trace(INDEX);
         Trace in = Tempo.trace(RERANK);
-        in.add(LOAD, 1);                               // in the block: its lane's entry
+        in.add(LOAD, 1);                               // in the nested Trace Block: its lane's entry
         Tempo.current().add(LOAD, 2);
         RunnableTask task = Tempo.runnable(MATCH, () -> Tempo.current().add(LOAD, 4));
         in.close();
         outer.close();
-        in.add(LOAD, 8);                               // after the block closed: lane-less
-        assertNull(onThread("worker-1", task::run));  // in the block's task, on its worker's lane
+        in.add(LOAD, 8);                               // after the nested Trace Block closed: lane-less
+        assertNull(onThread("worker-1", task::run));  // in the nested Trace Block's task, on its worker's lane
         assertNull(onThread("worker-2", () -> in.add(LOAD, 16))); // a thread outside the trace
         req.add(LOAD, 32);
         req.close();
@@ -926,7 +928,7 @@ class BlockTest {
         req.release();
     }
 
-    /** Add in a block allocates nothing past the block's Trace, also in a block called hundreds of times. */
+    /** Add in a nested Trace Block allocates nothing past its Trace, also in a nested Trace Block called hundreds of times. */
     @Test
     void addInABlockAllocatesNothing() {
         int n = 400;
@@ -945,7 +947,7 @@ class BlockTest {
             req.close();
             req.release();
             if (round >= 3 && adds == blocks && blocks % n == 0) return;
-            if (round == 9) assertEquals(blocks, adds, "bytes of " + n + " block calls with an add each");
+            if (round == 9) assertEquals(blocks, adds, "bytes of " + n + " nested Trace Block calls with an add each");
         }
     }
 

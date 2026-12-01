@@ -180,10 +180,10 @@ class LimitTest {
         assertEquals(0, t.misuses() + t.dropped());
     }
 
-    /** A lane takes the limit in blocks and gives back what it holds as it goes idle: none is stranded. */
+    /** A lane takes the limit in batches and gives back what it holds as it goes idle: none is stranded. */
     @Test
     void idleLanesGiveBackTheRowsTheyHold() throws Exception {
-        int limit = 4096, lanes = 10; // blocks of 4
+        int limit = 4096, lanes = 10; // batches of 4
         Trace t = Tempo.trace(SEARCH, opts(limit));
         Span s = t;
         Task[] hs = new Task[lanes];
@@ -195,7 +195,7 @@ class LimitTest {
             assertNull(onThread("worker-" + i, () -> {
                 try (Span w = h.tryBegin()) { // its row was taken at the submit
                     w.span(LOAD).close();
-                    assertEquals(before - 4, t.ctx.unspent()); // the lane holds the rest of its block while open
+                    assertEquals(before - 4, t.ctx.unspent()); // the lane holds the rest of its batch while open
                 }
             }));
         }
@@ -212,10 +212,10 @@ class LimitTest {
         assertEquals(0, t.ctx.unspent());
     }
 
-    /** Lanes refill their blocks concurrently; every span is recorded or cut off, and the limit is conserved. */
+    /** Lanes refill their batches concurrently; every span is recorded or cut off, and the limit is conserved. */
     @Test
     void contendedLimitIsSpentExactlyOnce() throws Exception {
-        int threads = 8, tasks = 200, perTask = 20, limit = 4096, block = 4;
+        int threads = 8, tasks = 200, perTask = 20, limit = 4096, batch = 4;
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
             Trace t = Tempo.trace(SEARCH, new Options().limit(limit));
@@ -241,8 +241,8 @@ class LimitTest {
             assertEquals(tasks * perTask, rows[0] + t.cutOff());
             assertTrue(t.cutOff() > 0);
             assertEquals(limit, 2 * tasks + rows[0] + t.ctx.unspent()); // every lane is idle: nothing is held
-            // the handoffs took theirs first; the workers and the request thread each hold less than a block
-            assertTrue(rows[0] >= limit - 2 * tasks - (threads + 1) * (block - 1), "recorded " + rows[0]);
+            // the handoffs took theirs first; the workers and the request thread each hold less than a batch
+            assertTrue(rows[0] >= limit - 2 * tasks - (threads + 1) * (batch - 1), "recorded " + rows[0]);
             assertEquals(tasks * perTask, t.total(LOAD).count());
             assertEquals(0, t.misuses() + t.dropped());
             t.release();
@@ -440,13 +440,13 @@ class LimitTest {
      */
     @Test
     void aTaskSubmittedUnderACutOffRecordStaysCutOffWhereverItRuns() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(4096)); // lanes take blocks of 4
+        Trace t = Tempo.trace(SEARCH, opts(4096)); // lanes take batches of 4
         Task w = Tempo.task(MATCH);
         CountDownLatch holding = new CountDownLatch(1), go = new CountDownLatch(1);
         Throwable[] failed = {null};
         Thread worker = new Thread(() -> {
             try (Span x = w.tryBegin()) {
-                Tempo.span(LOAD).close();     // takes a block of 4 and keeps 3
+                Tempo.span(LOAD).close();     // takes a batch of 4 and keeps 3
                 holding.countDown();
                 go.await();
             } catch (Throwable e) {

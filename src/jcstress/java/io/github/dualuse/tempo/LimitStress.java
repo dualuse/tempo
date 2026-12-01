@@ -13,7 +13,7 @@ import static org.openjdk.jcstress.annotations.Expect.FORBIDDEN;
 
 /**
  * jcstress tests of the limit: the rows of a trace's limit on its {@link Tempo.Context}, taken by lanes on
- * two threads in blocks and given back as a lane goes idle. No row is lost or made: what is recorded, cut
+ * two threads in batches and given back as a lane goes idle. No row is lost or made: what is recorded, cut
  * off and left always adds up to the limit.
  */
 public final class LimitStress {
@@ -128,7 +128,7 @@ public final class LimitStress {
     }
 
     /**
-     * Lanes take a limit of 2,048 in blocks of 2; 3 rows are left. One lane records a span and gives the
+     * Lanes take a limit of 2,048 in batches of 2; 3 rows are left. One lane records a span and gives the
      * row it still holds back as it goes idle, while the other records three spans: it gets that row or
      * not, as the give-back races its take. Result: the rows of each lane, and whether rows, cut-offs and
      * what is left balance (1).
@@ -157,7 +157,7 @@ public final class LimitStress {
             int ra = a.rowCount - 1, rb = b.rowCount - 1;
             r.r1 = ra;
             r.r2 = rb;
-            r.r3 = spent == 2045 && ctx.block == 2 && ra + rb + ctx.unspent() == 3 && ra + a.cutOff == 1 && rb + b.cutOff == 3
+            r.r3 = spent == 2045 && ctx.batch == 2 && ra + rb + ctx.unspent() == 3 && ra + a.cutOff == 1 && rb + b.cutOff == 3
                     && a.credit == 0 && b.credit == 0 ? 1 : 0;
         }
     }
