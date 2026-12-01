@@ -1,8 +1,11 @@
 name: CI
 
 on:
+  # A change to documentation only (Markdown, docs/, the licence) does not run CI.
   push:
+    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE']
   pull_request:
+    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE']
 
 permissions:
   contents: read
