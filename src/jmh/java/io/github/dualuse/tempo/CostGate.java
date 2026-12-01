@@ -47,8 +47,8 @@ import java.util.TreeMap;
  * submitting thread and, in the {@code across} groups, on a thread of its own, where a group op is half
  * a task. There the worker sets up its lane of each trace once: that per-trace setup is solved out of the
  * per-task figure and held to a ceiling of its own ({@code ACROSS_SETUP}, both threads together).
- * <li>A span past the budget through the static API, cut off and counted in the totals of its name ({@code
- * spanFolded}: {@code Tempo.span(name).close()} in a trace whose budget is spent), allocates nothing and
+ * <li>A span past the limit through the static API, cut off and counted in the totals of its name ({@code
+ * spanFolded}: {@code Tempo.span(name).close()} in a trace past its limit), allocates nothing and
  * costs at most 6.4 times one clock read, gated as promise 4 is.
  * <li>A recorded span through the static API, {@code Tempo.span(name).close()}, costs at most 6.4 times
  * one clock read.
@@ -101,7 +101,7 @@ public final class CostGate {
 
     static final String P1 = "Promise 1: 0 B per recorded span, steady state",
             P2 = "Promise 2: one object per task",
-            P3 = "Promise 3: a static span past the budget allocates nothing and costs at most 6.4 clock reads",
+            P3 = "Promise 3: a static span past the limit allocates nothing and costs at most 6.4 clock reads",
             P4 = "Promise 4: a recorded static span costs at most 6.4 clock reads",
             BLOCKS = "Blocks: in a block, spans and adds allocate nothing, a task itself; a nested trace is one object, its cost flat in the calls",
             REST = "Allocation of the other operations, and the render ceilings";

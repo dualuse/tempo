@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -24,16 +25,19 @@ import static io.github.dualuse.tempo.TempoTest.onThread;
 import static io.github.dualuse.tempo.TempoTest.tree;
 import static org.junit.jupiter.api.Assertions.*;
 
-/** The budget: spans and tasks past it are cut off, and still counted in the totals. */
-class BudgetTest {
+/**
+ * The limit: spans, phases, nested Trace Blocks and tasks past it are cut off, counted as cut off and still
+ * in the totals; in strict mode a record past it throws.
+ */
+class LimitTest {
 
     static final Name SEARCH = TempoTest.SEARCH, DECODE = TempoTest.DECODE, RERANK = TempoTest.RERANK,
-            LOAD = TempoTest.LOAD, MATCH = TempoTest.MATCH;
+            LOAD = TempoTest.LOAD, MATCH = TempoTest.MATCH, BYTES = TempoTest.BYTES, INDEX = Tempo.name("index");
 
     final TempoTest.Clock clock = new TempoTest.Clock();
 
-    Options opts(int budget) {
-        return new Options().clock(clock).budget(budget);
+    Options opts(int limit) {
+        return new Options().clock(clock).limit(limit);
     }
 
     @AfterEach
@@ -51,12 +55,12 @@ class BudgetTest {
         }
     }
 
-    /** Past the budget a span is cut off: not drawn, counted as dropped, and still in the totals of its name. */
+    /** Past the limit a span is cut off: not drawn, counted as dropped, and still in the totals of its name. */
     @Test
-    void spansPastTheBudgetAreCutOffAndStillCounted() {
+    void spansPastTheLimitAreCutOffAndStillCounted() {
         Trace t = Tempo.trace(SEARCH, opts(3));
         spans(t, LOAD, 4, 1, 6, 2, 9, 3, 5);
-        t.span(DECODE).close(); // late: the budget is spent first come, first served
+        t.span(DECODE).close(); // late: the limit is spent first come, first served
         t.close();
         assertEquals(lines(
                 "search 0+37",
@@ -69,18 +73,19 @@ class BudgetTest {
         assertEquals("count=1 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", t.total(DECODE).toString());
         assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
         assertTrue(t.toHeader().contains(";x=0.5;"), t.toHeader());
+        assertEquals(5, t.snapshot().cutOff());
         assertEquals(0, t.misuses() + t.dropped());
     }
 
-    /** Every span counts against the budget; past it, a span is cut off with everything under it. */
+    /** Every span counts against the limit; past it, a span is cut off with everything under it. */
     @Test
-    void aSpanPastTheBudgetIsCutOffWithEverythingUnderIt() {
+    void aSpanPastTheLimitIsCutOffWithEverythingUnderIt() {
         Trace t = Tempo.trace(SEARCH, opts(2));
         Span s = t;
-        Span m = s.span(MATCH);      // the budget's first
+        Span m = s.span(MATCH);      // the limit's first row
         spans(m, LOAD, 3);           // and its last
         spans(m, LOAD, 5, 2, 7);     // past it: cut off
-        Span d = m.span(DECODE);     // cut off, and so is its child, whatever the budget
+        Span d = m.span(DECODE);     // cut off, and so is its child, whatever the limit
         assertEquals(Tempo.Lane.FRAME, d.row);
         spans(d, LOAD, 1);
         d.close();
@@ -99,8 +104,8 @@ class BudgetTest {
     }
 
     /**
-     * A nested Trace Block opened under a cut-off span is cut off too, with all it opens, also past a budget
-     * of its own; it still counts its own totals.
+     * A nested Trace Block opened under a cut-off span is cut off too, with all it opens, whatever limit its
+     * Options name (it has none of its own); it still counts its own totals.
      */
     @Test
     void aNestedTraceBlockUnderACutOffSpanIsCutOffAndKeepsItsTotals() {
@@ -109,7 +114,7 @@ class BudgetTest {
         for (int i = 0; i < 2; i++) {
             Span m = s.span(MATCH);
             spans(m, LOAD, 2 + i);
-            Trace d = Tempo.trace(DECODE, new Options().budget(10));
+            Trace d = Tempo.trace(DECODE, new Options().limit(10));
             assertEquals(Tempo.Lane.FRAME, d.row);
             Span r = d.span(RERANK);
             assertEquals(Tempo.Lane.FRAME, r.row);
@@ -137,13 +142,16 @@ class BudgetTest {
         assertEquals(0, t.misuses() + t.dropped());
     }
 
-    /** Phases are sections, not parents: a phase of a recorded span is drawn whatever the budget; one of a cut-off span counts in the totals. */
+    /**
+     * A phase is a row like a span: past the limit it is cut off, and so is every phase of a cut-off span;
+     * all count in the totals and as cut off, and stay boundaries of their span.
+     */
     @Test
-    void phasesOfACutOffSpanCountInTheTotals() {
+    void phasesPastTheLimitAndOfACutOffSpanCountInTheTotals() {
         Trace t = Tempo.trace(SEARCH, opts(1));
         Span s = t;
         spans(s, LOAD, 0, 1);       // the first is recorded, the second cut off
-        s.done(DECODE);             // names the time so far
+        s.done(DECODE);             // names the time so far, cut off
         spans(s, LOAD, 2, 0, 1);
         s.done(RERANK);
         spans(s, LOAD, 3);          // unphased
@@ -160,11 +168,8 @@ class BudgetTest {
         t.close();
         assertEquals(lines(
                 "search 0+21",
-                "  decode 0+3 phase",
-                "  load 0+0",
-                "  rerank 3+6 phase",
-                "  match 13+5 phase"), tree(t));
-        assertEquals(7, t.cutOff());
+                "  load 0+0"), tree(t));
+        assertEquals(12, t.cutOff()); // six loads, the decode span and five phases
         assertEquals("count=7 sum=11 mean=1 min=0 max=4 waitSum=0 waitMax=0", t.total(LOAD).toString());
         assertEquals("count=2 sum=7 mean=3 min=2 max=5 waitSum=0 waitMax=0", t.total(MATCH).toString());
         assertEquals("count=2 sum=7 mean=3 min=1 max=6 waitSum=0 waitMax=0", t.total(RERANK).toString());
@@ -172,44 +177,45 @@ class BudgetTest {
         assertEquals(0, t.misuses() + t.dropped());
     }
 
+    /** A lane takes the limit in blocks and gives back what it holds as it goes idle: none is stranded. */
     @Test
-    void idleLanesGiveTheirUnspentCreditsBack() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(128)); // blocks of 2
+    void idleLanesGiveBackTheRowsTheyHold() throws Exception {
+        int limit = 4096, lanes = 10; // blocks of 4
+        Trace t = Tempo.trace(SEARCH, opts(limit));
         Span s = t;
-        int lanes = 10;
         Task[] hs = new Task[lanes];
         for (int i = 0; i < lanes; i++) hs[i] = Tempo.task(MATCH);
-        assertEquals(128 - lanes, t.ctx.unspent()); // a handoff counts against the budget too
+        assertEquals(limit - 2 * lanes, t.ctx.unspent()); // a task takes two rows at its submit: none left held
         for (int i = 0; i < lanes; i++) {
-            int before = 128 - lanes - i;
+            int before = limit - 2 * lanes - i;
             Task h = hs[i];
             assertNull(onThread("worker-" + i, () -> {
-                try (Span w = h.tryBegin()) {
+                try (Span w = h.tryBegin()) { // its row was taken at the submit
                     w.span(LOAD).close();
-                    assertEquals(before - 2, t.ctx.unspent()); // the lane holds the rest of its block while open
+                    assertEquals(before - 4, t.ctx.unspent()); // the lane holds the rest of its block while open
                 }
             }));
         }
-        assertEquals(128 - 2 * lanes, t.ctx.unspent()); // one credit used per lane, the rest returned when idle
-        for (int i = 0; i < 200; i++) s.span(LOAD).close();
+        assertEquals(limit - 3 * lanes, t.ctx.unspent()); // one row used per lane, the rest given back when idle
+        for (int i = 0; i < 5_000; i++) s.span(LOAD).close();
         t.close();
         int[] rows = {0};
         t.forEachSpan(v -> {
             if (v.name() == LOAD) rows[0]++;
         });
-        assertEquals(128 - lanes, rows[0]);
-        assertEquals(200 + 2 * lanes - 128, t.cutOff());
-        assertEquals(200 + lanes, t.total(LOAD).count());
+        assertEquals(limit - 2 * lanes, rows[0]);
+        assertEquals(5_000 + lanes - rows[0], t.cutOff());
+        assertEquals(5_000 + lanes, t.total(LOAD).count());
         assertEquals(0, t.ctx.unspent());
     }
 
-    /** Lanes refill their blocks concurrently; every span is recorded or cut off, and the budget is conserved. */
+    /** Lanes refill their blocks concurrently; every span is recorded or cut off, and the limit is conserved. */
     @Test
-    void contendedBudgetIsSpentExactlyOnce() throws Exception {
-        int threads = 8, tasks = 200, perTask = 5, budget = 1000, block = budget / 64;
+    void contendedLimitIsSpentExactlyOnce() throws Exception {
+        int threads = 8, tasks = 200, perTask = 20, limit = 4096, block = 4;
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
-            Trace t = Tempo.trace(SEARCH, new Options().budget(budget));
+            Trace t = Tempo.trace(SEARCH, new Options().limit(limit));
             CountDownLatch go = new CountDownLatch(1);
             List<Future<?>> fs = new ArrayList<>();
             for (int i = 0; i < tasks; i++) {
@@ -230,9 +236,10 @@ class BudgetTest {
                 if (v.name() == LOAD) rows[0]++;
             });
             assertEquals(tasks * perTask, rows[0] + t.cutOff());
-            assertEquals(budget, tasks + rows[0] + t.ctx.unspent()); // every lane is idle: nothing is held
+            assertTrue(t.cutOff() > 0);
+            assertEquals(limit, 2 * tasks + rows[0] + t.ctx.unspent()); // every lane is idle: nothing is held
             // the handoffs took theirs first; the workers and the request thread each hold less than a block
-            assertTrue(rows[0] >= budget - tasks - (threads + 1) * (block - 1), "recorded " + rows[0]);
+            assertTrue(rows[0] >= limit - 2 * tasks - (threads + 1) * (block - 1), "recorded " + rows[0]);
             assertEquals(tasks * perTask, t.total(LOAD).count());
             assertEquals(0, t.misuses() + t.dropped());
             t.release();
@@ -269,7 +276,7 @@ class BudgetTest {
     /** Spans cut off in many nested Trace Blocks are events on their lane: nothing is left out of the totals. */
     @Test
     void spansCutOffInManyNestedTraceBlocksAreAllCounted() {
-        Trace t = Tempo.trace(SEARCH, opts(0));
+        Trace t = Tempo.trace(SEARCH, opts(0)); // the nested Trace Blocks are cut off too
         int opened = 5_000;
         for (int i = 0; i < opened; i++) {
             Trace m = Tempo.trace(MATCH);
@@ -285,7 +292,7 @@ class BudgetTest {
             if (v.name() == LOAD) rows[0]++;
         });
         assertEquals(0, rows[0]);
-        assertEquals(opened, t.cutOff());
+        assertEquals(2 * opened, t.cutOff());
         assertEquals(0, t.dropped());
         assertEquals("count=5000 sum=5000 mean=1 min=1 max=1 waitSum=0 waitMax=0", t.total(LOAD).toString());
         assertEquals(0, t.misuses());
@@ -293,7 +300,7 @@ class BudgetTest {
 
     @Test
     void traceAggregateSumsInPlaceWhatTheSnapshotSums() {
-        Trace t = Tempo.trace(SEARCH, opts(3)); // the two handoffs and one span
+        Trace t = Tempo.trace(SEARCH, opts(7)); // two spans, two tasks (two rows each) and one span
         Span s = t;
         Span a = s.span(MATCH);
         clock.add(3);
@@ -365,18 +372,18 @@ class BudgetTest {
         assertEquals(40_000, t.total(LOAD).count());
     }
 
-    // ---- tasks past the budget ----------------------------------------------------------------------
+    // ---- tasks past the limit -----------------------------------------------------------------------
 
     /**
-     * Past the budget a task is cut off wherever it runs, on two workers or the submitting thread
+     * Past the limit a task is cut off wherever it runs, on two workers or the submitting thread
      * (caller-runs): drawn nowhere, its run and queue wait in the totals; a task submitted under a span
      * cut off is cut off with it.
      */
     @Test
-    void tasksPastTheBudgetAreCutOffWithTheirWaitsInTheTotals() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(1));
+    void tasksPastTheLimitAreCutOffWithTheirWaitsInTheTotals() throws Exception {
+        Trace t = Tempo.trace(SEARCH, opts(2));
         Span s = t;
-        RunnableTask first = Tempo.runnable(MATCH, () -> clock.add(1)); // the budget
+        RunnableTask first = Tempo.runnable(MATCH, () -> clock.add(1)); // the limit: its record and its run
         Task[] load = new Task[3];
         for (int i = 0; i < 3; i++) {
             clock.add(10);
@@ -425,18 +432,18 @@ class BudgetTest {
 
     /**
      * A task submitted under a record cut off is cut off with it wherever it runs: begun inline under a
-     * recorded span while a refund has made budget available again, its spans are still cut off, and they
+     * recorded span while a refund has made rows available again, its spans are still cut off, and they
      * count in the totals of the nested Trace Block it was submitted in.
      */
     @Test
     void aTaskSubmittedUnderACutOffRecordStaysCutOffWhereverItRuns() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(128)); // lanes take blocks of 2
+        Trace t = Tempo.trace(SEARCH, opts(4096)); // lanes take blocks of 4
         Task w = Tempo.task(MATCH);
         CountDownLatch holding = new CountDownLatch(1), go = new CountDownLatch(1);
         Throwable[] failed = {null};
         Thread worker = new Thread(() -> {
             try (Span x = w.tryBegin()) {
-                Tempo.span(LOAD).close();     // takes a block of 2 and keeps 1
+                Tempo.span(LOAD).close();     // takes a block of 4 and keeps 3
                 holding.countDown();
                 go.await();
             } catch (Throwable e) {
@@ -453,9 +460,9 @@ class BudgetTest {
         b.close();
         x.close();
         go.countDown();
-        worker.join();                       // its lane is idle: the credit it kept is back
+        worker.join();                       // its lane is idle: the rows it kept are back
         assertNull(failed[0]);
-        assertEquals(1, t.ctx.unspent());
+        assertEquals(3, t.ctx.unspent());
         try (Span r = h.tryBegin()) {        // inline under the recorded match
             Tempo.span(DECODE).close();
         }
@@ -463,7 +470,7 @@ class BudgetTest {
         t.close();
         String tree = tree(t);
         assertFalse(tree.contains("decode") || tree.contains("rerank"), tree);
-        assertEquals(1, t.ctx.unspent());
+        assertEquals(3, t.ctx.unspent());
         assertEquals(2, b.cutOff());         // the handoff and the decode in its task
         assertEquals(1, b.total(DECODE).count());
         assertEquals(2, t.total(DECODE).count());
@@ -478,7 +485,7 @@ class BudgetTest {
     @Test
     void allThatOpensInACutOffTaskIsCutOff() {
         Trace t = Tempo.trace(SEARCH, opts(1));
-        Span m = t.span(MATCH);              // the budget's one
+        Span m = t.span(MATCH);              // the limit's one row
         Task h = Tempo.task(LOAD);           // past it
         try (Span r = h.tryBegin()) {        // inline under match
             Tempo.span(DECODE).close();
@@ -585,7 +592,7 @@ class BudgetTest {
     /** Tasks cut off in different phases of a span count in its totals alike, wherever they ran. */
     @Test
     void tasksCutOffAcrossPhasesCountInTheTotals() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts(0));
+        Trace t = Tempo.trace(SEARCH, opts(1)); // too few rows for a task (two), enough for the phase
         Span s = t;
         Task h1 = Tempo.task(LOAD);
         clock.add(5);
@@ -615,13 +622,13 @@ class BudgetTest {
         assertEquals(0, t.misuses() + t.dropped());
     }
 
-    /** Pool threads run tasks past the budget while a render loops: each task is counted once, nothing is lost. */
+    /** Pool threads run tasks past the limit while a render loops: each task is counted once, nothing is lost. */
     @Test
     void contendedCutOffTasksAreCountedOnce() throws Exception {
-        int threads = 8, tasks = 2000, budget = 100;
+        int threads = 8, tasks = 2000, limit = 100, recorded = limit / 2; // two rows per task
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
-            Trace t = Tempo.trace(SEARCH, new Options().budget(budget).cpu(false));
+            Trace t = Tempo.trace(SEARCH, new Options().limit(limit).cpu(false));
             java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
             java.util.concurrent.atomic.AtomicReference<Throwable> thrown = new java.util.concurrent.atomic.AtomicReference<>();
             Thread renderer = new Thread(() -> {
@@ -635,7 +642,7 @@ class BudgetTest {
                 }
             }, "renderer");
             renderer.start();
-            List<Runnable> submitted = new ArrayList<>(); // all submitted first: the budget goes to the first handoffs
+            List<Runnable> submitted = new ArrayList<>(); // all submitted first: the limit goes to the first handoffs
             for (int i = 0; i < tasks; i++) submitted.add(Tempo.runnable(MATCH, () -> Tempo.current().span(LOAD).close()));
             List<Future<?>> fs = new ArrayList<>();
             for (Runnable task : submitted) fs.add(pool.submit(task));
@@ -648,13 +655,13 @@ class BudgetTest {
             t.forEachSpan(v -> {
                 if (v.handoff()) handoffs[0]++;
             });
-            assertEquals(budget, handoffs[0]);
-            assertEquals(2 * tasks - budget, t.cutOff()); // the handoffs past the budget, and the spans in all of them
+            assertEquals(recorded, handoffs[0]);
+            assertEquals(2 * tasks - recorded, t.cutOff()); // the handoffs past the limit, and the spans in all of them
             assertEquals(tasks, t.total(MATCH).count());
             assertEquals(tasks, t.total(LOAD).count());
             Map<String, Object> doc = WireDecoder.decode(t.toHeader());
             assertEquals(0L, doc.get("folded"));
-            assertEquals((long) (2 * tasks - budget), doc.get("dropped"));
+            assertEquals((long) (2 * tasks - recorded), doc.get("dropped"));
             assertEquals(0, t.misuses());
             t.release();
         } finally {
@@ -680,4 +687,179 @@ class BudgetTest {
         assertTrue(t.toHeader().contains(";x=0.3;"), t.toHeader());
         assertEquals(0, t.misuses());
     }
+
+    // ---- the limit itself ----------------------------------------------------------------------------
+
+    /** Without Options a trace records 100,000 rows besides its root; past them it cuts off and counts. */
+    @Test
+    void theDefaultLimitIsAHundredThousandRows() {
+        Trace t = Tempo.trace(SEARCH, new Options().clock(clock));
+        for (int i = 0; i < 100_005; i++) Tempo.span(LOAD).close();
+        t.close();
+        assertEquals(5, t.cutOff());
+        assertEquals(100_005, t.total(LOAD).count());
+        assertEquals(0, t.misuses() + t.dropped() + t.ctx.unspent());
+        t.release();
+    }
+
+    /**
+     * A task takes two rows at its submit, its record there and its run, so its begin never fails for the
+     * limit, even once spans have spent the rest.
+     */
+    @Test
+    void aTaskTakesTwoRowsAtItsSubmitSoItsBeginNeverFails() throws Exception {
+        Trace t = Tempo.trace(SEARCH, opts(3).cpu(false));
+        Task h = Tempo.task(MATCH);   // rows 1 and 2
+        Tempo.span(LOAD).close();     // row 3: the limit is spent
+        Tempo.span(LOAD).close();     // cut off
+        assertNull(onThread("w1", () -> {
+            try (Span w = h.tryBegin()) {
+                assertNotEquals(Tempo.Lane.FRAME, w.row);
+            }
+        }));
+        t.close();
+        int[] drawn = {0, 0};
+        t.forEachSpan(v -> drawn[v.name() == MATCH ? 0 : 1]++);
+        assertEquals(1, drawn[0]);    // the handoff and its run, one record
+        assertEquals(2, drawn[1]);    // the root and the first load
+        assertEquals(1, t.cutOff());
+        assertEquals(2, t.total(LOAD).count());
+        assertEquals(0, t.misuses() + t.dropped() + t.ctx.unspent());
+    }
+
+    /**
+     * In strict mode a span, phase, named stretch, nested Trace Block or task past the limit throws at the
+     * call, which changes nothing: the open phase stays open and the trace closes as recorded.
+     */
+    @Test
+    void strictModeThrowsAtARecordPastTheLimitAndChangesNothing() {
+        Trace t = Tempo.trace(SEARCH, opts(3).strict(true));
+        Span m = Tempo.span(MATCH);  // row 1
+        m.phase(DECODE);             // row 2
+        clock.add(2);
+        Tempo.span(LOAD).close();    // row 3: the limit is spent
+        String message = "Tempo misuse: a record past the limit of 3 rows";
+        assertEquals(message, assertThrows(AssertionError.class, () -> Tempo.span(LOAD)).getMessage());
+        assertEquals(message, assertThrows(AssertionError.class, () -> m.phase(RERANK)).getMessage());
+        clock.add(1);
+        m.done();                    // decode is still the open phase: it ends now
+        assertEquals(message, assertThrows(AssertionError.class, () -> m.done(RERANK)).getMessage());
+        assertEquals(message, assertThrows(AssertionError.class, () -> Tempo.trace(INDEX)).getMessage());
+        assertEquals(message, assertThrows(AssertionError.class, () -> Tempo.task(LOAD)).getMessage());
+        assertEquals(message, assertThrows(AssertionError.class, () -> Tempo.runnable(LOAD, () -> fail("never"))).getMessage());
+        assertSame(m, Tempo.current());
+        m.close();
+        t.close();
+        assertEquals(lines(
+                "search 0+3",
+                "  match 0+3",
+                "    decode 0+3 phase",
+                "    load 2+0"), tree(t));
+        assertEquals(0, t.cutOff());
+        assertEquals(6, t.misuses());
+        assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", t.total(DECODE).toString());
+    }
+
+    /** A strict nested Trace Block opened under a span cut off in a lenient trace throws: it would be cut off. */
+    @Test
+    void aStrictNestedTraceBlockUnderACutOffSpanThrows() {
+        Trace t = Tempo.trace(SEARCH, opts(0));
+        Span x = Tempo.span(MATCH); // cut off
+        AssertionError e = assertThrows(AssertionError.class, () -> Tempo.trace(INDEX, new Options().strict(true)));
+        assertEquals("Tempo misuse: a nested Trace Block opened under a record cut off past the limit", e.getMessage());
+        assertSame(x, Tempo.current());
+        x.close();
+        t.close();
+        assertEquals(1, t.cutOff());
+        assertEquals(1, t.misuses());
+    }
+
+    /**
+     * The line printOnClose writes ends with what was cut off, the numbers grouped by commas whatever the
+     * locale; a nested Trace Block's line counts its own.
+     */
+    @Test
+    void printOnCloseEndsWithWhatWasCutOff() {
+        List<String> out = new ArrayList<>();
+        Locale was = Locale.getDefault();
+        Locale.setDefault(Locale.GERMANY); // groups by dots: not used
+        try {
+            Trace t = Tempo.trace(SEARCH, opts(1_000)).printOnClose(out::add, "req");
+            for (int i = 0; i < 2_234; i++) Tempo.span(LOAD).close();
+            Trace in = Tempo.trace(RERANK).printOnClose(out::add, null); // cut off: the limit is spent
+            Tempo.span(LOAD).close();
+            clock.add(5);
+            in.close();
+            t.close();
+            Trace whole = Tempo.trace(SEARCH, opts(1_000)).printOnClose(out::add, "small");
+            Tempo.span(LOAD).close();
+            whole.close();
+            assertEquals(List.of(
+                    "5.0E-9s; 1 span cut off at the limit of 1,000",
+                    "req: 5.0E-9s; 1,236 spans cut off at the limit of 1,000", // the loads, the nested Trace Block and its load
+                    "small: 0.0s"), out);
+            t.release();
+            whole.release();
+        } finally {
+            Locale.setDefault(was);
+        }
+        assertEquals("0", Tempo.Lane.grouped(0));
+        assertEquals("999", Tempo.Lane.grouped(999));
+        assertEquals("100,000", Tempo.Lane.grouped(100_000));
+        assertEquals("8,388,607", Tempo.Lane.grouped(Options.MAX_LIMIT));
+    }
+
+    /**
+     * Attributes and labels are written while a lane has room for them (eight events per row and 8,192
+     * besides, twice what events for the totals only may take, so a hot loop cut off never takes their
+     * room); past it they are dropped and counted, while what a task's record needs is still written.
+     */
+    @Test
+    void attributesPastTheLanesRoomAreDroppedAndCounted() {
+        Trace t = Tempo.trace(SEARCH, opts(1).cpu(false));
+        for (int i = 0; i < 5_000; i++) Tempo.span(LOAD).close(); // a row, the rest cut off: events for the totals only
+        for (int i = 0; i < 10_000; i++) t.set(BYTES, i);         // two rows: room for 8,208 events
+        assertEquals(10_000 - (8_208 - 4_104), t.dropped());       // the cut-off loads took 4,104 events
+        t.close();
+        String tree = tree(t);
+        assertTrue(tree.contains(" bytes=4103\n  load 0+0") && !tree.contains("bytes=4104"), tree);
+        assertEquals(5_000, t.total(LOAD).count());
+        assertEquals(0, t.misuses());
+    }
+
+    /** A label past the lane's room is dropped and counted: the phase stays unlabeled, out of the Runtime header. */
+    @Test
+    void aLabelPastTheLanesRoomIsDroppedAndLeavesThePhaseUnlabeled() {
+        Trace t = Tempo.trace(SEARCH, opts(1).cpu(false));
+        Tempo.Phase d = t.phase(DECODE); // the one row of the limit
+        clock.add(4);
+        t.done();
+        for (int i = 0; i < 100_000 && t.dropped() == 0; i++) t.set(BYTES, i);
+        assertEquals(1, t.dropped());
+        d.label("Decode");
+        assertEquals(2, t.dropped());
+        t.close();
+        assertEquals("0.000000004s", t.toRuntime(9));
+        assertFalse(tree(t).contains("'Decode'"), tree(t));
+        assertEquals(0, t.misuses());
+    }
+
+    /** Like every read of a trace, {@code cutOff()} is 0 once the trace is released, of its nested Trace Blocks too. */
+    @Test
+    void cutOffIsZeroOnceReleased() {
+        Trace t = Tempo.trace(SEARCH, opts(0));
+        Tempo.span(LOAD).close();
+        Trace in = Tempo.trace(RERANK); // cut off: the limit is 0
+        Tempo.span(LOAD).close();
+        in.close();
+        t.close();
+        assertEquals(1, in.cutOff());
+        assertEquals(3, t.cutOff()); // a load, the nested Trace Block and its load
+        assertEquals(3, t.snapshot().cutOff());
+        t.release();
+        assertEquals(0, t.cutOff());
+        assertEquals(0, in.cutOff());
+        assertEquals(0, t.snapshot().cutOff());
+    }
+
 }

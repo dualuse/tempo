@@ -205,9 +205,9 @@ public final class ResponseHeaders {
     // ------------------------------------------------------------------ 3. a trace too large for its limit
 
     static void ladder(ExecutorService indexer) throws Exception {
-        // A large budget records all 2,000 spans as rows, so that rendering, not recording, decides what
-        // to fold: the same trace can then go out whole and trimmed in a header.
-        Tempo.Trace t = Tempo.trace(UPDATE, Tempo.Options.DEFAULTS.budget(4_096).strict(true));
+        // The limit, 100,000 rows by default, records all 2,000 spans as rows, so that rendering, not
+        // recording, decides what to fold: the same trace can then go out whole and trimmed in a header.
+        Tempo.Trace t = Tempo.trace(UPDATE, Tempo.Options.DEFAULTS.strict(true));
         try (t) {
             List<Future<?>> shards = new ArrayList<>();
             for (int i = 0; i < SHARDS; i++) {

@@ -184,7 +184,7 @@ public final class TaskStress {
     }
 
     /**
-     * The race of {@link Cancel} for a task past the budget: no row at the submit, its run or cancel in
+     * The race of {@link Cancel} for a task past the limit: no row at the submit, its run or cancel in
      * the totals only. Result: the cancel won (1), the body ran (1), and the totals (see
      * {@link #counted}): the wait always, the run only if it ran.
      */
@@ -195,7 +195,7 @@ public final class TaskStress {
     @State
     public static class CutOffCancel {
         final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().clock(new AtomicLong()::incrementAndGet)
-                .cpu(false).budget(0));
+                .cpu(false).limit(0));
         volatile int ran;
         final Tempo.RunnableTask task = new Tempo.RunnableTask(root(ctx), N, () -> ran = 1);
 

@@ -256,7 +256,7 @@ class CancelTest {
         try {
             for (int round = 0; round < rounds; round++) {
                 boolean traced = round % 4 != 3;
-                Trace t = traced ? Tempo.trace(SEARCH, strict().clock(Tempo.SYSTEM_CLOCK).budget(2 * tasks)) : null;
+                Trace t = traced ? Tempo.trace(SEARCH, strict().clock(Tempo.SYSTEM_CLOCK).limit(2 * tasks)) : null;
                 AtomicIntegerArray ran = new AtomicIntegerArray(tasks), cancelled = new AtomicIntegerArray(tasks);
                 AtomicInteger started = new AtomicInteger();
                 List<Task> pending = new ArrayList<>();

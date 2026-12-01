@@ -52,15 +52,16 @@ import java.util.zip.Deflater;
  * t.release();
  * }</pre>
  *
- * <p><b>Budget.</b> Every span and task is timed and counts in the totals of its name ({@link
- * Trace#total}). It is drawn while the trace has budget ({@link Options#budget}), first come, first
- * served; past it, a span or task is cut off with everything under it: not drawn, but still counted in
- * the totals, a task with its queue wait.
+ * <p><b>Limit.</b> Every span, phase and task is timed and counts in the totals of its name ({@link
+ * Trace#total}). It is drawn while the trace is within its limit of rows ({@link Options#limit(int)}, by
+ * default 100,000), a safety net against runaway traces; past it, a span, phase or task is cut off with
+ * everything under it: not drawn, but still counted in the totals, a task with its queue wait, and
+ * counted as cut off ({@link Trace#cutOff()}). In strict mode a record past the limit throws instead.
  *
  * <p><b>Handles.</b> A {@link Span} is a handle that only its lane's owner thread may use. A recorded
  * span has a handle of its own for the whole trace, so {@code set}, {@code fail} and {@code cancel} after
  * close, as in a catch block right after, reach that span until the trace is released; then the thread
- * pools the handle for a span of a later trace. Spans and tasks cut off past the budget share one handle per depth.
+ * pools the handle for a span of a later trace. Spans and tasks cut off past the limit share one handle per depth.
  *
  * <p><b>Misuse.</b> Recording never throws into the caller. Misuse (a null name, a call on a closed,
  * foreign or released handle, a span closed out of order, a second begin) is healed and counted; with
@@ -376,33 +377,34 @@ public final class Tempo {
      * setting derived from it never leaks back:
      *
      * <pre>{@code
-     * static final Tempo.Options BLOCK = Tempo.Options.DEFAULTS.budget(64).strict(true);
+     * static final Tempo.Options BLOCK = Tempo.Options.DEFAULTS.headerBytes(1024).strict(true);
      * static final Tempo.Options DEBUG = BLOCK.cpu(true); // BLOCK still takes the trace's CPU setting
      * }</pre>
      *
-     * A self-contained block (see {@link Trace}) takes {@code clock} and {@code lanes} from the outer trace;
-     * the rest holds for its own subtree and its tasks. Its {@code budget} is a sub-budget, taken from what
-     * the outer trace has left; {@code strict} only widens. What a block leaves unset it takes from the
-     * outer trace, and without a {@code budget} it draws from what the outer trace has left.
+     * A nested Trace Block (see {@link Trace}) takes {@code clock}, {@code lanes} and {@code limit} from the
+     * outer trace: the limit holds for the whole trace. The rest holds for its own subtree and its tasks;
+     * {@code strict} only widens, and what it leaves unset it takes from the outer trace.
      */
     public static final class Options {
         /** The defaults, what a trace takes without {@code Options}: derive a configuration from it. */
         public static final Options DEFAULTS = new Options();
-        // Bits of `set`: the settings given by a setter, which a block takes instead of the outer trace's.
-        static final int BUDGET = 1, HEADER_BYTES = 1 << 1, CPU = 1 << 2;
+        // Bits of `set`: the settings given by a setter, which a nested Trace Block takes instead of the outer trace's.
+        static final int HEADER_BYTES = 1, CPU = 1 << 1;
+        /** The largest {@link #limit(int)}: a task's row at its submit is kept in 23 bits. */
+        static final int MAX_LIMIT = (1 << 23) - 1;
 
-        final int budget, headerBytes, lanes;
+        final int limit, headerBytes, lanes;
         final boolean cpu, strict;
         final LongSupplier clock, cpuClock; // cpuClock: tests only; null reads the thread's CPU time
         final LongSupplier wallClock;       // tests only
-        final int set;                      // BUDGET, HEADER_BYTES, CPU: given by a setter
+        final int set;                      // HEADER_BYTES, CPU: given by a setter
 
-        /** The defaults: a budget of 512, 3,000 header bytes, 256 lanes, no CPU time, lenient. */
-        public Options() { this(512, 3000, 256, false, false, SYSTEM_CLOCK, null, System::currentTimeMillis, 0); }
+        /** The defaults: a limit of 100,000 rows, 3,000 header bytes, 256 lanes, no CPU time, lenient. */
+        public Options() { this(100_000, 3000, 256, false, false, SYSTEM_CLOCK, null, System::currentTimeMillis, 0); }
 
-        private Options(int budget, int headerBytes, int lanes, boolean cpu, boolean strict, LongSupplier clock,
+        private Options(int limit, int headerBytes, int lanes, boolean cpu, boolean strict, LongSupplier clock,
                 LongSupplier cpuClock, LongSupplier wallClock, int set) {
-            this.budget = budget;
+            this.limit = limit;
             this.headerBytes = headerBytes;
             this.lanes = lanes;
             this.cpu = cpu;
@@ -417,41 +419,46 @@ public final class Tempo {
         boolean isSet(int bit) { return (set & bit) != 0; }
 
         /**
-         * Spans and tasks drawn individually per trace, default 512, first come, first served. Past it a
-         * span or task is cut off with everything under it, counted in the totals only (a task with its
-         * queue wait) and as dropped ({@code x=}). Lanes take the budget in blocks of {@code max(1, budget /
-         * 64)} and give back what they did not use when their task ends.
+         * Rows recorded per trace, all lanes together and the root not counted, default 100,000, between 0
+         * and 8,388,607: a safety net, not a sampling rate. A span, phase, nested Trace Block or task is a row,
+         * a task two (its record at the submit and its run). Past the limit a span, phase, nested Trace Block
+         * or task is cut off with everything under it: not drawn, but counted in the totals of its name (a
+         * task with its queue wait) and as cut off ({@link Trace#cutOff()}, {@code x=} on the wire). With
+         * {@link #strict} the record past the limit throws instead. Lanes take the limit in blocks of {@code
+         * min(64, max(1, limit / 1024))} rows and give back what they hold when they go idle, so a trace may
+         * record fewer rows than its limit while a lane holds a block. Attributes and labels are kept while
+         * the lane they are written on holds fewer than 8 events per row and 8,192 besides; past that a {@code
+         * set} or {@code label} is dropped and counted as dropped ({@code x=}).
          */
-        public Options budget(int spans) {
-            return new Options(Math.max(0, spans), headerBytes, lanes, cpu, strict, clock, cpuClock, wallClock,
-                    set | BUDGET);
+        public Options limit(int rows) {
+            return new Options(Math.max(0, Math.min(MAX_LIMIT, rows)), headerBytes, lanes, cpu, strict, clock, cpuClock, wallClock, set);
         }
 
         /**
          * Thread CPU time, off by default. With {@code true} it is measured for the trace's root and each
          * drawn nested Trace Block's, for every drawn task begun on another thread (a lane root), and for the
          * drawn spans that ask with {@link Span#cpu()}; see {@link SpanView#cpuNanos()}. A record cut off past
-         * the budget measures none. The first read in a JVM sets the clock up (it
+         * the limit measures none. The first read in a JVM sets the clock up (it
          * loads the management bean: milliseconds); a trace that measures CPU pays it on the thread that
          * starts it, in the root's time, so no task's queue wait or run time ever includes it.
          */
-        public Options cpu(boolean on) { return new Options(budget, headerBytes, lanes, on, strict, clock, cpuClock, wallClock, set | CPU); }
+        public Options cpu(boolean on) { return new Options(limit, headerBytes, lanes, on, strict, clock, cpuClock, wallClock, set | CPU); }
 
         /** A fake CPU clock for tests, read on the calling thread like the real one; -1 is "not measured". */
-        Options cpuClock(LongSupplier cpuNanos) { return new Options(budget, headerBytes, lanes, cpu, strict, clock, cpuNanos, wallClock, set); }
+        Options cpuClock(LongSupplier cpuNanos) { return new Options(limit, headerBytes, lanes, cpu, strict, clock, cpuNanos, wallClock, set); }
 
         /** A fake wall clock in epoch milliseconds for tests, read once when the trace starts. */
-        Options wallClock(LongSupplier millis) { return new Options(budget, headerBytes, lanes, cpu, strict, clock, cpuClock, millis, set); }
+        Options wallClock(LongSupplier millis) { return new Options(limit, headerBytes, lanes, cpu, strict, clock, cpuClock, millis, set); }
 
         /** Byte limit of {@link Trace#toHeader()} and of the value {@link Trace#toLink()} carries; default 3000. */
         public Options headerBytes(int max) {
-            return new Options(budget, Math.max(0, max), lanes, cpu, strict, clock, cpuClock, wallClock,
+            return new Options(limit, Math.max(0, max), lanes, cpu, strict, clock, cpuClock, wallClock,
                     set | HEADER_BYTES);
         }
 
         /** Nanosecond clock for every timestamp of the trace; default {@code System::nanoTime}. For tests. */
         public Options clock(LongSupplier nanoClock) {
-            return new Options(budget, headerBytes, lanes, cpu, strict, nanoClock == null ? SYSTEM_CLOCK : nanoClock,
+            return new Options(limit, headerBytes, lanes, cpu, strict, nanoClock == null ? SYSTEM_CLOCK : nanoClock,
                     cpuClock, wallClock, set);
         }
 
@@ -461,12 +468,10 @@ public final class Tempo {
          * threads) the tasks begun past it are not recorded but counted as dropped, their queue waits in
          * {@link Trace#total(Name)}.
          */
-        public Options lanes(int max) {
-            return new Options(budget, headerBytes, Math.max(1, max), cpu, strict, clock, cpuClock, wallClock, set);
-        }
+        public Options lanes(int max) { return new Options(limit, headerBytes, Math.max(1, max), cpu, strict, clock, cpuClock, wallClock, set); }
 
-        /** Throws {@link AssertionError} at the offending call on misuse instead of healing silently. */
-        public Options strict(boolean on) { return new Options(budget, headerBytes, lanes, cpu, on, clock, cpuClock, wallClock, set); }
+        /** Throws {@link AssertionError} at the offending call on misuse, and at a record past the {@link #limit(int) limit}. */
+        public Options strict(boolean on) { return new Options(limit, headerBytes, lanes, cpu, on, clock, cpuClock, wallClock, set); }
     }
 
     /** The VarHandles of the static initializers: Context's initializer must not start Tempo's. */
@@ -488,19 +493,21 @@ public final class Tempo {
     static final class Context {
         private static final AtomicLong IDS = new AtomicLong();
         private static final VarHandle LANES = Handles.field(Context.class, "lanes", Lane.class),
-                DROPPED = Handles.field(Context.class, "dropped", int.class);
+                DROPPED = Handles.field(Context.class, "dropped", int.class),
+                CREDITS = Handles.field(Context.class, "credits", int.class);
 
         static final Context NONE = new Context();
 
         final long id, epoch, wall; // wall: epoch milliseconds at the start
         final LongSupplier clock, cpuClock;
-        final int maxLanes;
+        final int maxLanes, limit, block; // block: the rows a lane takes of the limit at a time
         final AtomicInteger misuses = new AtomicInteger();
         /** The trace's own scope, its root {@link Trace}, where every block's chain ({@link Trace#up}) ends. */
         final Trace root;
         volatile boolean released;
         private volatile Lane lanes;    // CAS-linked registry, newest first
         private volatile int dropped;   // tasks left unrecorded at the lane cap
+        private volatile int credits;   // rows of the limit not handed out to a lane
         private long[] lost;            // guarded by this: (laneId << 32 | row, submit) of handoffs whose task has no record
         private int lostCount;
 
@@ -511,7 +518,7 @@ public final class Tempo {
             // or Tempo.NOOP would be built while Context.NONE is still null.
             clock = System::nanoTime;
             cpuClock = null;
-            maxLanes = 0;
+            maxLanes = limit = block = 0;
             root = new Trace(this);
         }
 
@@ -527,6 +534,8 @@ public final class Tempo {
             clock = o.clock;
             cpuClock = o.cpuClock;
             maxLanes = o.lanes;
+            credits = limit = o.limit;
+            block = Math.min(64, Math.max(1, limit / 1024));
             root = new Trace(this, o);
         }
 
@@ -699,8 +708,22 @@ public final class Tempo {
             return in;
         }
 
-        /** Tests: the trace's own budget not handed out to a lane. */
-        int unspent() { return root.unspent(); }
+        /** Hands a lane {@code want} rows of the limit, or what is left if less; 0 past the limit. Any thread. */
+        int credits(int want) {
+            int c, n;
+            do {
+                c = credits;
+                if (c <= 0) return 0;
+                n = Math.min(want, c);
+            } while (!CREDITS.compareAndSet(this, c, c - n));
+            return n;
+        }
+
+        /** Gives back {@code n} rows of the limit that a lane held. Any thread. */
+        void refund(int n) { CREDITS.getAndAdd(this, n); }
+
+        /** Rows of the limit not handed out to a lane. */
+        int unspent() { return credits; }
 
         /** A task begun or cancelled without a record, at the lane cap ({@code count}) or another; its wait counts. */
         void lost(Task h, boolean count) {
@@ -1201,13 +1224,15 @@ public final class Tempo {
      * threads see rows and events below the counts packed into {@code commit}.
      */
     static final class Lane {
-        // CHUNKS: the entries a chunk directory starts with; it doubles as the rows or events need. MAX_ROWS
-        // and MAX_EVENTS: a lane's caps. ADD and ADD_WAIT events (Lane#occur) are written while the lane holds
-        // fewer events of any kind than 4 per row and ADD_ROOM besides, and fewer than ADD_MAX, which keeps a
-        // quarter of MAX_EVENTS for the structural ones (XPARENT, QWAIT, CPU); past that, what only the totals
-        // read goes to the lane-less totals.
-        static final int CHUNK_BITS = 8, CHUNK = 1 << CHUNK_BITS, MASK = CHUNK - 1, CHUNKS = 64,
-                MAX_ROWS = 1 << 20, MAX_EVENTS = 1 << 20, MAX_DEPTH = 35, ADD_ROOM = 4096, ADD_MAX = MAX_EVENTS / 4 * 3;
+        // CHUNKS: the entries a chunk directory starts with; it doubles as the rows or events need. A lane has
+        // no cap of its own: every row but the trace's root takes a row of the trace's limit (Options#limit,
+        // at most 2^23 - 1), so a lane holds at most 2^23 rows. Its events are bounded by its rows: each row
+        // has at most three structural ones (XPARENT, QWAIT, CPU); ADD and ADD_WAIT (Lane#occur) are written
+        // only while the lane holds fewer events of any kind than 4 per row and ROOM besides, past which what
+        // only the totals read goes to the lane-less totals; attributes and labels while it holds fewer than
+        // 8 per row and 2 * ROOM besides, so a hot loop cut off never takes their room, past which they are
+        // dropped (counted).
+        static final int CHUNK_BITS = 8, CHUNK = 1 << CHUNK_BITS, MASK = CHUNK - 1, CHUNKS = 64, MAX_DEPTH = 35, ROOM = 4096;
         // state = epoch * EPOCH + kind; the epoch counts the owner's IDLE -> ACTIVE moves, so a reader that
         // finds the same IDLE state before and after its reads knows nothing was written in between.
         static final int IDLE = 0, ACTIVE = 1, RETIRED = 2, KIND = 3, EPOCH = 4, FRAME = -1;
@@ -1256,7 +1281,7 @@ public final class Tempo {
         private Span[] frames; // created with the first frame
         private Span issued, issuedTail;
         int depth, rowCount, eventCount, dropped;
-        int credit, cutOff; // budget held by this lane; spans, nested Trace Blocks and handoffs cut off
+        int credit, cutOff; // rows of the limit this lane holds; records cut off here (spans, phases, nested Trace Blocks, handoffs)
 
         // CPU time at open of the rows at the depths whose bit is set in cpuMask; created on first use.
         long cpuMask;
@@ -1275,7 +1300,7 @@ public final class Tempo {
         // the bit, and its first phase or done sets the state up (the arrays come with the lane's first).
         // times, at d * 2: MARK the last boundary, the span's start before the first one; START the open
         // phase's start. phaseAt, at d * 2: ROW the open phase's row (NO_PHASE: none open; ROWLESS: one
-        // without a row, of a frame or past the row cap), NAME its name.
+        // without a row, of a frame or past the limit), NAME its name.
         static final int NO_PHASE = -1, ROWLESS = -2, MARK = 0, START = 1, ROW = 0, NAME = 1;
         long timed;
         private long[] times;
@@ -1315,13 +1340,12 @@ public final class Tempo {
             scope = ctx.root;
         }
 
-        /** Makes {@code s} the scope from depth {@code d} up until the span there closes; held budget goes back. */
+        /** Makes {@code s} the scope from depth {@code d} up until the span there closes. */
         private void enterScope(Trace s, int d) {
             if (outer == null) {
                 outer = new Trace[MAX_DEPTH];
                 outerAt = new int[MAX_DEPTH];
             }
-            refundCredit();
             outer[d] = scope;
             outerAt[d] = scopeAt;
             scope = s;
@@ -1344,18 +1368,9 @@ public final class Tempo {
             }
         }
 
-        /** Gives the budget held for the current scope back to it. */
-        private void refundCredit() {
-            if (credit != 0) {
-                scope.refund(credit);
-                credit = 0;
-            }
-        }
-
         /** Restores the scope from before every switch at depth {@code d} or above; the spans there have ended. */
         private void leaveScopes(int d) {
             while (scopeAt >= d) {
-                refundCredit();
                 int at = scopeAt;
                 scope = outer[at];
                 scopeAt = outerAt[at];
@@ -1390,8 +1405,9 @@ public final class Tempo {
         }
 
         /**
-         * The submit of task {@code t}: a record against the budget; past it, or under a record cut off, cut
-         * off and counted so, as at the row cap (a drop), without a record: its task is cut off wherever it runs.
+         * The submit of task {@code t}: a record, which takes two rows of the limit, its own and the one its
+         * run or cancel takes wherever that happens, so a begin never fails for the limit. Past the limit, or
+         * under a record cut off, cut off and counted so, without a record: its task is cut off wherever it runs.
          */
         void submit(Task t, Name given, String text, int bits) {
             Trace sc = scope;
@@ -1399,27 +1415,41 @@ public final class Tempo {
             int flags = Trace.nameFlags(given, text, n);
             t.name = n;
             int p = rowAt[depth - 1];
-            if (p >= 0 && (credit != 0 || (credit = sc.credits()) != 0)) {
+            if (p >= 0 && admit(2, sc)) {
                 int r = row(n, flags | HANDOFF, p);
-                if (r >= 0) {
-                    credit--;
-                    long now = ctx.now();
-                    closed(r, now, 0);
-                    publish();
-                    t.init(this, r, bits, now, sc);
-                    return;
-                }
-            } else {
-                countCut();
+                long now = ctx.now();
+                closed(r, now, 0);
+                publish();
+                t.init(this, r, bits, now, sc);
+                return;
             }
+            countCut(sc);
             t.init(this, NO_ROW, bits, ctx.now(), sc);
+        }
+
+        /**
+         * Takes {@code n} rows of the limit for a record in scope {@code sc}, from those this lane holds,
+         * refilled a block at a time; false past the limit, where a strict scope throws instead.
+         */
+        private boolean admit(int n, Trace sc) {
+            int c = credit;
+            if (c < n) {
+                c += ctx.credits(Math.max(ctx.block, n - c));
+                if (c < n) {
+                    credit = c;
+                    if (sc.strict) sc.misuse("a record past the limit of " + ctx.limit + " rows");
+                    return false;
+                }
+            }
+            credit = c - n;
+            return true;
         }
 
         /**
          * Records task {@code h} on this, the calling thread's lane: a lane root, or inline a child of the
          * innermost open span. The row is linked to the task's record at the submit and carries the queue
          * wait, which ends at {@code now}, read as the begin or cancel won the task. A cancelled task is a
-         * closed zero-length row. The task's span ({@link #NOOP} if cancelled or retired), or null at a cap.
+         * closed zero-length row. The task's span ({@link #NOOP} if cancelled or retired), or null at the depth cap.
          */
         Span task(Task h, boolean run, long now) {
             int hr = h.row();
@@ -1432,12 +1462,10 @@ public final class Tempo {
             }
             Name n = h.name;
             Span s = NOOP;
-            int r = -1, d = depth;
+            int r, d = depth;
             Trace sc = h.scope;
             if (sc.up != null) ran(sc);
-            if (eventCount > MAX_EVENTS - 2) {
-                dropped++;
-            } else if (run) {
+            if (run) {
                 if (sc != scope) enterScope(sc, d); // a task carries the scope it was submitted in
                 s = stack(n, TASK);
                 r = s == NOOP ? -1 : s.row;
@@ -1445,10 +1473,7 @@ public final class Tempo {
             } else {
                 r = row(n, TASK | CANCELLED | UNRUN, root ? NO_ROW : rowAt[depth - 1]);
             }
-            if (r < 0) {
-                if (root) idle();
-                return null;
-            }
+            if (r < 0) return null; // the depth cap, never at a lane root
             if (run && root && scope.measuresCpu()) sampleCpu(0); // after the start: the read is run time, not queue wait
             Rows c = rows[r >>> CHUNK_BITS];
             c.start[r & MASK] = now;
@@ -1498,11 +1523,7 @@ public final class Tempo {
         /** {@link #openRoot(Name, int, long)} with {@code t} as the root's handle; null for a plain one. */
         Span openRoot(Trace t, Name n, int flags, long cpu) {
             if (!activate()) return NOOP;
-            Span h = stack(n, flags, t);
-            if (h == NOOP) {
-                idle();
-                return NOOP;
-            }
+            Span h = stack(n, flags, t); // an idle lane is at depth 0, below the depth cap
             startCpu(0, cpu);
             rows[h.row >>> CHUNK_BITS].start[h.row & MASK] = 0;
             publish();
@@ -1512,13 +1533,19 @@ public final class Tempo {
 
         // ---- opening at the top of the stack (owner thread) ----
 
-        /** A span, against the budget; {@code null} is misuse, recorded as {@code ?}. */
+        /**
+         * A child span: a row within the limit; past it, or under a record cut off, which has no row to hang
+         * it from, cut off. {@code null} is misuse, recorded as {@code ?}.
+         */
         Span openSpan(Name n, int flags) {
             if (n == null) {
                 n = scope.unnamed();
                 flags |= MISUSE;
             }
-            return budgeted(n, flags);
+            if (depth == MAX_DEPTH || rowAt[depth - 1] == NO_ROW || !admit(1, scope)) return cut(n, null); // cut drops at the cap
+            Span h = stack(n, flags);
+            start(h);
+            return h;
         }
 
         Span openSpan(String text) {
@@ -1526,7 +1553,10 @@ public final class Tempo {
             return openSpan(n, Name.overflowed(n, text) ? MISUSE : 0);
         }
 
-        /** A nested Trace Block, a span on top with {@code t} as handle and scope; under a record cut off, cut off. */
+        /**
+         * A nested Trace Block, a span on top with {@code t} as handle and scope: a row within the limit; past
+         * it, or under a record cut off, cut off, which a strict one is not, but throws.
+         */
         Span nest(Trace t, Name n, int flags) {
             int d = depth;
             if (d == MAX_DEPTH) {
@@ -1534,13 +1564,13 @@ public final class Tempo {
                 return null;
             }
             t.opened(eventCount);
-            if (rowAt[d - 1] == NO_ROW) return cut(n, t);
+            if (rowAt[d - 1] == NO_ROW) {
+                if (t.strict) t.misuse("a nested Trace Block opened under a record cut off past the limit");
+                return cut(n, t);
+            }
+            if (!admit(1, t)) return cut(n, t);
             enterScope(t, d);
             Span h = stack(n, flags, t);
-            if (h == NOOP) {
-                leaveScopes(d);
-                return null;
-            }
             if (t.measuresCpu()) sampleCpu(d);
             start(h);
             return h;
@@ -1556,23 +1586,6 @@ public final class Tempo {
                 leaveScopes(d + 1);
             }
             if (healed) scope.misuse("span opened under a span that is not the innermost");
-        }
-
-        /** A child span; under a record cut off, which has no row to hang it from, cut off. */
-        Span push(Name n, int flags) {
-            if (rowAt[depth - 1] == NO_ROW) return cut(n, null);
-            Span h = stack(n, flags);
-            if (h != NOOP) start(h);
-            return h;
-        }
-
-        /** A span: a row while the lane holds budget, refilled a block at a time from the scope; past it cut off. */
-        Span budgeted(Name n, int flags) {
-            if (rowAt[depth - 1] == NO_ROW) return cut(n, null);
-            if (credit == 0 && (credit = scope.credits()) == 0) return cut(n, null);
-            Span h = push(n, flags);
-            if (h != NOOP) credit--;
-            return h;
         }
 
         private void start(Span h) {
@@ -1591,17 +1604,17 @@ public final class Tempo {
                 dropped++;
                 return t == null ? NOOP : null;
             }
-            countCut();
+            countCut(scope);
             if (t != null) enterScope(t, d);
             Span h = openFrame(n, t);
             h.time = ctx.now(); // read last: the bookkeeping is not timed
             return h;
         }
 
-        /** Counts a record cut off in this lane and in every nested Trace Block it opens in. */
-        private void countCut() {
+        /** Counts a record of scope {@code sc} cut off, in this lane and in every nested Trace Block it opens in. */
+        private void countCut(Trace sc) {
             cutOff++;
-            for (Trace s = scope; s.up != null; s = s.up) s.cut();
+            for (Trace s = sc; s.up != null; s = s.up) s.cut();
         }
 
         /** Pushes frame {@code n}, a record cut off whose handle is {@code t} or, for null, the depth's; the caller sets its start. */
@@ -1652,8 +1665,8 @@ public final class Tempo {
          * without a row. The caller publishes.
          */
         private void occur(Trace s, int at, int id, int kind, long nanos) {
-            int high = at, e = eventCount;
-            if (id >= ADD_NAMES || e >= ADD_MAX || e - ADD_ROOM >= 4 * rowCount) {
+            int high = at;
+            if (id >= ADD_NAMES || eventCount - ROOM >= 4 * rowCount) {
                 s.addTotal(id, kind == ADD_WAIT, nanos);
                 return;
             }
@@ -1740,7 +1753,6 @@ public final class Tempo {
                 return NOOP;
             }
             int r = row(n, flags, d == 0 ? NO_ROW : rowAt[d - 1]);
-            if (r < 0) return NOOP;
             DUR.setOpaque(rows[r >>> CHUNK_BITS].dur, r & MASK, OPEN);
             rowAt[d] = r;
             depth = d + 1;
@@ -1763,9 +1775,8 @@ public final class Tempo {
             return h;
         }
 
-        /** The handle the frames at depth {@code d} share: spans and tasks cut off; in strict mode one of its own. */
+        /** The handle the frames at depth {@code d} share: spans and tasks cut off, which a strict scope never has. */
         private Span frameHandle(int d) {
-            if (scope.strict) return new Span(this, ctx, d);
             Span[] f = frames;
             if (f == null) frames = f = new Span[MAX_DEPTH];
             Span h = f[d];
@@ -1773,13 +1784,9 @@ public final class Tempo {
             return h;
         }
 
-        /** Writes name, parent and flags of a new row; at the row cap counts a drop and returns -1. */
+        /** Writes name, parent and flags of a new row, admitted against the limit (or the trace's root). */
         private int row(Name n, int flags, int parent) {
             int r = rowCount;
-            if (r == MAX_ROWS) {
-                dropped++;
-                return -1;
-            }
             Rows[] t = rows;
             int k = r >>> CHUNK_BITS;
             if (k == t.length) ROWS.setRelease(this, t = Arrays.copyOf(t, 2 * k));
@@ -1854,10 +1861,13 @@ public final class Tempo {
             return heal;
         }
 
-        /** Passes the {@code Runtime} text of {@code trace}, a trace or nested Trace Block here, to {@code out}; what it threw (misuse). */
+        /** Passes the {@link Trace#printOnClose} line of {@code trace}, a trace or nested Trace Block here, to {@code out}; what it threw. */
         Throwable print(Consumer<String> out, Trace trace) {
             try {
-                out.accept(trace.tops().runtime(-1));
+                String line = trace.tops().runtime(-1);
+                int cut = trace.cutOff();
+                if (cut > 0) line += "; " + grouped(cut) + (cut == 1 ? " span" : " spans") + " cut off at the limit of " + grouped(ctx.limit);
+                out.accept(line);
                 return null;
             } catch (Throwable t) {
                 ctx.misuses.incrementAndGet();
@@ -1889,26 +1899,37 @@ public final class Tempo {
             return h.row == FRAME ? h.time : rows[h.row >>> CHUNK_BITS].start[h.row & MASK];
         }
 
-        /** Starts phase {@code n} of the span at depth {@code d} now, ending the open one at the same instant. */
+        /**
+         * Starts phase {@code n} of the span at depth {@code d} now, ending the open one at the same instant:
+         * a row within the limit; past it, or of a span cut off, cut off, its duration in the totals only.
+         */
         Phase phase(int d, Name n, int flags) {
+            boolean drawn = admitPhase(d); // before any change: a strict scope throws past the limit
             timing(d);
             long at = ctx.now();
             if (phaseAt[d << 1 | ROW] != NO_PHASE) endPhase(d, at, 0);
-            Phase p = startPhase(d, n, flags, at);
+            Phase p = startPhase(d, n, flags, at, drawn);
             publish();
             return p;
         }
 
-        private Phase startPhase(int d, Name n, int flags, long at) {
+        /** Whether a phase of the span at depth {@code d} is a row; if not, it is counted as cut off. */
+        private boolean admitPhase(int d) {
+            Trace sc = scopeOf(d);
+            if (handles[d].row != FRAME && admit(1, sc)) return true;
+            countCut(sc);
+            return false;
+        }
+
+        private Phase startPhase(int d, Name n, int flags, long at, boolean drawn) {
             times[d << 1 | MARK] = at;
             phaseAt[d << 1 | NAME] = n.id;
             times[d << 1 | START] = at;
-            Span h = handles[d];
-            int r = h.row == FRAME ? -1 : row(n, flags | PHASE, h.row);
-            if (r < 0) {
+            if (!drawn) {
                 phaseAt[d << 1 | ROW] = ROWLESS;
                 return rowless(d);
             }
+            int r = row(n, flags | PHASE, handles[d].row);
             Rows c = rows[r >>> CHUNK_BITS];
             c.start[r & MASK] = at;
             DUR.setOpaque(c.dur, r & MASK, OPEN);
@@ -1916,7 +1937,7 @@ public final class Tempo {
             return issuePhase(d, r);
         }
 
-        /** Ends the open phase at depth {@code d} at {@code at}; a frame's phase counts in the totals of its scope only. */
+        /** Ends the open phase at depth {@code d} at {@code at}; one cut off counts in the totals of its scope only. */
         private void endPhase(int d, long at, int flags) {
             int r = phaseAt[d << 1 | ROW];
             long dur = Math.max(0, at - times[d << 1 | START]);
@@ -1926,7 +1947,7 @@ public final class Tempo {
                 Rows c = rows[r >>> CHUNK_BITS];
                 c.flags[r & MASK] |= flags;
                 DUR.setOpaque(c.dur, r & MASK, dur);
-            } else if (handles[d].row == FRAME) {
+            } else {
                 occurAt(d, phaseAt[d << 1 | NAME], ADD, dur);
             }
         }
@@ -1934,6 +1955,8 @@ public final class Tempo {
         /** {@link Span#done(Name)} of the span at depth {@code d}; {@code n} null for none named. */
         void done(int d, Name n, int flags) {
             if (n == null && (timed >>> d & 1) == 0) return; // nothing open, nothing to name
+            boolean retro = n != null && ((timed >>> d & 1) == 0 || phaseAt[d << 1 | ROW] == NO_PHASE);
+            boolean drawn = retro && admitPhase(d); // before any change: a strict scope throws past the limit
             timing(d);
             long now = ctx.now();
             if (phaseAt[d << 1 | ROW] != NO_PHASE) {
@@ -1946,10 +1969,8 @@ public final class Tempo {
             } else if (n != null) {
                 long from = times[d << 1 | MARK], dur = Math.max(0, now - from);
                 times[d << 1 | MARK] = now;
-                Span h = handles[d];
-                int r = h.row == FRAME ? -1 : row(n, flags | PHASE | RETRO, h.row);
-                if (r >= 0) closed(r, from, dur);
-                else if (h.row == FRAME) occurAt(d, n.id, ADD, dur);
+                if (drawn) closed(row(n, flags | PHASE | RETRO, handles[d].row), from, dur);
+                else occurAt(d, n.id, ADD, dur);
             }
             publish();
         }
@@ -1971,13 +1992,8 @@ public final class Tempo {
             issuedPhases = p;
         }
 
-        /** The handle the rowless phases at depth {@code d} share; in strict mode one of its own. */
+        /** The handle the rowless phases at depth {@code d} share, which a strict scope never has. */
         private Phase rowless(int d) {
-            if (scopeOf(d).strict) {
-                Phase p = new Phase();
-                p.bind(this, handles[d], d, FRAME);
-                return p;
-            }
             Phase[] f = rowless;
             if (f == null) rowless = f = new Phase[MAX_DEPTH];
             Phase p = f[d];
@@ -1988,6 +2004,17 @@ public final class Tempo {
             }
             p.bind(this, handles[d], d, FRAME);
             return p;
+        }
+
+        /** {@code n}, not negative, in digits grouped by three with commas, whatever the locale: {@code 1,234}. */
+        static String grouped(long n) {
+            String d = Long.toString(n);
+            StringBuilder b = new StringBuilder(d.length() + d.length() / 3);
+            for (int i = 0; i < d.length(); i++) {
+                if (i > 0 && (d.length() - i) % 3 == 0) b.append(',');
+                b.append(d.charAt(i));
+            }
+            return b.toString();
         }
 
         /** Duration {@code dur} of a row that started at {@code start}, or while it is {@link #OPEN} its age at {@code now}. */
@@ -2008,11 +2035,11 @@ public final class Tempo {
             return c == null ? -1 : c.name[r & MASK];
         }
 
-        /** Labels phase row {@code r}, also after the lane went idle; false once the lane is retired. */
+        /** Labels phase row {@code r}, also after the lane went idle, unless past the room (dropped); false once the lane is retired. */
         boolean label(int r, String text) {
             if (!enter()) return false;
-            rows[r >>> CHUNK_BITS].flags[r & MASK] |= LABELED;
-            if (eventCount < MAX_EVENTS) {
+            if (room()) {
+                rows[r >>> CHUNK_BITS].flags[r & MASK] |= LABELED;
                 String[] t = labels;
                 if (t == null) LABELS.setRelease(this, t = new String[8]);
                 else if (labelCount == t.length) LABELS.setRelease(this, t = Arrays.copyOf(t, 2 * labelCount));
@@ -2057,22 +2084,22 @@ public final class Tempo {
             return true;
         }
 
-        /** Attaches an event to row {@code r}, also after the lane went idle; false once the lane is retired. */
+        /** Attaches an attribute to row {@code r}, also after the lane went idle; false once the lane is retired. */
         boolean event(int r, int key, long value) {
             if (!enter()) return false;
-            append(r, key, value);
+            if (room()) append(r, key, value);
+            else dropped++;
             publish();
             leave();
             return true;
         }
 
-        /** Writes an event without publishing it; at the event cap counts a drop. */
+        /** Whether the lane has room for an attribute or label; see ROOM. */
+        private boolean room() { return eventCount - 2 * ROOM < 8 * rowCount; }
+
+        /** Writes an event without publishing it. */
         private void append(int r, int key, long value) {
             int e = eventCount;
-            if (e == MAX_EVENTS) {
-                dropped++;
-                return;
-            }
             Events[] t = events;
             int k = e >>> CHUNK_BITS;
             if (t == null) EVENTS.setRelease(this, t = new Events[CHUNKS]);
@@ -2093,9 +2120,12 @@ public final class Tempo {
 
         // The owner stores IDLE then reads retireRequested; release() stores retireRequested then CASes
         // IDLE->RETIRED. Both accesses are volatile, so at least one side sees the other and retires.
-        // Unspent budget goes back to the trace first, so no idle lane strands credits.
+        // The rows of the limit the lane holds go back to the trace first, so no idle lane strands them.
         private void idle() {
-            refundCredit();
+            if (credit != 0) {
+                ctx.refund(credit);
+                credit = 0;
+            }
             state = state & ~KIND;
             if (retireRequested) retire();
         }
@@ -2444,7 +2474,7 @@ public final class Tempo {
         private final long now;
         final long wall;
         final int headerBytes;
-        private final int dropped;
+        private final int dropped, cutOff; // dropped: what a lane dropped and what was cut off
         // The record rendered as the root: lane 0, row 0 for a trace; a nested trace's row, whose subtree
         // alone is rendered, its start (base) the zero point of every time and its thread the first.
         final int rootLane, rootRow;
@@ -2457,7 +2487,7 @@ public final class Tempo {
             shapes = new Shape[0];
             totals = null;
             now = wall = base = cutNanos = 0;
-            dropped = headerBytes = rootLane = rootRow = 0;
+            dropped = cutOff = headerBytes = rootLane = rootRow = 0;
             subtree = false;
         }
 
@@ -2500,7 +2530,8 @@ public final class Tempo {
             totals = own.frozenTotals();
             cutNanos = subtree && row < 0 ? block.elapsedNanos() : 0;
             // what a lane drops is not known by subtree; what is cut off is, counted per nested Trace Block
-            dropped = subtree ? block.cutOff() : ctx.dropped() + ctx.cutOff();
+            cutOff = subtree ? block.cutOff() : ctx.cutOff();
+            dropped = subtree ? cutOff : ctx.dropped() + cutOff;
             long[] lost = ctx.lost();
             for (int i = 0; i < lost.length; i += 2) {
                 Shape s = shape(lost[i]);
@@ -2749,6 +2780,9 @@ public final class Tempo {
         }
 
         int dropped() { return dropped; }
+
+        /** Like {@link Trace#cutOff()}, as the snapshot was taken. */
+        public int cutOff() { return cutOff; }
 
         /** Whether this is the snapshot of a nested Trace Block cut off: no row, only its wall time and totals. */
         boolean cut() { return subtree && rootRow < 0; }
@@ -3605,13 +3639,13 @@ public final class Tempo {
      * subtree, a block, which works for that subtree as if it were top-level: its totals and renders are
      * the subtree's, its tasks on other threads included (a task belongs with everything in it to where it
      * was submitted, wherever it runs), and its {@link Options} hold in the subtree. The outer trace still
-     * counts and draws everything. A nested Trace Block's row is drawn whatever the budget, unless it opens
-     * under a span cut off: then it is cut off with all it opens, and its renders show only its wall time
-     * and, as dropped, what it cut off; its totals stay exact. {@link #release()} of a nested Trace Block
-     * does nothing. Nested Trace Blocks nest, and opening one allocates its {@code Trace}.
+     * counts and draws everything. The limit is the outer trace's, and a nested Trace Block's row counts
+     * against it: past it, or opened under a span cut off, the nested Trace Block is cut off with all it
+     * opens, and its renders show only its wall time and, as dropped, what it cut off; its totals stay exact.
+     * {@link #release()} of a nested Trace Block does nothing. Nested Trace Blocks nest, and opening one allocates its {@code Trace}.
      *
      * <pre>{@code
-     * static final Tempo.Options BLOCK = Tempo.Options.DEFAULTS.budget(64);
+     * static final Tempo.Options BLOCK = Tempo.Options.DEFAULTS.headerBytes(1024);
      *
      * Tempo.Trace in = Tempo.trace("rebuild-index", BLOCK); // top-level, or a block of the caller's trace
      * try (in) {
@@ -3622,8 +3656,7 @@ public final class Tempo {
      * }</pre>
      */
     public static final class Trace extends Span {
-        private static final VarHandle CREDITS = Handles.field(Trace.class, "credits", int.class),
-                CUTS = Handles.field(Trace.class, "cuts", int.class),
+        private static final VarHandle CUTS = Handles.field(Trace.class, "cuts", int.class),
                 TOTALS = Handles.field(Trace.class, "totals", Totals.class),
                 CLOSED = Handles.field(Span.class, "wait", long.class),
                 RAN = Handles.field(Span.class, "flags", int.class);
@@ -3635,9 +3668,7 @@ public final class Tempo {
         final Trace up;               // the enclosing scope; null for the trace's root. A block renders its subtree, releases nothing
         final boolean strict;         // strict here: its own, or any enclosing scope's
         final boolean cpu;            // CPU time of lane roots and of the spans that ask
-        final int block;              // budget handed to a lane at a time
         final int headerBytes;        // of its own output
-        private volatile int credits; // budget of spans and tasks not handed out to a lane
         volatile Totals totals;       // lane-less: Span#add off its lanes, the queue waits of lost tasks, see Lane#occur
         private volatile int cuts;    // of a nested Trace Block: records cut off in it, see Lane#countCut
         private int before;           // of a nested Trace Block: see opened
@@ -3649,8 +3680,6 @@ public final class Tempo {
             up = null;
             strict = o.strict;
             cpu = o.cpu;
-            credits = o.budget;
-            block = Math.max(1, o.budget / 64);
             headerBytes = o.headerBytes;
         }
 
@@ -3661,7 +3690,7 @@ public final class Tempo {
             up = null;
             strict = false;
             cpu = false;
-            credits = block = headerBytes = 0;
+            headerBytes = 0;
         }
 
         /** A block opening at {@code depth} of {@code lane}, inside scope {@code up}, with options {@code o}. */
@@ -3671,9 +3700,6 @@ public final class Tempo {
             this.up = up;
             strict = up.strict || o.strict;
             cpu = o.isSet(Options.CPU) ? o.cpu : up.cpu;
-            boolean own = o.isSet(Options.BUDGET); // else no sub-budget: the outer trace's remainder, in its blocks
-            credits = own ? o.budget : Integer.MAX_VALUE;
-            block = own ? Math.max(1, o.budget / 64) : up.block;
             headerBytes = o.isSet(Options.HEADER_BYTES) ? o.headerBytes : up.headerBytes;
         }
 
@@ -3707,27 +3733,6 @@ public final class Tempo {
 
         /** Whether a span opening now in this scope has its CPU time measured. */
         boolean measuresCpu() { return cpu; }
-
-        /** Hands a lane up to one block of this scope's budget, taken from every enclosing one's too; 0 if spent. */
-        int credits() { return take(block); }
-
-        private int take(int want) {
-            int c, n;
-            do {
-                c = credits;
-                if (c <= 0) return 0;
-                n = Math.min(want, c);
-            } while (!CREDITS.compareAndSet(this, c, c - n));
-            if (up == null) return n;
-            int got = up.take(n);
-            if (got < n) CREDITS.getAndAdd(this, n - got);
-            return got;
-        }
-
-        /** Gives back budget a lane held for this scope, to it and to every enclosing scope. */
-        void refund(int n) { for (Trace s = this; s != null; s = s.up) CREDITS.getAndAdd(s, n); }
-
-        int unspent() { return credits; }
 
         Totals totals() {
             Totals t = totals;
@@ -3913,8 +3918,11 @@ public final class Tempo {
 
         /**
          * Passes {@code <label>: } and the {@link #toRuntime(int) toRuntime(-1)} text to {@code out} as one
-         * line when the trace closes, or at once if it has closed; no prefix for a {@code null} label. Owner
-         * thread only; a throwable from {@code out} is misuse, thrown in strict mode once the trace has closed.
+         * line when the trace closes, or at once if it has closed; no prefix for a {@code null} label. If
+         * records were cut off ({@link #cutOff()}), the line ends in {@code ; 1,234 spans cut off at the limit
+         * of 100,000} (spans, phases, nested Trace Blocks and tasks alike), the numbers grouped by commas
+         * whatever the locale. Owner thread only; a throwable from
+         * {@code out} is misuse, thrown in strict mode once the trace has closed.
          */
         public Trace printOnClose(Consumer<String> out, String label) {
             if (lane == null) return this;
@@ -3939,10 +3947,12 @@ public final class Tempo {
         int dropped() { return ctx.dropped(); }
 
         /**
-         * Spans, nested Trace Blocks and handoffs cut off so far, open ones included: past the budget or under
-         * one cut off; of a nested Trace Block, those in it.
+         * The records cut off so far, open ones included: spans, phases, nested Trace Blocks and tasks (at
+         * their submit) past the {@link Options#limit(int) limit} or under a record cut off; of a nested Trace
+         * Block, those in it. They are counted in the totals and as dropped ({@code x=}), not drawn. 0 once
+         * released.
          */
-        int cutOff() { return up != null ? cuts : ctx.cutOff(); }
+        public int cutOff() { return lane == null || ctx.released ? 0 : up != null ? cuts : ctx.cutOff(); }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -3985,7 +3995,7 @@ public final class Tempo {
     /**
      * Same-thread handle to a span (see {@link Tempo}, "Handles"). {@link #set}, {@link #fail}, {@link
      * #cancel} and {@link #waiting} work after close too, as in the catch block right after; a span cut off
-     * past the budget keeps no attributes and no flags. Other calls after close are
+     * past the limit keeps no attributes and no flags. Other calls after close are
      * misuse, and the methods that open spans then return {@link #NOOP}. A call through a handle the thread
      * pooled and issued again acts on the new span, undetected: keep a handle inside the block that opened
      * it.
@@ -4167,7 +4177,7 @@ public final class Tempo {
             return Name.UNKNOWN;
         }
 
-        /** Attaches a number to this span, also after it closed; ignored on a span cut off. */
+        /** Attaches a number to this span, also after it closed; ignored on a span cut off, dropped past the {@link Options#limit(int) room}. */
         public Span set(Name key, long value) { return event(key, ATTR_LONG, value); }
 
         /** Like {@link #set(Name, long)}, the key looked up as for {@link Tempo#span(String)}. */
@@ -4320,7 +4330,7 @@ public final class Tempo {
         Thread owner;
         AtomicInteger misuses = Context.NONE.misuses;
         Span span; // the span this phase sections
-        int row = Lane.FRAME; // FRAME: no row, a phase of a frame (a span or task cut off) or past the row cap
+        int row = Lane.FRAME; // FRAME: no row, a phase of a frame (a span or task cut off) or past the limit
         @SuppressWarnings("unused") private long stamp; // via STAMP
         Phase link; // the next handle in its lane's issued list, or in its slot's pool
 
@@ -4380,7 +4390,10 @@ public final class Tempo {
             return Tempo.NOOP;
         }
 
-        /** Attaches a number to this phase, also after it ended; ignored on a phase without a row. */
+        /**
+         * Attaches a number to this phase, also after it ended; ignored on a phase without a row, dropped past the
+         * {@link Options#limit(int) room} of attributes and labels.
+         */
         @Override public Phase set(Name key, long value) { return event(key, ATTR_LONG, value); }
 
         /** Like {@link #set(Name, long)}, the key looked up as for {@link Tempo#span(String)}. */
@@ -4407,7 +4420,10 @@ public final class Tempo {
         /** Like {@link #fail()}; only the flag is recorded, not the throwable. */
         @Override public Phase fail(Throwable cause) { return fail(); }
 
-        /** The text of this phase in the {@code Runtime} and {@code Server-Timing} headers; the last one holds. */
+        /**
+         * The text of this phase in the {@code Runtime} and {@code Server-Timing} headers; the last one holds.
+         * Ignored on a phase without a row; dropped past the {@link Options#limit(int) room} of attributes and labels.
+         */
         public Phase label(String text) {
             if (!owned() || row == Lane.FRAME) return this;
             if (text == null) misuse("null label");
@@ -4594,9 +4610,9 @@ public final class Tempo {
      * {@link Tempo#callable}, {@link Tempo#supplier} or a {@link Tempo#executor}. Its parent is the
      * innermost open span of the thread that made it, and its queue wait runs from then until it begins.
      * A task runs at most once and is never reused, so a straggler cannot record into another request.
-     * Like a span, it is counted in the totals of its name, with its queue wait, and drawn against the
-     * budget: a record at its submit, with its run on the thread that ran it; past the budget, or under a
-     * record cut off, it is cut off with all that opens in it, wherever it runs.
+     * Like a span, it is counted in the totals of its name, with its queue wait, and drawn within the
+     * limit, which it takes two rows of: a record at its submit, with its run on the thread that ran it;
+     * past the limit, or under a record cut off, it is cut off with all that opens in it, wherever it runs.
      *
      * <p>Begin and {@link #cancel()} race for the task, and exactly one of them wins, inside a trace or
      * not: {@code cancel()} returns {@code true} when the body will not run. So an early exit stops what
@@ -4745,7 +4761,7 @@ public final class Tempo {
             return slot.lane(ctx);
         }
 
-        /** Attaches a number to the task's record at the submit; see {@link Task}. */
+        /** Attaches a number to the task's record at the submit, dropped past the {@link Options#limit(int) room}; see {@link Task}. */
         public Task set(Name key, long value) { return event(key, ATTR_LONG, value); }
 
         /** Like {@link #set(Name, long)}, the key looked up as for {@link Tempo#span(String)}. */

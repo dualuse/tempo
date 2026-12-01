@@ -43,8 +43,8 @@ public class TempoBenchmark {
 
     static final Tempo.Name ROOT = Tempo.name("bench"), CHILD = Tempo.name("child"), KEY = Tempo.name("key"),
             RATIO = Tempo.name("ratio"), BLOCK = Tempo.name("block");
-    /** Spans and tasks count against the budget; the cycling benchmarks record every one of theirs. */
-    static final Tempo.Options UNBUDGETED = new Tempo.Options().budget(Integer.MAX_VALUE);
+    /** Spans and tasks count against the limit; the cycling benchmarks record every one of theirs. */
+    static final Tempo.Options UNLIMITED = new Tempo.Options().limit(Integer.MAX_VALUE);
     static final Runnable NOTHING = () -> { };
     static final Tempo.ThrowingRunnable<RuntimeException> BODY = () -> { };
     static final Callable<Integer> ANSWER = () -> 42;   // a cached Integer: the body allocates nothing
@@ -71,7 +71,7 @@ public class TempoBenchmark {
 
         @Setup(Level.Trial)
         public void setUp() {
-            trace = Tempo.trace(ROOT, UNBUDGETED);
+            trace = Tempo.trace(ROOT, UNLIMITED);
         }
 
         @TearDown(Level.Trial)
@@ -84,7 +84,7 @@ public class TempoBenchmark {
             if (++used == cycle) {
                 trace.close();
                 trace.release();
-                trace = Tempo.trace(ROOT, UNBUDGETED);
+                trace = Tempo.trace(ROOT, UNLIMITED);
                 used = 0;
             }
             return trace;
@@ -105,7 +105,7 @@ public class TempoBenchmark {
 
         @Setup(Level.Trial)
         public void setUp() {
-            trace = Tempo.trace(ROOT, UNBUDGETED);
+            trace = Tempo.trace(ROOT, UNLIMITED);
         }
 
         @TearDown(Level.Trial)
@@ -118,7 +118,7 @@ public class TempoBenchmark {
             if (++used == cycle) {
                 trace.close();
                 trace.release();
-                trace = Tempo.trace(ROOT, UNBUDGETED);
+                trace = Tempo.trace(ROOT, UNLIMITED);
                 used = 0;
             }
             return trace;
@@ -138,7 +138,7 @@ public class TempoBenchmark {
 
         @Setup(Level.Trial)
         public void setUp() {
-            trace = Tempo.trace(ROOT, UNBUDGETED);
+            trace = Tempo.trace(ROOT, UNLIMITED);
         }
 
         @TearDown(Level.Trial)
@@ -151,7 +151,7 @@ public class TempoBenchmark {
             if (++used == cycle) {
                 trace.close();
                 trace.release();
-                trace = Tempo.trace(ROOT, UNBUDGETED);
+                trace = Tempo.trace(ROOT, UNLIMITED);
                 used = 0;
             }
             return trace;
@@ -165,7 +165,7 @@ public class TempoBenchmark {
 
         @Setup(Level.Trial)
         public void setUp() {
-            trace = Tempo.trace(ROOT, UNBUDGETED);
+            trace = Tempo.trace(ROOT, UNLIMITED);
         }
 
         @TearDown(Level.Trial)
@@ -175,14 +175,14 @@ public class TempoBenchmark {
         }
     }
 
-    /** A trace without budget: every span and task is cut off. */
+    /** A trace with a limit of 0: every span and task is cut off. */
     @State(Scope.Thread)
     public static class Folding {
         Tempo.Trace trace;
 
         @Setup(Level.Trial)
         public void setUp() {
-            trace = Tempo.trace(ROOT, new Tempo.Options().budget(0));
+            trace = Tempo.trace(ROOT, new Tempo.Options().limit(0));
         }
 
         @TearDown(Level.Trial)
@@ -205,7 +205,7 @@ public class TempoBenchmark {
 
         @Setup(Level.Trial)
         public void setUp() {
-            trace = Tempo.trace(ROOT, UNBUDGETED);
+            trace = Tempo.trace(ROOT, UNLIMITED);
             block = Tempo.trace(BLOCK);
         }
 
@@ -221,7 +221,7 @@ public class TempoBenchmark {
                 block.close();
                 trace.close();
                 trace.release();
-                trace = Tempo.trace(ROOT, UNBUDGETED);
+                trace = Tempo.trace(ROOT, UNLIMITED);
                 block = Tempo.trace(BLOCK);
                 used = 0;
             }
@@ -238,7 +238,7 @@ public class TempoBenchmark {
 
         @Setup(Level.Trial)
         public void setUp() {
-            trace = Tempo.trace(ROOT, UNBUDGETED);
+            trace = Tempo.trace(ROOT, UNLIMITED);
             block = Tempo.trace(BLOCK);
         }
 
@@ -254,7 +254,7 @@ public class TempoBenchmark {
                 block.close();
                 trace.close();
                 trace.release();
-                trace = Tempo.trace(ROOT, UNBUDGETED);
+                trace = Tempo.trace(ROOT, UNLIMITED);
                 block = Tempo.trace(BLOCK);
                 used = 0;
             }
@@ -275,7 +275,7 @@ public class TempoBenchmark {
 
         @Setup(Level.Trial)
         public void setUp() {
-            trace = Tempo.trace(ROOT, UNBUDGETED);
+            trace = Tempo.trace(ROOT, UNLIMITED);
         }
 
         @TearDown(Level.Trial)
@@ -288,7 +288,7 @@ public class TempoBenchmark {
             if (++used == cycle) {
                 trace.close();
                 trace.release();
-                trace = Tempo.trace(ROOT, UNBUDGETED);
+                trace = Tempo.trace(ROOT, UNLIMITED);
                 used = 0;
             }
         }
@@ -373,7 +373,7 @@ public class TempoBenchmark {
     }
 
     /**
-     * A task past the budget run on the submitting thread: no row, the one {@code RunnableTask}, its wait
+     * A task past the limit run on the submitting thread: no row, the one {@code RunnableTask}, its wait
      * and run cut off into the totals of its name.
      */
     @Benchmark
@@ -502,7 +502,7 @@ public class TempoBenchmark {
     }
 
     /**
-     * Cost promise 3: a span through the static API in a trace whose budget is spent, cut off: two clock
+     * Cost promise 3: a span through the static API in a trace past its limit, cut off: two clock
      * reads and an update of the totals of its name, 0 B, at most 6.4 times {@link #baselineNanoTime()}.
      */
     @Benchmark
@@ -510,7 +510,7 @@ public class TempoBenchmark {
         Tempo.span(CHILD).close();
     }
 
-    /** Explicit handle, a trace over its budget: a span cut off (two clock reads, an update of the totals). */
+    /** Explicit handle, a trace past its limit: a span cut off (two clock reads, an update of the totals). */
     @Benchmark
     public Tempo.Span folded(Folding s) {
         Tempo.Span d = s.trace.span(CHILD);
@@ -548,7 +548,7 @@ public class TempoBenchmark {
                     trace.close();
                     trace.release();
                 }
-                trace = Tempo.trace(ROOT, UNBUDGETED);
+                trace = Tempo.trace(ROOT, UNLIMITED);
                 used = 0;
             }
             return trace;
@@ -646,7 +646,7 @@ public class TempoBenchmark {
 
     @Benchmark
     public void traceLifecycle() {
-        Tempo.Trace t = Tempo.trace(ROOT, UNBUDGETED);
+        Tempo.Trace t = Tempo.trace(ROOT, UNLIMITED);
         t.close();
         t.release();
     }

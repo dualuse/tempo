@@ -42,9 +42,9 @@ import static org.junit.jupiter.api.Assertions.*;
  * model: a thread records one stack, so it cannot start a span while an earlier sibling is open on it; a
  * lane holds 35 open spans; and work reaches another thread only through a handoff, which always carries
  * its queue wait. The other three are decode-only: {@code aggregates}, {@code live-and-folded} and {@code
- * search-example} hold aggregates the recorder does not write (a span or task past the budget is cut off;
+ * search-example} hold aggregates the recorder does not write (a span or task past the limit is cut off;
  * aggregates come from the ladder only), so only the decoders check them. The scenario of {@code
- * search-example} is recorded without a budget instead, and checked against {@code tools/tempo_ref.py}.
+ * search-example} is recorded within the limit instead, and checked against {@code tools/tempo_ref.py}.
  */
 class GoldenTest {
 
@@ -486,7 +486,7 @@ class GoldenTest {
     }
 
     /**
-     * The scenario of the worked example of FORMAT.md §10, recorded without a budget, so every task is a
+     * The scenario of the worked example of FORMAT.md §10, recorded within the limit, so every task is a
      * record of its own: 83 records, 1,538 bytes. {@code fingerprint} is a child of the root submitted while
      * {@code describe} runs: a thread submits under its innermost open span, so the script ends {@code
      * describe} first and then submits at the earlier time on the fake clock. Then 36 {@code load} tasks one
@@ -499,7 +499,7 @@ class GoldenTest {
     @Test
     void searchExampleRecordedInFull() {
         try (Script s = new Script("search-example")) {
-            Trace t = s.cpu(-1).on(0, 0, () -> Tempo.trace(GET_SEARCH, s.options().cpu(true).budget(Integer.MAX_VALUE)));
+            Trace t = s.cpu(-1).on(0, 0, () -> Tempo.trace(GET_SEARCH, s.options().cpu(true).limit(Integer.MAX_VALUE)));
             Span root = t;
             Span decode = s.on(0, 120, () -> root.span(DECODE));
             s.run(0, 8420, decode::close);

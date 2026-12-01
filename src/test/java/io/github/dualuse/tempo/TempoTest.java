@@ -556,7 +556,7 @@ class TempoTest {
     void aLaneGrowsPastItsFirstChunks() {
         int n = 50_000, chunks = (n + 1 + Tempo.Lane.MASK) >>> Tempo.Lane.CHUNK_BITS; // 196 of rows, as of events
         int rowsBefore = Tempo.ROW_POOL.size(), eventsBefore = Tempo.EVENT_POOL.size();
-        Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE));
+        Trace t = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE));
         long sum = record(t, n);
         Tempo.Lane lane = t.ctx.lanesById()[0];
         assertEquals((long) (n + 1) << 32 | n, lane.committed());
@@ -586,7 +586,7 @@ class TempoTest {
         assertEquals(Math.max(rowsBefore, chunks), Tempo.ROW_POOL.size());
         assertEquals(Math.max(eventsBefore, chunks), Tempo.EVENT_POOL.size());
 
-        Trace second = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE));
+        Trace second = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE));
         assertEquals(sum, record(second, n));
         Tempo.Lane again = second.ctx.lanesById()[0];
         assertSame(rowDirectory, again.rows);
@@ -673,31 +673,22 @@ class TempoTest {
     }
 
     /**
-     * Cut-off spans and their phases share one handle per depth outside strict mode; strict mode gives
-     * each its own, so a use after close never reaches the next one there.
+     * Spans cut off share one handle per depth, as documented; strict mode has none to share: a span past
+     * the limit throws there.
      */
     @Test
-    void strictGivesEveryCutOffSpanAndRowlessPhaseAHandleOfItsOwn() {
-        try (Trace t = Tempo.trace(SEARCH, strict().budget(0))) {
-            Span a = Tempo.span(LOAD);
-            a.close();
-            Span b = Tempo.span(DECODE);
-            assertNotSame(a, b);
-            AssertionError e = assertThrows(AssertionError.class, a::close);
-            assertEquals("Tempo misuse: span used after close", e.getMessage());
-            Tempo.Phase p = b.phase(JOIN);
-            Tempo.Phase q = b.phase(SCORE);
-            assertNotSame(p, q);
-            b.close();
-            assertThrows(AssertionError.class, () -> p.phase(LOAD));
-            assertEquals(2, t.misuses());
-        }
-        try (Trace t = Tempo.trace(SEARCH, opts().budget(0))) { // outside strict: shared, as documented
+    void cutOffSpansShareAHandlePerDepthAndStrictModeHasNone() {
+        try (Trace t = Tempo.trace(SEARCH, opts().limit(0))) {
             Span a = Tempo.span(LOAD);
             a.close();
             Span b = Tempo.span(DECODE);
             assertSame(a, b);
             b.close();
+        }
+        try (Trace t = Tempo.trace(SEARCH, strict().limit(0))) {
+            AssertionError e = assertThrows(AssertionError.class, () -> Tempo.span(LOAD));
+            assertEquals("Tempo misuse: a record past the limit of 0 rows", e.getMessage());
+            assertSame(t, Tempo.current());
         }
     }
 
@@ -898,7 +889,7 @@ class TempoTest {
     @Test
     void cutOffSpansShareOneHandlePerDepth() throws Exception {
         assertNull(onThread("frames", () -> {
-            Trace t = Tempo.trace(SEARCH, opts().budget(1));
+            Trace t = Tempo.trace(SEARCH, opts().limit(1));
             Span r = t.span(RERANK);     // recorded: its own handle
             r.close();
             Span f = t.span(LOAD);
@@ -918,7 +909,7 @@ class TempoTest {
                     "  rerank 0+0"), tree(t));
             assertEquals(4, t.cutOff());
 
-            Trace u = Tempo.trace(SEARCH, opts().budget(0)); // cut-off spans share their depth's handle
+            Trace u = Tempo.trace(SEARCH, opts().limit(0)); // cut-off spans share their depth's handle
             Span v = u.span(LOAD);
             v.close();
             assertSame(v, u.span(DECODE));
@@ -936,12 +927,12 @@ class TempoTest {
     }
 
     /**
-     * As the Span Javadoc says: a span cut off past the budget has no row, so it keeps no attributes and
-     * no flags, open or closed (as in a catch block), without misuse, also in strict mode.
+     * As the Span Javadoc says: a span cut off past the limit has no row, so it keeps no attributes and
+     * no flags, open or closed (as in a catch block), without misuse.
      */
     @Test
     void aCutOffSpanTakesNoFlagsAndNoAttributes() {
-        Trace t = Tempo.trace(SEARCH, strict().budget(0));
+        Trace t = Tempo.trace(SEARCH, opts().limit(0));
         Span open = t.span(LOAD);
         open.fail().set(BYTES, 7);
         open.close();
@@ -1361,25 +1352,25 @@ class TempoTest {
     }
 
     @Test
-    void aPhasePastTheRowCapIsDroppedButStillABoundary() {
-        try (Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE))) {
-            for (int i = 1; i < Tempo.Lane.MAX_ROWS; i++) t.span(LOAD).close();
+    void aPhasePastTheLimitIsCutOffButStillABoundary() {
+        try (Trace t = Tempo.trace(SEARCH, opts().limit(0))) {
             clock.add(1);
-            Tempo.Phase p = t.phase(DECODE); // no row left: dropped
+            Tempo.Phase p = t.phase(DECODE); // no row within the limit: cut off
             p.set(BYTES, 1).fail().label("Decode");
             assertEquals(0, p.elapsedNanos());
             clock.add(2);
             t.done(DECODE);                  // still the open phase: no mismatch
-            assertEquals(1, t.dropped());
+            assertEquals(0, t.dropped());
+            assertEquals(1, t.cutOff());
             assertEquals(0, t.misuses());
-            assertEquals(0, t.total(DECODE).count()); // like a span past the cap
+            assertEquals("count=1 sum=2 mean=2 min=2 max=2 waitSum=0 waitMax=0", t.total(DECODE).toString()); // like a span past it
             assertEquals("0.000s", t.toRuntime(3));
         }
     }
 
     @Test
     void phasesOfCutOffSpansCountTowardsTheTotals() {
-        Trace t = Tempo.trace(SEARCH, opts().budget(0));
+        Trace t = Tempo.trace(SEARCH, opts().limit(0));
         try (Span cut = t.span(MATCH)) {
             Tempo.Phase p = cut.phase(DECODE);
             assertNotSame(Tempo.Phase.NOOP, p);
@@ -1414,15 +1405,15 @@ class TempoTest {
 
     @Test
     void phasesAllocateNothingOnceWarm() {
-        int rounds = 2_000; // two rows per round, and a span cut off
-        for (int i = 0; i < 3; i++) { // as large as the trace measured: the thread pools as many handles
-            Trace warm = Tempo.trace(SEARCH, opts().budget(0));
+        int rounds = 2_000; // three rows per round: two phases and a span
+        for (int i = 0; i < 3; i++) { // as large as the trace measured: the thread pools as many handles and chunks
+            Trace warm = Tempo.trace(SEARCH, opts());
             phases(warm, rounds + 1);
             warm.close();
             warm.release();
         }
-        Trace t = Tempo.trace(SEARCH, opts().budget(0));
-        phases(t, 1); // creates the phase state, the handles, the event table and the events of the cut-off spans
+        Trace t = Tempo.trace(SEARCH, opts());
+        phases(t, 1); // creates the phase state and the handles
         assertEquals(0, allocatedBy(() -> phases(t, rounds)), "bytes allocated by " + rounds + " rounds");
         t.close();
         assertEquals(0, t.misuses());
@@ -2086,8 +2077,8 @@ class TempoTest {
     @Test
     void renderingWhileNewLanesHandOffNeverThrows() throws Exception {
         int n = 1000;
-        Trace t = Tempo.trace(SEARCH, opts().lanes(n + 2).budget(Integer.MAX_VALUE).cpu(false)); // no handoff is cut off
-        for (int i = 0; i < 8000; i++) t.set(BYTES, i); // a slow first shape widens the window
+        Trace t = Tempo.trace(SEARCH, opts().lanes(n + 2).limit(Integer.MAX_VALUE).cpu(false)); // no handoff is cut off
+        for (int i = 0; i < 4000; i++) t.set(BYTES, i); // a slow first shape widens the window (within the lane's room)
         AtomicBoolean stop = new AtomicBoolean();
         AtomicReference<Throwable> thrown = new AtomicReference<>();
         SynchronousQueue<Task> queue = new SynchronousQueue<>();
@@ -2215,36 +2206,6 @@ class TempoTest {
                 "  match 0+0 handoff~7"), tree(t));
     }
 
-    @Test
-    void tasksPastALanesCapAreLeftOutButNotNeverStarted() throws Exception {
-        ExecutorService pool = worker("worker-1");
-        try {
-            Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE).cpu(false)); // no handoff is cut off
-            int n = Tempo.Lane.MAX_EVENTS / 2 + 1; // a task takes two events (link and queue wait)
-            Task[] hs = tasks(n);
-            clock.add(3);
-            pool.submit(() -> {
-                Span outer = hs[0].tryBegin();
-                for (int i = 1; i < n; i++) hs[i].tryBegin().close(); // inline in outer, until the worker's lane is full
-                outer.close();
-            }).get();
-            t.close();
-            int[] handoffs = {0}, unstarted = {0};
-            t.forEachSpan(v -> {
-                if (v.handoff()) handoffs[0]++;
-                if (v.neverStarted()) unstarted[0]++;
-            });
-            assertEquals(n - 1, handoffs[0]);
-            assertEquals(0, unstarted[0]);
-            assertEquals(1, t.dropped());
-            assertEquals("count=" + (n - 1) + " sum=0 mean=0 min=0 max=0 waitSum=" + 3 * n + " waitMax=3",
-                    t.total(MATCH).toString());
-            assertEquals(0, t.misuses());
-        } finally {
-            pool.shutdown();
-        }
-    }
-
     /** Pool threads interleave tasks of concurrent traces; every span lands in its own trace (real threads and clock). */
     @Test
     void concurrentTracesKeepTheirTasksApart() throws Exception {
@@ -2302,13 +2263,13 @@ class TempoTest {
         }
     }
 
-    /** A trace for the allocation tests: tasks drawn, or cut off (budget 0). */
+    /** A trace for the allocation tests: tasks drawn, or cut off (limit 0). */
     private Trace allocTrace(int mode) {
-        return Tempo.trace(SEARCH, opts().budget(mode == 1 ? 0 : Integer.MAX_VALUE));
+        return Tempo.trace(SEARCH, opts().limit(mode == 1 ? 0 : Integer.MAX_VALUE));
     }
 
     /**
-     * Cost promise 2: a task is the one object its submit allocates, drawn or cut off past the budget, and
+     * Cost promise 2: a task is the one object its submit allocates, drawn or cut off past the limit, and
      * its run on the worker (a span inside it included) allocates nothing. Cut off, the first tasks fill the
      * worker lane's room for events that only the totals read; past it, the trace's lane-less totals take
      * them, created once.
@@ -2337,7 +2298,7 @@ class TempoTest {
                     assertTrue(submit > 0 && submit % n == 0 && submit / n <= 48, "mode " + mode + ": task() allocated " + submit + " B for " + n);
                     assertEquals(0, pool.submit(() -> allocatedBy(() -> run(hs))).get(), "mode " + mode + ": bytes the tasks allocated");
                 }
-                assertEquals(mode == 1 ? 4 * n : 0, t.cutOff()); // past the budget each task and its span
+                assertEquals(mode == 1 ? 4 * n : 0, t.cutOff()); // past the limit each task and its span
                 assertEquals(2 * n, t.total(MATCH).count());
                 assertEquals(2 * n, t.total(LOAD).count());
                 assertEquals(0, t.misuses() + t.dropped());
@@ -2363,7 +2324,7 @@ class TempoTest {
     @Test
     void aPoolThreadRunsTasksOfInterleavedTracesWithoutAllocating() throws Exception {
         int traces = 8, rounds = 40;
-        Trace earlier = Tempo.trace(SEARCH, new Options().budget(traces * rounds));
+        Trace earlier = Tempo.trace(SEARCH, new Options().limit(traces * rounds));
         for (int i = 0; i < traces * rounds; i++) earlier.span(LOAD).close();
         earlier.close();
         earlier.release();
@@ -2523,7 +2484,7 @@ class TempoTest {
     void totalsAreTheSameWhateverTheTraceDraws() {
         List<String> got = new ArrayList<>();
         for (int mode = 0; mode < 2; mode++) {
-            Trace t = Tempo.trace(SEARCH, opts().budget(mode == 1 ? 0 : 512)); // drawn, cut off
+            Trace t = Tempo.trace(SEARCH, opts().limit(mode == 1 ? 0 : 512)); // drawn, cut off
             for (int i = 1; i <= 3; i++) {
                 try (Span s = Tempo.span(MATCH)) {
                     clock.add(i);
@@ -2757,9 +2718,9 @@ class TempoTest {
     }
 
     @Test
-    void spansPastTheBudgetAndAddsAllocateNothingOnceWarm() {
+    void spansPastTheLimitAndAddsAllocateNothingOnceWarm() {
         Name agg = Tempo.name("alloc-agg"), heard = Tempo.name("alloc-heard");
-        Trace t = Tempo.trace(SEARCH, opts());
+        Trace t = Tempo.trace(SEARCH, opts().limit(512));
         Span s = t;
         Runnable calls = () -> {
             for (int i = 0; i < 10_000; i++) {
@@ -2839,13 +2800,13 @@ class TempoTest {
     void recordedSpansAllocateNothingOnceWarm() {
         int spans = 8_000;
         for (int round = 0; round < 3; round++) { // fills the chunk and handle pools, loads every class on the path
-            Trace warm = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE));
+            Trace warm = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE));
             record(warm, spans + 1);
             warm.close();
             warm.release();
         }
 
-        Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE));
+        Trace t = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE));
         record(t, 1); // creates the event table
         assertEquals(0, allocatedBy(() -> record(t, spans)), "bytes allocated by " + spans + " spans");
         t.close();
@@ -2854,7 +2815,7 @@ class TempoTest {
 
     @Test
     void spansPastTheBudgetAllocateNothing() {
-        Trace t = Tempo.trace(SEARCH, opts().budget(0));
+        Trace t = Tempo.trace(SEARCH, opts().limit(0));
         Span c = t;
         Runnable calls = () -> {
             for (int i = 0; i < 8_000; i++) {

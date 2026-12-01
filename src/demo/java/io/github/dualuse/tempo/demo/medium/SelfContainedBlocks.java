@@ -17,8 +17,8 @@ import java.util.concurrent.Future;
  * <p>It shows a nested trace as a self-contained block. Top-level, the renderer's {@code Tempo.trace} is
  * a trace like any other. Inside the request it joins the request's trace as a subtree, and still works
  * for the renderer exactly as if it were top-level: its {@code total(name)} counts its own subtree only,
- * its tasks on the pool included; its {@code Options} (a sub-budget, strict mode) hold inside it and in
- * its tasks; and {@code printOnClose} logs its own runtime line. The request's totals still count
+ * its tasks on the pool included; its {@code Options} (strict mode here) hold inside it and in its
+ * tasks, all but the limit, which is the request's; and {@code printOnClose} logs its own runtime line. The request's totals still count
  * everything, and its header shows the block's spans where they ran. The renderer's settings are one
  * shared, immutable {@code Options} constant.
  *
@@ -45,9 +45,9 @@ public final class SelfContainedBlocks {
 
     /**
      * The renderer's own settings, configured once and shared by every run: Options are immutable, so no
-     * caller can change them for the others. At most 16 spans and tasks drawn per run, strict in tests.
+     * caller can change them for the others. Strict in tests.
      */
-    static final Tempo.Options RENDERER = Tempo.Options.DEFAULTS.budget(16).strict(true);
+    static final Tempo.Options RENDERER = Tempo.Options.DEFAULTS.strict(true);
 
     static final int PICTURES = 3;
 

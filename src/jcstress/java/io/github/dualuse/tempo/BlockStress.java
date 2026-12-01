@@ -14,9 +14,8 @@ import static org.openjdk.jcstress.annotations.Expect.ACCEPTABLE;
 import static org.openjdk.jcstress.annotations.Expect.FORBIDDEN;
 
 /**
- * jcstress tests of the scope state of nested Trace Blocks: a nested Trace Block's sub-budget taken from
- * the trace's by lanes on two threads and given back, the scope a task carries to the thread where it runs
- * (drawn and cut off), and a nested Trace Block's totals read while its task still records.
+ * jcstress tests of the scope state of nested Trace Blocks: the scope a task carries to the thread where
+ * it runs (drawn and cut off), and a nested Trace Block's totals read while its task still records.
  */
 public final class BlockStress {
 
@@ -34,43 +33,9 @@ public final class BlockStress {
         return ctx.register(new Tempo.Lane(ctx, new Tempo.ThreadSlot()));
     }
 
-    /** A trace whose clock moves on every read, without CPU time, with {@code budget}. */
-    static Tempo.Context context(int budget) {
-        return new Tempo.Context(new Tempo.Options().clock(new AtomicLong()::incrementAndGet).cpu(false).budget(budget));
-    }
-
-    /**
-     * A lane of the block takes its sub-budget (2) twice, one at a time, while a lane of the trace outside
-     * the block takes from the trace's budget (2). The block never draws more than the trace has left and
-     * no credit is lost or made. Result: what the block's lane got, what the trace's lane got, and whether
-     * both budgets balance (1).
-     */
-    @JCStressTest
-    @Outcome(id = {"2, 0, 1", "1, 1, 1"}, expect = ACCEPTABLE, desc = "The block took the trace's last credits, or shared them")
-    @Outcome(expect = FORBIDDEN, desc = "More handed out than the trace had, or a budget out of balance")
-    @State
-    public static class SubBudget {
-        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().budget(2));
-        final Tempo.Lane lane = lane(ctx);
-        final Tempo.Trace block = block(ctx, lane, new Tempo.Options().budget(2));
-        int inBlock, outside;
-
-        @Actor
-        public void blockLane() {
-            inBlock = block.credits() + block.credits();
-        }
-
-        @Actor
-        public void traceLane() {
-            outside = ctx.root.credits();
-        }
-
-        @Arbiter
-        public void arbiter(III_Result r) {
-            r.r1 = inBlock;
-            r.r2 = outside;
-            r.r3 = ctx.unspent() + inBlock + outside == 2 && block.unspent() + inBlock == 2 ? 1 : 0;
-        }
+    /** A trace whose clock moves on every read, without CPU time, with {@code limit}. */
+    static Tempo.Context context(int limit) {
+        return new Tempo.Context(new Tempo.Options().clock(new AtomicLong()::incrementAndGet).cpu(false).limit(limit));
     }
 
     /**
@@ -113,41 +78,7 @@ public final class BlockStress {
     }
 
     /**
-     * A lane of the block takes a block of its sub-budget (2) while the trace has 1 credit left, so it gives
-     * back what the trace could not hand it, and races another lane of the block refunding the 2 it held:
-     * the give-back and the refund both land, whatever the order. Result: what the block's lane got (1 if
-     * the trace had only 1 left, 2 after the refund), and whether both budgets balance (1).
-     */
-    @JCStressTest
-    @Outcome(id = {"1, 1", "2, 1"}, expect = ACCEPTABLE, desc = "Took before the refund (one, the rest given back) or after it")
-    @Outcome(expect = FORBIDDEN, desc = "A credit lost or made by the give-back racing the refund")
-    @State
-    public static class SubBudgetRefund {
-        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().budget(3));
-        final Tempo.Lane lane = lane(ctx);
-        final Tempo.Trace block = block(ctx, lane, new Tempo.Options().budget(128)); // takes 2 at a time
-        final int held = block.credits(); // the other lane's: the trace has 1 left
-        int got;
-
-        @Actor
-        public void take() {
-            got = block.credits();
-        }
-
-        @Actor
-        public void refund() {
-            block.refund(held);
-        }
-
-        @Arbiter
-        public void arbiter(II_Result r) {
-            r.r1 = got;
-            r.r2 = held == 2 && ctx.unspent() + got == 3 && block.unspent() + got == 128 ? 1 : 0;
-        }
-    }
-
-    /**
-     * A task of the block cut off past the budget runs on a worker while the submitter keeps cutting off
+     * A task of the block cut off past the limit runs on a worker while the submitter keeps cutting off
      * tasks in the block. The task still runs in the block, its run in an entry of the worker's lane that
      * the block's totals read. Result: the block's count, the trace's count of tasks that ran.
      */

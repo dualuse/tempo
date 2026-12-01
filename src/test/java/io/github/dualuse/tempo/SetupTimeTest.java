@@ -194,14 +194,14 @@ class SetupTimeTest {
 
     @Test
     void aTasksQueueWaitEndsBeforeItsCpuRead() throws Exception {
-        for (int budget : new int[] {512, 0}) { // a recorded handoff, and one cut off past the budget
+        for (int limit : new int[] {512, 0}) { // a recorded handoff, and one cut off past the limit
             TempoTest.Clock clock = new TempoTest.Clock();
             long[] cpu = {0};
             LongSupplier costly = () -> { // every CPU read costs 7 ns of wall time
                 clock.add(7);
                 return cpu[0];
             };
-            Trace t = Tempo.trace(SEARCH, new Options().clock(clock).cpuClock(costly).cpu(true).budget(budget));
+            Trace t = Tempo.trace(SEARCH, new Options().clock(clock).cpuClock(costly).cpu(true).limit(limit));
             clock.add(10);
             Task h = Tempo.task(MATCH); // submitted at 17: the root's CPU read came first
             clock.add(30);
@@ -213,10 +213,10 @@ class SetupTimeTest {
             }));
             t.close();                           // 66
             Tempo.Total a = t.total(MATCH);
-            assertEquals(30, a.waitSum(), "budget " + budget + ": the wait is the time in the queue, no read in it");
+            assertEquals(30, a.waitSum(), "limit " + limit + ": the wait is the time in the queue, no read in it");
             // the start's CPU read is the task's run time; a task cut off draws no CPU time and reads none
-            assertEquals(budget > 0 ? 12 : 5, a.sum(), "budget " + budget + ": the run time");
-            if (budget > 0) {
+            assertEquals(limit > 0 ? 12 : 5, a.sum(), "limit " + limit + ": the run time");
+            if (limit > 0) {
                 assertEquals(lines(
                         "search 0+66",
                         "  match 17+12 handoff~30 @worker"), tree(t));
@@ -225,7 +225,7 @@ class SetupTimeTest {
             t.forEachSpan(v -> {
                 if (v.name() == MATCH) cpus.add(v.cpuNanos());
             });
-            assertEquals(budget > 0 ? List.of(3L) : List.of(), cpus);
+            assertEquals(limit > 0 ? List.of(3L) : List.of(), cpus);
         }
     }
 
@@ -236,14 +236,14 @@ class SetupTimeTest {
      */
     @Test
     void aTasksQueueWaitEndsBeforeItsLaneIsSetUp() throws Exception {
-        for (int budget : new int[] {512, 0}) { // a recorded handoff, and one cut off past the budget
+        for (int limit : new int[] {512, 0}) { // a recorded handoff, and one cut off past the limit
             Trace[] trace = new Trace[1];
             AtomicLong base = new AtomicLong(1_000_000_000L);
             LongSupplier clock = () -> {
                 Trace t = trace[0];
                 return base.get() + (t == null ? 0 : 1000L * (t.ctx.lanesById().length - 1));
             };
-            Trace t = trace[0] = Tempo.trace(SEARCH, new Options().clock(clock).cpu(false).budget(budget));
+            Trace t = trace[0] = Tempo.trace(SEARCH, new Options().clock(clock).cpu(false).limit(limit));
             base.addAndGet(10);
             Task h = Tempo.task(MATCH); // submitted at 10
             base.addAndGet(30);
@@ -254,9 +254,9 @@ class SetupTimeTest {
             }));
             t.close();
             Tempo.Total a = t.total(MATCH);
-            assertEquals(30, a.waitSum(), "budget " + budget + ": the wait is the time in the queue, no lane setup in it");
-            assertEquals(1005, a.sum(), "budget " + budget + ": the lane setup is the task's run time");
-            if (budget > 0) {
+            assertEquals(30, a.waitSum(), "limit " + limit + ": the wait is the time in the queue, no lane setup in it");
+            assertEquals(1005, a.sum(), "limit " + limit + ": the lane setup is the task's run time");
+            if (limit > 0) {
                 assertEquals(lines(
                         "search 0+1045",
                         "  match 10+1005 handoff~30 @worker"), tree(t));

@@ -30,7 +30,7 @@ import java.util.function.Predicate;
  * on an opt-in ({@code tempo=1}), and times the routing before the handler; a handler that reaches the
  * request's span with {@code Tempo.current()} to mark its phases; tasks from the request thread and from a pool thread (the chain request → {@code io-N} → {@code
  * cpu-N}, with a queue wait on each hop), through {@code Tempo.executor} and as {@code Tempo.runnable}
- * task objects; blocking waits; a hot loop that spends the budget and is cut off; an early exit that takes
+ * task objects; blocking waits; a hot loop of spans, all of them rows within the limit; an early exit that takes
  * back every task that has not begun ({@code Task.cancel()} either wins, and the task never runs, or
  * loses to a task already running); a straggler; and the four response headers. It puts together what
  * {@code WorkerPool}, {@code BudgetAndFolding} and {@code ResponseHeaders} show one at a time.
@@ -43,8 +43,8 @@ import java.util.function.Predicate;
  *
  * Look for: {@code load} on {@code io-*} and {@code match} on {@code cpu-*}, each after its
  * queue wait ({@code ░} in the lanes, {@code ~} in the header), the matches waiting longer and longer
- * because three threads cannot keep up with the loads; {@code score} rows inside the first matches
- * only, the rest cut off and counted in {@code x=}, as are the tasks past the budget;
+ * because three threads cannot keep up with the loads; {@code score} rows inside the matches, all
+ * recorded, which the header's ladder folds or leaves out to fit, counted in {@code x=};
  * the tasks cancelled by the early exit ({@code ⊘}, flag {@code c}); the cold load still open
  * ({@code ▶}, flag {@code o}) on a live lane ({@code ●}). In {@code --tree}, CPU against wall time:
  * {@code match} is on CPU nearly all of its time, {@code load} hardly at all. {@code Runtime} and
@@ -220,7 +220,7 @@ public final class SearchRequest {
         rerank.submit(MATCH, cpu, () -> match(rerank, id));
     }
 
-    /** On {@code cpu-N}: a hot loop of one span per feature. Past the budget, they are cut off. */
+    /** On {@code cpu-N}: a hot loop of one span per feature, each a row within the limit. */
     void match(Rerank rerank, int id) {
         for (int f = 0; f < FEATURES; f++) {
             try (Tempo.Span s = Tempo.span(SCORE)) {
@@ -333,8 +333,7 @@ public final class SearchRequest {
         Demo.check(count(rows, v -> v.name == AWAIT && v.waiting && requestThread.equals(v.thread)) == 3,
                 "the request thread blocked three times, each wait flagged w");
 
-        // The chain. The first match task comes before any score span, so the budget still has room for it
-        // to be a row of its own.
+        // The chain. Every task is a row of its own, the request being far within the limit.
         Demo.check(count(rows, v -> v.name == MATCH && v.task && v.ran()
                         && v.thread.startsWith("cpu-") && v.parent.name == LOAD && v.parent.thread.startsWith("io-")
                         && v.parent.parent.depth == 0 && requestThread.equals(v.parent.parent.thread)) > 0,
@@ -345,19 +344,18 @@ public final class SearchRequest {
         // The early exit. Cancelled before it began: a task with flag c and no run time.
         long cancelled = count(rows, v -> (v.name == LOAD || v.name == MATCH) && v.task && v.cancelled);
         Demo.check(r.cancelled > 0, "the early exit took back at least one queued task");
-        // A task submitted past the budget is cut off, taken back or not: drawn nowhere, so not shown cancelled.
         // After stop() every task has begun or was taken back, so a drawn one that never began would be a
         // task taken back without its c.
         Demo.check(cancelled <= r.cancelled
                         && count(rows, v -> (v.name == LOAD || v.name == MATCH) && v.task && v.neverStarted) == 0,
-                "each task taken back that is drawn shows cancelled (^c), the rest were cut off: " + cancelled + " of " + r.cancelled);
+                "each task taken back that is drawn shows cancelled (^c): " + cancelled + " of " + r.cancelled);
         Demo.check(count(rows, v -> v.misuse || v.healed) == 0, "no misuse, nothing healed");
 
-        // The budget, 512 by default, is spent before the exit, whatever the timing: four matches have
-        // ended, and 2 + 48 tasks + 4 x (1 task + 128 score spans) is more than 512.
-        Demo.check(r.snapshot.total(SCORE).count() > count(rows, v -> v.name == SCORE),
-                "past the budget, score spans are cut off: fewer rows than the totals count");
-        Demo.check(Demo.dropped(r.tempoTiming) > 0, "the header counts the spans cut off in x=, as dropped");
+        // The limit, 100,000 rows by default, is a safety net far above this request: nothing is cut off, and
+        // every score span that ended is a row (those still open in a straggler are rows the totals skip).
+        Demo.check(r.snapshot.cutOff() == 0 && count(rows, v -> v.name == SCORE) >= r.snapshot.total(SCORE).count(),
+                "within the limit nothing is cut off: every score span is a row");
+        Demo.check(Demo.field(r.tempoTiming, "x") != null, "the header's ladder decides what fits and counts the rest in x=");
         int total = Demo.bytes(r.runtime) + Demo.bytes(r.serverTiming) + Demo.bytes(r.tempoTiming)
                 + (r.tempoLink == null ? 0 : Demo.bytes(r.tempoLink));
         Demo.check(total <= HEADER_LIMIT, "the timing headers keep to " + HEADER_LIMIT + " bytes together: " + total);

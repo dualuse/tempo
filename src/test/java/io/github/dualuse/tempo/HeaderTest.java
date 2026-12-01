@@ -264,10 +264,10 @@ class HeaderTest {
         }
     }
 
-    /** Tasks past the budget are cut off with the tasks submitted in them: none is drawn, all count as dropped. */
+    /** Tasks past the limit are cut off with the tasks submitted in them: none is drawn, all count as dropped. */
     @Test
     void tasksPastTheBudgetAreCutOffAndCountAsDropped() {
-        Trace t = Tempo.trace(SEARCH, opts().budget(0).cpu(false));
+        Trace t = Tempo.trace(SEARCH, opts().limit(0).cpu(false));
         for (int i = 0; i < 3; i++) {
             clock.add(1000);
             try (Span b = Tempo.task(LOAD).tryBegin()) { // cut off, run inline
@@ -288,10 +288,10 @@ class HeaderTest {
     /** A task cut off and still open at the render is drawn nowhere, and counts as dropped all the same. */
     @Test
     void anOpenCutOffTaskCountsAsDropped() {
-        Trace t = Tempo.trace(SEARCH, opts().budget(0).cpu(false));
+        Trace t = Tempo.trace(SEARCH, opts().limit(0).cpu(false));
         Task h = Tempo.task(LOAD);
         clock.add(1000);
-        Span x = h.tryBegin(); // caller-runs, past the budget
+        Span x = h.tryBegin(); // caller-runs, past the limit
         clock.add(1000);
         String main = name(Thread.currentThread().getName());
         assertEquals("v1;w=mwevdy2z;x=0.1;l=0;T=" + main + ";N=search;S=00.0.2^o;e=1", t.toHeader()); // rendered while recording
@@ -342,7 +342,7 @@ class HeaderTest {
     static final long[] LONGS = {0, -1, 42, 9007199254740991L, Long.MAX_VALUE, Long.MIN_VALUE};
 
     /**
-     * Random recordings on four threads (spans, detail and deep spans over a small budget, phases,
+     * Random recordings on four threads (spans, detail and deep spans over a small limit, phases,
      * unnamed spans, attributes, flags, CPU, handoffs begun elsewhere, inline,
      * cancelled or never) on a clock moving in
      * odd nanoseconds, rendered closed or while open: the decoder reads back exactly what the
@@ -380,7 +380,7 @@ class HeaderTest {
     }
 
     /**
-     * A random recording on four threads (spans, detail and deep spans over a small budget, phases,
+     * A random recording on four threads (spans, detail and deep spans over a small limit, phases,
      * unnamed spans, attributes, flags, CPU, handoffs begun elsewhere, inline,
      * cancelled or never) on a clock moving in odd nanoseconds, taken closed or while open, then closed and
      * released. {@code inline} receives the handoffs ({@code lane << 32 | row}) begun as caller-runs.
@@ -392,7 +392,7 @@ class HeaderTest {
     /** {@link #randomSnapshot(SplittableRandom, int, Set)}; without {@code phases}, no phases and no unnamed spans. */
     static Snapshot randomSnapshot(SplittableRandom rnd, int round, Set<Long> inline, boolean phases) {
         try (GoldenTest.Script s = new GoldenTest.Script(1794567890123L + round, "http-1", "cpu 1", "cpu-2", "io_1")) {
-            Options o = s.options().budget(rnd.nextInt(40)).cpu(rnd.nextBoolean()); // past it, spans and handoffs cut off
+            Options o = s.options().limit(rnd.nextInt(40)).cpu(rnd.nextBoolean()); // past it, spans and handoffs cut off
             Trace t = s.at(0, () -> Tempo.trace(SEARCH, o));
             List<List<Span>> stacks = new ArrayList<>();
             for (int i = 0; i < 4; i++) stacks.add(new ArrayList<>());

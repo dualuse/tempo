@@ -216,7 +216,7 @@ public final class Demo {
         return x == null ? 0 : Long.parseLong(x.substring(0, x.indexOf('.')), 36);
     }
 
-    /** How many spans a value left out, cut off past the budget among them: the second part of {@code x=}; 0 without. */
+    /** How many spans a value left out, cut off past the limit among them: the second part of {@code x=}; 0 without. */
     public static long dropped(String value) {
         String x = field(value, "x");
         return x == null ? 0 : Long.parseLong(x.substring(x.indexOf('.') + 1), 36);

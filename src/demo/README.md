@@ -80,7 +80,7 @@ totals, headers, self-contained blocks), and the complex ones combine them into 
 
 | Demo | What it teaches | Tempo API it introduces |
 |---|---|---|
-| `BudgetAndFolding` | A small budget for every request and a larger one when the client asks for it, spans drawn first come, first served, a hot loop cut off once the budget is spent, and totals that count every span whatever the trace drew. | `Options.budget`, `Trace.total`, `Total.mean`, `x=` |
+| `BudgetAndFolding` | The limit as a safety net, the same for every request: a hot loop drawn whole and folded into the header at output, 3,000 bytes or more when the client asks for it, a runaway loop cut off past the limit, and totals that count every span whatever the trace drew. | `Options.limit`, `Options.headerBytes`, `Trace.cutOff`, `Trace.total`, `Total.mean`, `x=` |
 | `WorkerPool` | Work submitted to thread pools: queue wait, CPU time per task, a blocking join, and the ways a task ends without running on the pool (caller-runs, rejected, cancelled through its future by an early exit). | `Tempo.executor`, `Future.cancel`, `waiting`, `Tempo.current` in a task, `Options.cpu` |
 | `MetricsAndTotals` | Spans that also feed a service's metrics once the trace is done, totals of spans and of pool tasks, with the tasks' queue wait, and a measurement taken elsewhere. | `Trace.forEachSpan`, `Trace.total` (`count`, `mean`, `waitSum`, `waitMax`), `Span.add`, `Trace.elapsedNanos` |
 | `ResponseHeaders` | Getting a trace out of a service: four headers under one byte limit, a link to a self-hosted viewer, reading a trace in code. | `toHeader(maxBytes)`, `toLink(base)`, `snapshot`, `x=folded.dropped` |

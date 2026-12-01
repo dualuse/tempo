@@ -52,7 +52,7 @@ class LifetimeTest {
 
     @Test
     void aSnapshotStaysCompleteAfterReleaseAndTheReuseOfItsChunks() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts().budget(1));
+        Trace t = Tempo.trace(SEARCH, opts().limit(2));
         Span s = t.set(BYTES, 7);
         s.phase(DECODE).label("Decode #1");
         s.span(LOAD).close();
@@ -67,8 +67,8 @@ class LifetimeTest {
                 clock.add(4);
             }
         }));
-        Span open = Tempo.trace(LOAD); // a block, drawn whatever the budget
-        Snapshot early = t.snapshot(); // the open span is clamped to this instant
+        Span open = Tempo.trace(LOAD); // a nested Trace Block past the limit: cut off, its time in the totals
+        Snapshot early = t.snapshot(); // the open root is clamped to this instant
         clock.add(5);
         open.close();
         t.close();
@@ -76,14 +76,12 @@ class LifetimeTest {
         String expected = lines(
                 "search 0+12 bytes=7",
                 "  decode 0+2 phase 'Decode #1'",
-                "  load 0+0",
-                "  load 7+5"); // the match task past the budget too: cut off
+                "  load 0+0"); // the second load, the match task and the nested Trace Block past the limit: cut off
         assertEquals(expected, tree(snap));
         assertEquals(lines(
                 "search 0+7 open bytes=7",
                 "  decode 0+2 phase 'Decode #1'",
-                "  load 0+0",
-                "  load 7+0 open"), tree(early));
+                "  load 0+0"), tree(early));
         t.release();
         t.release();
         assertEquals("", tree(t));
@@ -97,13 +95,14 @@ class LifetimeTest {
         assertEquals(expected, tree(snap));
         assertEquals(12, snap.elapsedNanos());
         assertEquals("count=3 sum=5 mean=1 min=0 max=5 waitSum=0 waitMax=0", snap.total(LOAD).toString());
-        assertEquals(2, snap.dropped()); // the load and the match cut off
+        assertEquals(3, snap.dropped()); // the load, the match and the nested Trace Block cut off
+        assertEquals(3, snap.cutOff());
         other.release();
     }
 
     @Test
     void releaseReturnsEveryChunkAndKeepsOnlyLaneShells() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts().budget(Integer.MAX_VALUE));
+        Trace t = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE));
         for (int i = 0; i < 2_000; i++) t.span(LOAD).set(BYTES, i).close();
         Task h = Tempo.task(MATCH);
         assertNull(onThread("worker-1", () -> {
@@ -249,7 +248,7 @@ class LifetimeTest {
         try {
             for (int k = 0; k < traces && failed.get() == null; k++) {
                 long stamp = k;
-                Trace t = Tempo.trace(SEARCH, new Options().budget(64));
+                Trace t = Tempo.trace(SEARCH, new Options().limit(64));
                 t.set(STAMP, stamp);
                 recent.set(k % recent.length(), t);
                 List<Future<?>> fs = new ArrayList<>();

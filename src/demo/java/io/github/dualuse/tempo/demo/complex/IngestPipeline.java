@@ -20,7 +20,7 @@ import java.util.concurrent.LinkedBlockingQueue;
  * <p>It shows hand-written stage workers, threads of the service that take jobs from a queue of their
  * own: the request puts a job with a bare task ({@code Tempo.task}) on each worker's queue, and the
  * worker begins it with {@code tryBegin()}, which ends the queue wait and joins the request's trace, so
- * each worker records one lane. It also shows per-frame spans that run past the trace's budget and are
+ * each worker records one lane. It also shows per-frame spans that run past the trace's limit and are
  * cut off, counted in the totals only, end of stream with poison pills, a summary for the response body
  * built from {@code t.total(name)} (count, sum, mean and slowest), a header kept to its byte limit by
  * folding, and backpressure as {@code waiting()} spans that show where the pipeline is throttled. The header's aggregates carry count, sum, min and max. It builds on {@code
@@ -35,8 +35,8 @@ import java.util.concurrent.LinkedBlockingQueue;
  * Look for: {@code describe-1} busy from start to end (the slowest stage); {@code backpressure} with
  * flag {@code w} on {@code main} and on the decode threads, because the queues in front of
  * {@code describe} stay full; {@code decode}, {@code describe} and {@code store} as rows until the
- * budget is spent, the rest cut off; 8 {@code flush}es, the last one at end of
- * stream; {@code drain} on {@code main} (cut off past the budget, so in the totals only) waiting until
+ * limit is spent, the rest cut off; 8 {@code flush}es, the last one at end of
+ * stream; {@code drain} on {@code main} (cut off past the limit, so in the totals only) waiting until
  * every stage has finished, so no lane is still live
  * ({@code l=}) when the response is rendered. Or open the printed Tempo-Link.
  */
@@ -52,7 +52,7 @@ public final class IngestPipeline {
             FRAMES = Tempo.name("frames"), BYTES = Tempo.name("bytes");
 
     // Per-frame work and the blocked puts: t.total(name) counts them whatever the trace draws, so the
-    // summary in the body stays complete past the budget, where these write no rows.
+    // summary in the body stays complete past the limit, where these write no rows.
     static final Tempo.Name DECODE = Tempo.name("decode"), DESCRIBE = Tempo.name("describe"),
             STORE = Tempo.name("store"), FLUSH = Tempo.name("flush"),
             BACKPRESSURE = Tempo.name("backpressure");
@@ -62,11 +62,12 @@ public final class IngestPipeline {
     static final int READ_MS = 1, DECODE_US = 1_500, DESCRIBE_US = 4_000, STORE_US = 100, FLUSH_MS = 3;
 
     /**
-     * Spans and tasks drawn one by one; past it spans are cut off. 120 frames make over 480 spans, so the budget
+     * Rows drawn one by one; past them spans are cut off. 120 frames make over 480 spans, so the limit
      * keeps the trace bounded however long the stream is. It still records more than a
-     * header of {@link #HEADER_BYTES} can hold, so the header folds further.
+     * header of {@link #HEADER_BYTES} can hold, so the header folds further. Lenient: in strict mode a span
+     * past the limit throws.
      */
-    static final int BUDGET = 320, HEADER_BYTES = 3_000;
+    static final int LIMIT = 320, HEADER_BYTES = 3_000;
 
     /** One frame on its way through the pipeline. */
     static final class Frame {
@@ -177,8 +178,7 @@ public final class IngestPipeline {
     }
 
     static void upload(List<Worker> decoders, Worker describer, Worker writer) throws Exception {
-        Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.budget(BUDGET)
-                .headerBytes(HEADER_BYTES).strict(true));
+        Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.limit(LIMIT).headerBytes(HEADER_BYTES));
         try (t) {
             t.set(FRAMES, FRAME_COUNT);
             BlockingQueue<Frame> toDecode = new ArrayBlockingQueue<>(QUEUE), toDescribe = new ArrayBlockingQueue<>(QUEUE),
@@ -316,7 +316,7 @@ public final class IngestPipeline {
             Demo.check(Demo.count(t, n) <= FRAME_COUNT, n + ": at most one row per frame");
         }
         Demo.check(Demo.count(t, DECODE) + Demo.count(t, DESCRIBE) + Demo.count(t, STORE) < 3 * FRAME_COUNT,
-                "past the budget, per-frame spans are cut off: fewer rows than frames, every frame in the totals");
+                "past the limit, per-frame spans are cut off: fewer rows than frames, every frame in the totals");
         Demo.check(t.total(FLUSH).count() == (FRAME_COUNT + BATCH - 1) / BATCH,
                 "the store writes in batches of " + BATCH + ", the last one at end of stream");
 
@@ -339,7 +339,7 @@ public final class IngestPipeline {
         String main = Thread.currentThread().getName();
         Demo.check(Demo.count(t, v -> v.name() == BACKPRESSURE && v.waiting() && main.equals(v.thread())) >= 1,
                 "the request thread waited for room in the decode queue (backpressure)");
-        Demo.check(t.total(DRAIN).count() == 1, "the response waited for the stages (drain, past the budget: in the totals only)");
+        Demo.check(t.total(DRAIN).count() == 1, "the response waited for the stages (drain, past the limit: in the totals only)");
         Demo.check(Demo.count(t, v -> v.open() || v.neverStarted() || v.failed()) == 0 && !header.contains(";l="),
                 "every stage finished before the response was rendered: nothing open, no live lane");
 
@@ -348,7 +348,7 @@ public final class IngestPipeline {
         Demo.check(headerSpans < recorded, "the trace records more spans than the header holds: the header folds further");
         String x = Demo.field(header, "x");
         Demo.check(x != null && Long.parseLong(x.substring(0, x.indexOf('.')), 36) > 0, "the header counts the spans it folded (x=)");
-        Demo.check(Demo.dropped(header) > 0, "and, as dropped, the spans cut off past the budget");
+        Demo.check(Demo.dropped(header) > 0 && t.cutOff() > 0, "and, as dropped, the spans cut off past the limit");
     }
 
     // ------------------------------------------------------------------ small helpers
