@@ -56,20 +56,20 @@ begins; without blocks nothing switches, so a span in a block costs what one out
 lane's kit (the scopes from before each switch), which the thread's later lanes reuse. A task
 carries its nested Trace Block in one field, so tasks stay 48 and 56 B.
 
-A nested Trace Block keeps its own entries for its totals (its spans and tasks cut off, and its
-`add`s), so a nested Trace Block called many times adds entries to its lane's table with each
-call. The table hashes an entry's nested Trace Block with its key, so finding one costs the same
-at any count, and a thread keeps a table of up to 512 entries (64 B each, 32 KB per lane a thread
-has open at once) for its next trace. Within that, the `blockCallWithTask` and `addInBlock` calls allocate nothing besides
-their `Trace` and task; the gate holds them to it at 100 and 500 calls per trace, and their time
-to at most 1.5 times the 100-call figure at 500 calls. Before the fix the same benchmark took
-476 B and 720 ns per call at 500 calls (2.6 times its 100-call time): the entries of one name
-shared a probe chain and a grown table went to the GC with every trace. Past 512 entries a
-trace grows its table again and pays for that. Nested Trace Blocks fill at most three quarters of
-a lane's 4,096 entries; past that an occurrence goes to totals the nested Trace Block allocates
-once, so its totals and the trace's stay exact.
+What only a nested Trace Block's totals read (its spans and tasks cut off, and its `add`s) is an
+event on its lane, in the lane's pooled event chunks, attached to the row of the nested Trace
+Block it counts in, so a nested Trace Block called many times allocates nothing for it. The
+`blockCallWithTask` and `addInBlock` calls allocate nothing besides their `Trace` and task; the
+gate holds them to it at 100 and 500 calls per trace, and their time to at most 1.5 times the
+100-call figure at 500 calls. A lane writes such an event while it holds fewer events of any kind
+(attributes, labels and CPU readings included) than four per row and 4,096 besides, and fewer than
+three quarters of its event cap, which stay for the events that draw tasks and CPU. Past that an
+occurrence goes to lane-less totals, which a scope allocates once (about 470 B) and threads update
+with atomics, so all totals stay exact; a nested Trace Block called so often that its lane runs out
+of that room allocates them with each call. So does an `add` to a nested Trace Block from a task of a
+nested Trace Block inside it on another thread, whose lane never entered the outer one.
 
-A block's `total` reads the block, not the trace: its rows, events and aggregates on its own
+A block's `total` reads the block, not the trace: its rows and events on its own
 lane from its start to its end, and the lanes its tasks ran on, with one bit per row read
 (`blockTotal`: 512 B per call with the read, the `Trace` included, at any count). Read after
 each of 1,000 and 4,000 calls of a block of three spans, it took 0.7 and 0.6 µs per call,
@@ -92,8 +92,9 @@ solves this per-trace setup out of the per-task figure, from two cycle lengths, 
 setup of both threads (the submitter's trace and the worker's lane) to 1,024 B per trace.
 
 Promise 3: a span past the budget is timed like any other, so it costs its two clock reads and an
-update of the totals of its name in its lane, an entry which exists after the first such span: no
-row, no allocation. `spanFolded` measures it through the static API in a trace whose budget is spent;
+event for the totals of its name on its lane, in the lane's pooled event chunks: no row, no
+allocation. Past the lane's room for such events (see above) it updates the trace's lane-less
+totals instead, which exist after the first such span. `spanFolded` measures it through the static API in a trace whose budget is spent;
 `folded` does the same through a span handle (allocation gated, time reported below).
 
 Promise 4: `span` (through a span handle) is reported beside `spanStatic`; the `ThreadLocal`

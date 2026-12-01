@@ -262,10 +262,9 @@ public class TempoBenchmark {
     }
 
     /**
-     * A trace that calls a self-contained block {@code cycle} times, then the next trace. A call that keeps
-     * an aggregate entry of its own (an {@code add} in the block, which the block's totals read) grows the
-     * lane's table with the calls; up to {@code Kit.KEEP_AGGS} entries the thread keeps it for its next
-     * trace. The cycles stay below that, so the per-trace setup is the same at both.
+     * A trace that calls a self-contained block {@code cycle} times, then the next trace. A call that writes
+     * an event (an {@code add} in the block, which the block's totals read) grows the lane's events with the
+     * calls, in pooled chunks; the cycles keep the per-trace setup the same at both.
      */
     @State(Scope.Thread)
     public static class Blocks {
@@ -476,8 +475,8 @@ public class TempoBenchmark {
     }
 
     /**
-     * {@code add} in a block called many times: the duration goes to the lane's entry of the name in the
-     * block, found in constant time, so the call allocates its {@code Trace} only.
+     * {@code add} in a block called many times: the duration is an event on the lane, attached to the
+     * block's row, in the lane's pooled chunks, so the call allocates its {@code Trace} only.
      */
     @Benchmark
     public Tempo.Trace addInBlock(Blocks s) {
@@ -490,8 +489,8 @@ public class TempoBenchmark {
 
     /**
      * A block called many times in one trace, each call reading its own total when it ends: the read covers
-     * the block's rows, events and aggregates on its lane, not the trace's, so it costs the same however
-     * many calls came before.
+     * the block's rows and events on its lane, not the trace's, so it costs the same however many calls
+     * came before.
      */
     @Benchmark
     public Tempo.Total blockTotal(Blocks s) {

@@ -266,7 +266,7 @@ class BudgetTest {
         assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
     }
 
-    /** Spans cut off in many nested Trace Blocks need no aggregate entry: nothing is left out of the totals. */
+    /** Spans cut off in many nested Trace Blocks are events on their lane: nothing is left out of the totals. */
     @Test
     void spansCutOffInManyNestedTraceBlocksAreAllCounted() {
         Trace t = Tempo.trace(SEARCH, opts(0));

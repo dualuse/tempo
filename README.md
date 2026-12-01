@@ -340,8 +340,8 @@ in.release();                                        // does nothing inside a re
 
 - **Totals.** `in.total(name)` counts the block's subtree only, its tasks on other threads
   included, computed when it is read, so recording pays nothing for it. The read is as large as
-  the block, not the request: the block's rows, events and aggregate entries on its own lane from
-  its start to its end, and the lanes where its tasks ran, with one bit per row read. The
+  the block, not the request: the block's rows and events on its own lane from its start to its
+  end, and the lanes where its tasks ran, with one bit per row read. The
   request's `total` still counts everything, the block's work with the rest. A snapshot of the
   block reads the same totals.
 - **Tasks** belong, with everything in them, to the scope they were submitted from, wherever they
@@ -365,17 +365,17 @@ in.release();                                        // does nothing inside a re
 A block that opens inside a task the request cut off past its budget is cut off with it: it
 draws nothing, its report is the fallback with its wall time, and its totals still count.
 
-A block keeps the totals of its spans and tasks cut off and its `add`s in entries of its own,
-so each call of a block adds entries to its lane's table. A thread keeps a table of up to 512
-entries for its next trace (64 B an entry, 32 KB for each lane a thread has open at once), so a
-request that calls a block a few hundred times per thread allocates nothing for them once warm,
-and finding an entry costs the same however many calls came before. Blocks fill at most three
-quarters of a lane's 4,096 entries. Past that they go to totals the block allocates once, so all
-totals stay exact.
+A block keeps the totals of its spans and tasks cut off and its `add`s as events on its lane, in
+pooled chunks, so a request that calls a block many times allocates nothing for them once warm.
+A lane writes such events while it holds fewer events of any kind (attributes, labels and CPU
+readings included) than four per row and 4,096 besides; past that they go to totals the nested
+Trace Block allocates once, so all totals stay exact.
 
 A nested trace allocates one object, its `Trace`. Spans, drawn or cut off, and tasks inside a block
-allocate as they do outside, and so does `add` (nothing) on the thread recording inside the
-block.
+allocate as they do outside, and so does `add` (nothing) on a thread that entered the nested Trace
+Block, itself or through a task of it. A task of a nested Trace Block inside it, on another thread,
+never entered the outer one: an `add` to the outer one from there goes to the outer one's lane-less
+totals, which it allocates once.
 
 ### Handles, misuse and strict mode
 

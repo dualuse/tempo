@@ -60,8 +60,8 @@ import java.util.TreeMap;
  * Trace}, which is the block's span handle and its scope at once: 112 B (64-bit JVM, compressed oops). The
  * time of a span in a block is reported beside {@code spanStatic}. A block called many times in one trace:
  * {@code blockCallWithTask} (a call with a drawn task) is held to its {@code Trace} and task, and {@code
- * addInBlock} (a call with an {@code add}, an aggregate entry per call) to its {@code Trace}, both at 100
- * and 500 calls per trace, within the table a thread keeps for its next trace. Their time is held flat in the
+ * addInBlock} (a call with an {@code add}, an event per call) to its {@code Trace}, both at 100
+ * and 500 calls per trace. Their time is held flat in the
  * calls per trace ({@code GROWTH}: the longer cycle's ns/op at most {@code FLAT} times the shorter's), and
  * so is a call that reads its block's total when it ends ({@code blockTotal}), whose bytes are reported.
  *

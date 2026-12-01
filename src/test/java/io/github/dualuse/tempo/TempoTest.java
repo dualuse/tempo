@@ -1422,7 +1422,7 @@ class TempoTest {
             warm.release();
         }
         Trace t = Tempo.trace(SEARCH, opts().budget(0));
-        phases(t, 1); // creates the phase state, the handles, the event table and the entries of the cut-off spans
+        phases(t, 1); // creates the phase state, the handles, the event table and the events of the cut-off spans
         assertEquals(0, allocatedBy(() -> phases(t, rounds)), "bytes allocated by " + rounds + " rounds");
         t.close();
         assertEquals(0, t.misuses());
@@ -2309,7 +2309,9 @@ class TempoTest {
 
     /**
      * Cost promise 2: a task is the one object its submit allocates, drawn or cut off past the budget, and
-     * its run on the worker (a span inside it included) allocates nothing.
+     * its run on the worker (a span inside it included) allocates nothing. Cut off, the first tasks fill the
+     * worker lane's room for events that only the totals read; past it, the trace's lane-less totals take
+     * them, created once.
      */
     @Test
     void aTaskAllocatesItsOneObjectAndItsRunNothing() throws Exception {
@@ -2326,8 +2328,8 @@ class TempoTest {
                 }
                 Trace t = allocTrace(mode);
                 try (t) {
-                    Task[] first = tasks(1);
-                    pool.submit(() -> run(first)).get(); // creates the worker's lane for the trace
+                    Task[] first = tasks(n);
+                    pool.submit(() -> run(first)).get(); // creates the worker's lane for the trace, and fills its room
                     Task[] hs = new Task[n];
                     long submit = allocatedBy(() -> {
                         for (int i = 0; i < n; i++) hs[i] = Tempo.task(MATCH);
@@ -2335,9 +2337,9 @@ class TempoTest {
                     assertTrue(submit > 0 && submit % n == 0 && submit / n <= 48, "mode " + mode + ": task() allocated " + submit + " B for " + n);
                     assertEquals(0, pool.submit(() -> allocatedBy(() -> run(hs))).get(), "mode " + mode + ": bytes the tasks allocated");
                 }
-                assertEquals(mode == 1 ? 2 * (n + 1) : 0, t.cutOff()); // past the budget each task and its span
-                assertEquals(n + 1, t.total(MATCH).count());
-                assertEquals(n + 1, t.total(LOAD).count());
+                assertEquals(mode == 1 ? 4 * n : 0, t.cutOff()); // past the budget each task and its span
+                assertEquals(2 * n, t.total(MATCH).count());
+                assertEquals(2 * n, t.total(LOAD).count());
                 assertEquals(0, t.misuses() + t.dropped());
                 t.release();
             }
@@ -2444,7 +2446,9 @@ class TempoTest {
             for (int round = 0; round < 8; round++) {
                 Trace t = allocTrace(mode);
                 try (t) {
-                    Tempo.runnable(MATCH, NOTHING).run(); // the lane's first event creates its event table, once per trace
+                    // the lane's first event creates its event table, once per trace; cut off, the runs fill the
+                    // lane's room for events that only the totals read, and the trace's lane-less totals take the rest
+                    for (int i = 0; i < 2_100; i++) Tempo.runnable(MATCH, NOTHING).run();
                     long made = allocatedBy(() -> {
                         for (int i = 0; i < n; i++) rs[i] = Tempo.runnable(MATCH, NOTHING);
                     });
@@ -2463,7 +2467,7 @@ class TempoTest {
                     }
                 }
                 for (Future<?> f : fs) assertTrue(f.isDone() && f instanceof RunnableTask);
-                assertEquals(2 * n + 1, t.total(MATCH).count());
+                assertEquals(2 * n + 2_100, t.total(MATCH).count());
                 assertEquals(0, t.misuses() + t.dropped());
                 t.release();
             }

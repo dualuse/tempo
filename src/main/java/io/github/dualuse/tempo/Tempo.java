@@ -85,9 +85,43 @@ public final class Tempo {
             CANCELLED = 1 << 5, HEALED = 1 << 6, MISUSE = 1 << 7, LABELED = 1 << 8, TASK = 1 << 9,
             UNRUN = 1 << 10; // UNRUN: a task cancelled before it began
 
-    // Event kinds, in the low KIND_BITS of an event's key; the rest is a Name id for attributes.
+    // Event kinds, in the low KIND_BITS of an event's key; the rest is a Name id for attributes. ADD and
+    // ADD_WAIT: an occurrence or a queue wait that only the totals read (Lane#occur), their key packing the
+    // name, then two depths, each + 1 in DEPTH_BITS: the scope's entry and the entry the event is anchored at.
     static final int KIND_BITS = 4, KIND_MASK = (1 << KIND_BITS) - 1,
-            XPARENT = 1, QWAIT = 2, CPU = 3, ATTR_LONG = 4, ATTR_DOUBLE = 5, LABEL = 6;
+            XPARENT = 1, QWAIT = 2, CPU = 3, ATTR_LONG = 4, ATTR_DOUBLE = 5, LABEL = 6, ADD = 7, ADD_WAIT = 8,
+            DEPTH_BITS = 6, ADD_NAMES = 1 << (32 - KIND_BITS - 2 * DEPTH_BITS);
+
+    /** The key of an ADD or ADD_WAIT event of name {@code id} ({@code < ADD_NAMES}), with depths {@code high} and {@code low} from -1. */
+    static int addKey(int kind, int id, int high, int low) {
+        return ((id << DEPTH_BITS | high + 1) << DEPTH_BITS | low + 1) << KIND_BITS | kind;
+    }
+
+    /** The name id of an ADD or ADD_WAIT event's key. */
+    static int addName(int key) { return key >>> KIND_BITS + 2 * DEPTH_BITS; }
+
+    /**
+     * Whether an ADD or ADD_WAIT event with key {@code key} counts for the nested Trace Block cut off at
+     * depth {@code d} of the event's lane, written while it was open: whether it is one of the nested Trace
+     * Blocks cut off between the event's anchor and its scope's entry.
+     */
+    static boolean addIn(int key, int d) {
+        int low = (key >>> KIND_BITS & (1 << DEPTH_BITS) - 1) - 1, high = (key >>> KIND_BITS + DEPTH_BITS & (1 << DEPTH_BITS) - 1) - 1;
+        return low < d && d <= high;
+    }
+
+    /** Adds an ADD ({@code sum[0..3]}: count, sum, min, max) or ADD_WAIT ({@code sum[4..5]}: wait sum, max) event's {@code nanos}. */
+    static void added(int key, long nanos, long[] sum) {
+        if ((key & KIND_MASK) == ADD) {
+            sum[0]++;
+            sum[1] += nanos;
+            sum[2] = Math.min(sum[2], nanos);
+            sum[3] = Math.max(sum[3], nanos);
+        } else {
+            sum[4] += nanos;
+            sum[5] = Math.max(sum[5], nanos);
+        }
+    }
 
     static final LongSupplier SYSTEM_CLOCK = System::nanoTime;
 
@@ -575,22 +609,17 @@ public final class Tempo {
                     }
                     for (int e = 0; e < events; e++) { // every task row, begun or cancelled, has one QWAIT
                         Events c = es[e >>> Lane.CHUNK_BITS];
-                        int i = e & Lane.MASK;
-                        if ((c.key[i] & KIND_MASK) != QWAIT || Lane.nameOf(rs, c.row[i]) != id) continue;
-                        long w = c.value[i];
-                        waitSum += w;
-                        waitMax = Math.max(waitMax, w);
-                    }
-                    Aggs a = (Aggs) Lane.AGGS.getAcquire(l);
-                    for (int e = 0, n = a == null ? 0 : a.size(); e < n; e++) {
-                        if (a.names[e] != id) continue; // what is cut off, phases of frames, adds in nested Trace Blocks
-                        int b = e * Aggs.CELLS;
-                        count += a.cells[b + Aggs.COUNT];
-                        sum += a.cells[b + Aggs.SUM];
-                        min = Math.min(min, a.cells[b + Aggs.MIN]);
-                        max = Math.max(max, a.cells[b + Aggs.MAX_DUR]);
-                        waitSum += a.cells[b + Aggs.WAIT_SUM];
-                        waitMax = Math.max(waitMax, a.cells[b + Aggs.WAIT_MAX]);
+                        int i = e & Lane.MASK, key = c.key[i], kind = key & KIND_MASK;
+                        long v = c.value[i];
+                        if (kind == ADD && addName(key) == id) { // what is cut off, phases of frames, adds in nested Trace Blocks
+                            count++;
+                            sum += v;
+                            min = Math.min(min, v);
+                            max = Math.max(max, v);
+                        } else if (kind == QWAIT && Lane.nameOf(rs, c.row[i]) == id || kind == ADD_WAIT && addName(key) == id) {
+                            waitSum += v;
+                            waitMax = Math.max(waitMax, v);
+                        }
                     }
                 }
             } catch (RuntimeException e) {
@@ -607,8 +636,19 @@ public final class Tempo {
             if (released) return Total.EMPTY;
             long[] sum = {0, 0, Long.MAX_VALUE, 0, 0, 0}; // count, sum, min, max, waitSum, waitMax
             try {
-                if (block.row == Lane.FRAME) { // cut off: no rows, only the aggregates of its scope
-                    for (Lane l = lanes; l != null; l = l.next) if (!l.retired()) aggregates(l, 0, Integer.MAX_VALUE, id, block, sum);
+                if (block.row == Lane.FRAME) { // cut off: no rows, only the events of its lane written in it
+                    Lane l = block.lane;
+                    if (!l.retired()) {
+                        long commit = l.committed();
+                        int to = block.endedAt();
+                        to = to < 0 ? (int) commit : Math.min(to, (int) commit);
+                        Events[] es = l.eventChunks();
+                        for (int e = block.eventsBefore(); e < to; e++) {
+                            Events c = es[e >>> Lane.CHUNK_BITS];
+                            int i = e & Lane.MASK, key = c.key[i], kind = key & KIND_MASK;
+                            if ((kind == ADD || kind == ADD_WAIT) && addName(key) == id && addIn(key, block.depth)) added(key, c.value[i], sum);
+                        }
+                    }
                 } else {
                     Reach in = Reach.of(block);
                     if (in != null) in.sum(id, sum);
@@ -620,22 +660,6 @@ public final class Tempo {
             }
             VarHandle.acquireFence();
             return released ? Total.EMPTY : Totals.merge(block.totals, id, sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]);
-        }
-
-        /** Adds to {@code sum} the entries of {@code id} of lane {@code l} in {@code [from, to)} within block. */
-        static void aggregates(Lane l, int from, int to, int id, Trace block, long[] sum) {
-            Aggs a = (Aggs) Lane.AGGS.getAcquire(l);
-            if (a == null) return;
-            for (int e = from, n = Math.min(a.size(), to); e < n; e++) {
-                if (a.names[e] != id || !Trace.within(a.scopes[e], block)) continue;
-                int b = e * Aggs.CELLS;
-                sum[0] += a.cells[b + Aggs.COUNT];
-                sum[1] += a.cells[b + Aggs.SUM];
-                sum[2] = Math.min(sum[2], a.cells[b + Aggs.MIN]);
-                sum[3] = Math.max(sum[3], a.cells[b + Aggs.MAX_DUR]);
-                sum[4] += a.cells[b + Aggs.WAIT_SUM];
-                sum[5] = Math.max(sum[5], a.cells[b + Aggs.WAIT_MAX]);
-            }
         }
 
         /**
@@ -707,21 +731,17 @@ public final class Tempo {
      * block, not the trace; links are followed until nothing changes.
      */
     static final class Reach {
-        final Trace block;
         final Lane[] lane;
-        final int[] from, to, events, eventsTo, aggs, aggsTo;
+        final int[] from, to, events, eventsTo;
         final long[][] in;
         int n;
 
-        private Reach(Trace block, int lanes) {
-            this.block = block;
+        private Reach(int lanes) {
             lane = new Lane[lanes];
             from = new int[lanes];
             to = new int[lanes];
             events = new int[lanes];
             eventsTo = new int[lanes];
-            aggs = new int[lanes];
-            aggsTo = new int[lanes];
             in = new long[lanes][];
         }
 
@@ -736,34 +756,28 @@ public final class Tempo {
             long closed = block.closedAt();
             int lanes = 1 + Integer.bitCount(ran & ~mine & 0x7FFF_FFFF);
             if (ran < 0) lanes += Math.max(0, (ctx.lanes == null ? 0 : ctx.lanes.id + 1) - 31);
-            Reach x = new Reach(block, lanes);
-            Aggs a = (Aggs) Lane.AGGS.getAcquire(own);
-            int size = a == null ? 0 : a.size();
+            Reach x = new Reach(lanes);
             if (closed != 0 && (ran & mine) == 0) { // ended, and none of its tasks ran here since: up to its end
-                x.add(own, r, Math.min(rows, (int) (closed & 0x1F_FFFF) - 1), block.eventsBefore(),
-                        Math.min((int) commit, (int) (closed >>> 21 & 0x1F_FFFF)), block.aggsBefore(), Math.min(size, (int) (closed >>> 42)));
+                x.add(own, r, Math.min(rows, (int) closed - 1), block.eventsBefore(), Math.min((int) commit, (int) (closed >>> 32)));
             } else {
-                x.add(own, r, rows, block.eventsBefore(), (int) commit, block.aggsBefore(), size);
+                x.add(own, r, rows, block.eventsBefore(), (int) commit);
             }
             for (Lane l = ctx.lanes; l != null && ran != 0; l = l.next) {
                 if (l == own || l.retired() || (ran & 1 << Math.min(l.id, 31)) == 0) continue;
                 long c = l.committed();
-                Aggs t = (Aggs) Lane.AGGS.getAcquire(l);
-                x.add(l, 0, (int) (c >>> 32), 0, (int) c, 0, t == null ? 0 : t.size());
+                x.add(l, 0, (int) (c >>> 32), 0, (int) c);
             }
             while (x.pass()) { }
             return x;
         }
 
-        private void add(Lane l, int rowsFrom, int rowsTo, int eventsFrom, int eventsTo, int aggsFrom, int aggsTo) {
+        private void add(Lane l, int rowsFrom, int rowsTo, int eventsFrom, int eventsTo) {
             if (n == lane.length) return; // a lane registered after the count
             lane[n] = l;
             from[n] = rowsFrom;
             to[n] = Math.max(rowsFrom, rowsTo);
             events[n] = eventsFrom;
             this.eventsTo[n] = Math.max(eventsFrom, eventsTo);
-            aggs[n] = aggsFrom;
-            this.aggsTo[n] = Math.max(aggsFrom, aggsTo);
             in[n] = new long[(to[n] - rowsFrom + 63) >>> 6];
             n++;
         }
@@ -835,13 +849,16 @@ public final class Tempo {
                 }
                 for (int e = events[k]; e < eventsTo[k]; e++) { // every task row, begun or cancelled, has one QWAIT
                     Events c = es[e >>> Lane.CHUNK_BITS];
-                    int i = e & Lane.MASK, r = c.row[i];
-                    if ((c.key[i] & KIND_MASK) != QWAIT || !has(k, r) || Lane.nameOf(rs, r) != id) continue;
-                    long w = c.value[i];
-                    sum[4] += w;
-                    sum[5] = Math.max(sum[5], w);
+                    int i = e & Lane.MASK, r = c.row[i], key = c.key[i], kind = key & KIND_MASK;
+                    if (!has(k, r)) continue; // an ADD without an anchor (row -1) is not in a block's subtree
+                    if (kind == QWAIT && Lane.nameOf(rs, r) == id) {
+                        long w = c.value[i];
+                        sum[4] += w;
+                        sum[5] = Math.max(sum[5], w);
+                    } else if ((kind == ADD || kind == ADD_WAIT) && addName(key) == id) {
+                        added(key, c.value[i], sum);
+                    }
                 }
-                Context.aggregates(l, aggs[k], aggsTo[k], id, block, sum);
             }
         }
     }
@@ -1064,14 +1081,12 @@ public final class Tempo {
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * The arrays of a lane: its chunk tables, open stack, frame and phase state and aggregates. A thread's
+     * The arrays of a lane: its chunk tables, open stack, and frame, phase and scope state. A thread's
      * slot pools them from one of its lanes to the next, so a thread's lane in its next trace allocates only
      * itself (see {@link Lane#retire}). A lane retired races readers on other threads as its chunks do: a
      * reader of a released trace may see the arrays in use by a later lane, and discards what it read.
      */
     static final class Kit {
-        /** Aggregates up to this many entries (64 B each) are pooled with the kit; a larger table goes to the GC. */
-        static final int KEEP_AGGS = 512;
         /** Chunk directories up to this many entries (131,072 rows or events) are pooled with the kit; a larger one goes to the GC. */
         static final int KEEP_CHUNKS = 512;
 
@@ -1080,7 +1095,6 @@ public final class Tempo {
         final int[] rowAt = new int[Lane.MAX_DEPTH];
         final Span[] handles = new Span[Lane.MAX_DEPTH];
         Span[] frames;
-        Aggs aggs;
         long[] times, cpuAt;
         int[] phaseAt;
         Phase[] rowless;
@@ -1187,10 +1201,13 @@ public final class Tempo {
      * threads see rows and events below the counts packed into {@code commit}.
      */
     static final class Lane {
-        // CHUNKS: the entries a chunk directory starts with; it doubles as the rows or events need. The caps
-        // keep a lane's rows + 1 and events within the 21 bits each that Trace#closed packs them in.
+        // CHUNKS: the entries a chunk directory starts with; it doubles as the rows or events need. MAX_ROWS
+        // and MAX_EVENTS: a lane's caps. ADD and ADD_WAIT events (Lane#occur) are written while the lane holds
+        // fewer events of any kind than 4 per row and ADD_ROOM besides, and fewer than ADD_MAX, which keeps a
+        // quarter of MAX_EVENTS for the structural ones (XPARENT, QWAIT, CPU); past that, what only the totals
+        // read goes to the lane-less totals.
         static final int CHUNK_BITS = 8, CHUNK = 1 << CHUNK_BITS, MASK = CHUNK - 1, CHUNKS = 64,
-                MAX_ROWS = 1 << 20, MAX_EVENTS = 1 << 20, MAX_DEPTH = 35;
+                MAX_ROWS = 1 << 20, MAX_EVENTS = 1 << 20, MAX_DEPTH = 35, ADD_ROOM = 4096, ADD_MAX = MAX_EVENTS / 4 * 3;
         // state = epoch * EPOCH + kind; the epoch counts the owner's IDLE -> ACTIVE moves, so a reader that
         // finds the same IDLE state before and after its reads knows nothing was written in between.
         static final int IDLE = 0, ACTIVE = 1, RETIRED = 2, KIND = 3, EPOCH = 4, FRAME = -1;
@@ -1203,7 +1220,6 @@ public final class Tempo {
                 LABELS = Handles.field(Lane.class, "labels", String[].class),
                 ROWS = Handles.field(Lane.class, "rows", Rows[].class),
                 EVENTS = Handles.field(Lane.class, "events", Events[].class),
-                AGGS = Handles.field(Lane.class, "aggs", Aggs.class),
                 DUR = Handles.LONGS;
 
         /** The lane of a pooled handle: retired from the start, so every use of such a handle is stale. */
@@ -1241,10 +1257,6 @@ public final class Tempo {
         private Span issued, issuedTail;
         int depth, rowCount, eventCount, dropped;
         int credit, cutOff; // budget held by this lane; spans, nested Trace Blocks and handoffs cut off
-
-        // The occurrences only the totals read (Lane#hidden); replaced by a grown copy via AGGS.setRelease,
-        // like labels.
-        private Aggs aggs;
 
         // CPU time at open of the rows at the depths whose bit is set in cpuMask; created on first use.
         long cpuMask;
@@ -1320,14 +1332,14 @@ public final class Tempo {
         private void closeBlocks(int d) {
             for (int at = scopeAt; at >= d; at = outerAt[at]) {
                 Span h = handles[at];
-                if (h instanceof Trace && ((Trace) h).up != null && h.row != FRAME) ((Trace) h).closed(rowCount, eventCount, aggregates());
+                if (h instanceof Trace && ((Trace) h).up != null && h.row != FRAME) ((Trace) h).closed(rowCount, eventCount);
             }
         }
 
-        /** A task of scope {@code sc} begins or is cancelled here: marks this lane on its blocks, for their totals. */
+        /** A task of scope {@code sc} begins or is cancelled here: marks this lane on its recorded blocks, for their totals. */
         private void ran(Trace sc) {
             for (Trace s = sc; s.up != null; s = s.up) {
-                if (s.lane == this && s.depth < depth && handles[s.depth] == s) continue;
+                if (s.row == FRAME || s.lane == this && s.depth < depth && handles[s.depth] == s) continue;
                 s.ran(id);
             }
         }
@@ -1464,14 +1476,18 @@ public final class Tempo {
             if (root && !activate()) return NOOP;
             Trace sc = h.scope;
             if (sc.up != null) ran(sc);
-            hiddenWait(sc, h.name.id, Math.max(0, now - h.submit));
-            if (!run) {
+            long wait = Math.max(0, now - h.submit);
+            if (!run) { // in its own scope, or as if entered above the stack
+                occur(sc, sc == scope ? scopeAt : d, h.name.id, ADD_WAIT, wait);
+                publish();
                 if (root) idle();
                 return NOOP;
             }
             if (sc != scope) enterScope(sc, d);
             Span s = openFrame(h.name, null);
             s.time = now;
+            occurAt(d, h.name.id, ADD_WAIT, wait);
+            publish();
             if (root) enterRoot();
             return s;
         }
@@ -1517,9 +1533,9 @@ public final class Tempo {
                 dropped++;
                 return null;
             }
+            t.opened(eventCount);
             if (rowAt[d - 1] == NO_ROW) return cut(n, t);
             enterScope(t, d);
-            t.opened(eventCount, aggregates());
             Span h = stack(n, flags, t);
             if (h == NOOP) {
                 leaveScopes(d);
@@ -1603,48 +1619,79 @@ public final class Tempo {
             return h;
         }
 
-        /**
-         * A timed occurrence of name {@code id} for the totals only (a span, nested Trace Block or task cut
-         * off, a phase of a frame, {@link Span#add}): to the entry of scope {@code sc}, which only this lane
-         * writes and which costs nothing once it exists; where the scope has no room for one ({@link
-         * Aggs#SCOPED}, {@link Aggs#MAX}), to the lane-less totals of {@code sc} and every scope enclosing it.
-         */
-        void hidden(Trace sc, int id, long nanos) {
-            int e = entry(sc, id);
-            if (e >= 0) aggs.add(e, nanos);
-            else sc.addTotal(id, false, nanos);
-        }
+        // ---- what only the totals read (owner thread) ----
+        //
+        // An occurrence for the totals only (a span, nested Trace Block or task cut off, a phase of one, an
+        // add in a nested Trace Block) or the queue wait of a task cut off is an ADD or ADD_WAIT event, which
+        // costs nothing once the lane's event chunks are warm. It counts for its scope and every scope enclosing
+        // it, and no other: for the trace's root, as every event does; for a recorded nested Trace Block, by
+        // the row it is attached to, its anchor, which the block's subtree holds or not (Reach); for a nested
+        // Trace Block cut off, which has no row, by the two depths in its key, read only on the block's own
+        // lane, between its opening and its end (Context#total(int, Trace)). The scope's entry on this lane is
+        // where the scope was entered, by a nested Trace Block or a task, at depth `high` (-1: the lane's
+        // base, the trace's root); below it, the entries of nested Trace Blocks cut off down to the first
+        // entry with a row, the anchor at depth `low`, or to the base. The nested Trace Blocks cut off in
+        // (low, high] are the event's. A task cut off has no row either, and its scope is not the scope below
+        // it on the lane: an event under one has no anchor, and its scope's nested Trace Blocks count it in
+        // their lane-less totals instead. So does every scope where a lane has no room for the event.
 
-        /** The queue wait of a task of name {@code id} cut off, begun or cancelled: as {@link #hidden}. */
-        void hiddenWait(Trace sc, int id, long wait) {
-            int e = entry(sc, id);
-            if (e >= 0) aggs.wait(e, wait);
-            else sc.addTotal(id, true, wait);
-        }
-
-        /** The entry of name {@code id} in scope {@code sc}, created if new; -1 without room. */
-        private int entry(Trace sc, int id) {
-            Aggs a = aggs;
-            if (a == null) {
-                a = kit.aggs;
-                if (a == null) a = new Aggs(8);
-                else a.reset();
-                kit.aggs = null;
-                AGGS.setRelease(this, a);
+        /** {@link #occur} at depth {@code k} of the stack, in the scope of the open span there. */
+        private void occurAt(int k, int id, int kind, long nanos) {
+            Trace s = scope;
+            int at = scopeAt;
+            while (k < at) {
+                s = outer[at];
+                at = outerAt[at];
             }
-            int e = a.find(id, sc);
-            if (e >= 0 || a.size() >= (sc.up == null ? Aggs.MAX : Aggs.SCOPED)) return e;
-            if (a.full()) AGGS.setRelease(this, a = a.grow());
-            return a.create(id, sc);
+            occur(s, at, id, kind, nanos);
         }
 
-        int aggregates() {
-            Aggs a = aggs;
-            return a == null ? 0 : a.size();
+        /**
+         * An event of {@code kind} (ADD or ADD_WAIT) of name {@code id} for the totals only, of scope {@code s}
+         * entered at depth {@code at}; an {@code at} at or above the stack's depth is a scope entered there
+         * without a row. The caller publishes.
+         */
+        private void occur(Trace s, int at, int id, int kind, long nanos) {
+            int high = at, e = eventCount;
+            if (id >= ADD_NAMES || e >= ADD_MAX || e - ADD_ROOM >= 4 * rowCount) {
+                s.addTotal(id, kind == ADD_WAIT, nanos);
+                return;
+            }
+            Trace x = s;
+            while (at >= 0 && at < depth && rowAt[at] == NO_ROW && handles[at] == x) { // a nested Trace Block cut off
+                x = outer[at];
+                at = outerAt[at];
+            }
+            int anchor = at < 0 || at >= depth ? NO_ROW : rowAt[at];
+            if (anchor == NO_ROW && at >= 0) { // under a task cut off: its scope's nested Trace Blocks, lane-less
+                for (; x.up != null; x = x.up) x.totals().add(id, kind == ADD_WAIT, nanos);
+            }
+            append(anchor, addKey(kind, id, high, at), nanos);
         }
 
-        /** Tests: the aggregates, or null before the first. */
-        Aggs table() { return aggs; }
+        /**
+         * {@link Span#add} of name {@code id} in nested Trace Block {@code sc}, on the calling thread: an event
+         * while the thread's lane records inside the nested Trace Block, else to the lane-less totals of it and
+         * of every scope enclosing it.
+         */
+        static void add(Context ctx, Trace sc, int id, long nanos) {
+            Lane l = SLOT.get().current;
+            if (l == null || l.ctx != ctx || !l.add(sc, id, nanos)) sc.addTotal(id, false, nanos);
+        }
+
+        /** {@link #add(Context, Trace, int, long)} on this lane, the caller's; false where {@code sc} is not entered on it. */
+        private boolean add(Trace sc, int id, long nanos) {
+            Trace s = scope;
+            for (int at = scopeAt; at >= 0; at = outerAt[at]) {
+                if (s == sc) {
+                    occur(s, at, id, ADD, nanos);
+                    publish();
+                    return true;
+                }
+                s = outer[at];
+            }
+            return false;
+        }
 
         /** Elapsed time of frame handle {@code h}: its start in {@code time}, once ended its duration in wait. */
         long frameElapsed(Span h) {
@@ -1791,8 +1838,9 @@ public final class Tempo {
             if ((timed >>> k & 1) != 0 && phaseAt[k << 1 | ROW] != NO_PHASE) endPhase(k, now, 0);
             if (h.row == FRAME) { // cut off: the totals only
                 long dur = Math.max(0, now - h.time);
-                hidden(h.scope, h.frame.id, dur);
+                occurAt(k, h.frame.id, ADD, dur);
                 h.wait = dur; // from now on the duration
+                if (h instanceof Trace) ((Trace) h).ended(eventCount); // a nested Trace Block: its events end here
                 return heal;
             }
             int r = h.row;
@@ -1879,19 +1927,8 @@ public final class Tempo {
                 c.flags[r & MASK] |= flags;
                 DUR.setOpaque(c.dur, r & MASK, dur);
             } else if (handles[d].row == FRAME) {
-                hidden(scopeOf(d), phaseAt[d << 1 | NAME], dur);
+                occurAt(d, phaseAt[d << 1 | NAME], ADD, dur);
             }
-        }
-
-        /**
-         * {@link Span#add} of name {@code id} in nested Trace Block {@code sc}, on the calling thread: {@link
-         * #hidden} while the thread's lane records inside the nested Trace Block, else to the lane-less totals
-         * of it and of every scope enclosing it.
-         */
-        static void add(Context ctx, Trace sc, int id, long nanos) {
-            Lane l = SLOT.get().current;
-            if (l != null && l.ctx == ctx && Trace.within(l.scope, sc)) l.hidden(sc, id, nanos);
-            else sc.addTotal(id, false, nanos);
         }
 
         /** {@link Span#done(Name)} of the span at depth {@code d}; {@code n} null for none named. */
@@ -1912,7 +1949,7 @@ public final class Tempo {
                 Span h = handles[d];
                 int r = h.row == FRAME ? -1 : row(n, flags | PHASE | RETRO, h.row);
                 if (r >= 0) closed(r, from, dur);
-                else if (h.row == FRAME) hidden(scopeOf(d), n.id, dur);
+                else if (h.row == FRAME) occurAt(d, n.id, ADD, dur);
             }
             publish();
         }
@@ -2107,8 +2144,6 @@ public final class Tempo {
                 t[i] = null;
                 EVENT_POOL.give(c);
             }
-            Aggs a = aggs;
-            aggs = null;
             labels = null;
             if (slot == null) return;
             Kit k = kit;
@@ -2121,10 +2156,6 @@ public final class Tempo {
             k.phaseAt = phaseAt;
             k.outer = outer;
             k.outerAt = outerAt;
-            if (a != null && a.names.length <= Kit.KEEP_AGGS) {
-                Arrays.fill(a.scopes, null); // a pooled table reaches no trace
-                k.aggs = a;
-            }
             slot.giveKit(k);
         }
 
@@ -2218,128 +2249,14 @@ public final class Tempo {
     }
 
     /**
-     * The occurrences of one lane that only the totals read ({@link Lane#hidden}): spans, nested Trace
-     * Blocks and tasks cut off, phases of frames and adds in nested Trace Blocks, keyed by name and scope
-     * ({@link Lane#scope}), so a nested Trace Block's totals read its own. Every entry has one writer, the
-     * owner, which appends entries and updates them in place; a reader takes the size with acquire and reads
-     * the entries below it, exact once the lane is idle and best effort while it records.
-     */
-    static final class Aggs {
-        // MAX entries in all; the entries of blocks (scopes other than the trace's root) take at most SCOPED,
-        // so the trace's own entries always have room.
-        static final int MAX = 4096, SCOPED = MAX / 4 * 3;
-        static final int CELLS = 6, COUNT = 0, SUM = 1, MIN = 2, MAX_DUR = 3, WAIT_SUM = 4, WAIT_MAX = 5;
-        private static final VarHandle SIZE = Handles.field(Aggs.class, "size", int.class);
-
-        final int[] names;
-        final long[] cells;
-        final Trace[] scopes;      // the scope of each entry
-        private final int[] index; // entry + 1 by key hash, 0 free; owner only, at most half full
-        @SuppressWarnings("unused") private int size; // via SIZE
-
-        Aggs(int capacity) {
-            names = new int[capacity];
-            cells = new long[capacity * CELLS];
-            scopes = new Trace[capacity];
-            index = new int[capacity * 2];
-        }
-
-        /** Entries published so far; any thread. */
-        int size() { return (int) SIZE.getAcquire(this); }
-
-        /** Owner of a new lane: empties a pooled table for reuse. */
-        void reset() {
-            SIZE.setRelease(this, 0);
-            Arrays.fill(index, 0);
-        }
-
-        boolean full() { return size == names.length; }
-
-        int find(int name, Trace scope) {
-            int mask = index.length - 1;
-            for (int i = hash(name, scope) & mask; ; i = (i + 1) & mask) {
-                int e = index[i] - 1;
-                if (e < 0) return -1;
-                if (names[e] == name && scopes[e] == scope) return e;
-            }
-        }
-
-        int create(int name, Trace scope) {
-            int e = size;
-            names[e] = name;
-            scopes[e] = scope;
-            int b = e * CELLS;
-            Arrays.fill(cells, b, b + CELLS, 0L);
-            cells[b + MIN] = Long.MAX_VALUE;
-            index(e);
-            SIZE.setRelease(this, e + 1);
-            return e;
-        }
-
-        private void index(int e) {
-            int mask = index.length - 1, i = hash(names[e], scopes[e]) & mask;
-            while (index[i] != 0) i = (i + 1) & mask;
-            index[i] = e + 1;
-        }
-
-        /** A copy with twice the room; the owner publishes it in place of this one. */
-        Aggs grow() {
-            Aggs a = new Aggs(2 * names.length);
-            System.arraycopy(names, 0, a.names, 0, names.length);
-            System.arraycopy(cells, 0, a.cells, 0, cells.length);
-            System.arraycopy(scopes, 0, a.scopes, 0, scopes.length);
-            for (int e = 0; e < size; e++) a.index(e);
-            a.size = size;
-            return a;
-        }
-
-        /** One occurrence of entry {@code e} that lasted {@code dur}. */
-        void add(int e, long dur) {
-            long[] c = cells;
-            int b = e * CELLS;
-            c[b + SUM] += dur;
-            if (dur < c[b + MIN]) c[b + MIN] = dur;
-            if (dur > c[b + MAX_DUR]) c[b + MAX_DUR] = dur;
-            c[b + COUNT]++;
-        }
-
-        /** The queue wait of a task of entry {@code e}, begun or cancelled. */
-        void wait(int e, long wait) {
-            long[] c = cells;
-            int b = e * CELLS;
-            c[b + WAIT_SUM] += wait;
-            if (wait > c[b + WAIT_MAX]) c[b + WAIT_MAX] = wait;
-        }
-
-        /** The hash of a name with its scope, so the entries of one name in many blocks do not share a probe chain. */
-        private static int hash(int name, Trace scope) {
-            int h = name * 31 + scopeKey(scope);
-            h *= 0x9E3779B9;
-            return h ^ (h >>> 16);
-        }
-
-        /** A stable number for a scope: the row of its span, unique in its lane and set before it is a scope. */
-        static int scopeKey(Trace s) { return s.row; }
-
-        /** Tests: the index slots a find of the key probes, the one that answers included. */
-        int probes(int name, Trace scope) {
-            int mask = index.length - 1, n = 1;
-            for (int i = hash(name, scope) & mask; ; i = (i + 1) & mask, n++) {
-                int e = index[i] - 1;
-                if (e < 0 || names[e] == name && scopes[e] == scope) return n;
-            }
-        }
-    }
-
-    /**
-     * A copy of one lane's committed rows, events and totals-only entries, taken by a {@link Snapshot}.
+     * A copy of one lane's committed rows and events, taken by a {@link Snapshot}.
      * The lane's state is read before and after the copy: the owner writes only while ACTIVE and moves to
      * a new epoch whenever it leaves IDLE, so a lane found in the same IDLE state both times was copied
      * complete, final durations and flags included. Otherwise the copy is best effort and its spans are
      * marked {@link SpanView#live}.
      */
     static final class Shape {
-        final int lane, rows, sums;
+        final int lane, rows;
         final String thread;
         boolean live;
         final long[] start, dur;
@@ -2350,9 +2267,8 @@ public final class Tempo {
         String[] label;             // phase labels by row; null in a lane without
         long[] link, wait;          // XPARENT and QWAIT by row; null in a lane without tasks
         long[] cpu;                 // CPU by row, -1 where not measured; null in a lane without
-        final int[] sumName;        // by entry of the lane's Aggs, for the totals only: its name
-        final long[] sumCell;       // Aggs.CELLS longs per entry
-        boolean[] sumIn;            // of a block's snapshot: the entries in the block's scope or one nested in it
+        final int[] sumRow, sumKey; // the ADD and ADD_WAIT events, for the totals only; of a nested Trace Block
+        final long[] sumValue;      // cut off, those written in it on its lane
         int[] bodyLane, bodyRow;    // by handoff row: the task row linked to it, or -1
         boolean[] hidden;           // not in its parent's child list: a task drawn at its handoff, or a lost handoff
         // Child lists over the nodes: the rows and a virtual parent of the lane roots. Entries are nodes of
@@ -2401,10 +2317,15 @@ public final class Tempo {
             Events[] events = l.eventChunks();
             int[] labelOf = null;
             from = new int[rows + 1];
+            // of a nested Trace Block cut off, the events from its opening to its end, read with its key's depths
+            boolean cut = block != null && block.row == Lane.FRAME;
+            int ended = cut ? block.endedAt() : -1, sumFrom = cut ? block.eventsBefore() : 0, sumTo = ended >= 0 ? ended : nEvents, sums = 0;
             for (int e = 0; e < nEvents; e++) {
                 Events k = events[e >>> Lane.CHUNK_BITS];
                 int i = e & Lane.MASK, kind = k.key[i] & KIND_MASK, r = k.row[i];
-                if (kind == ATTR_LONG || kind == ATTR_DOUBLE) {
+                if (kind == ADD || kind == ADD_WAIT) {
+                    if (!cut || e >= sumFrom && e < sumTo && addIn(k.key[i], block.depth)) sums++;
+                } else if (kind == ATTR_LONG || kind == ATTR_DOUBLE) {
                     from[r + 1]++;
                 } else if (kind == LABEL) {
                     if (labelOf == null) Arrays.fill(labelOf = new int[rows], -1);
@@ -2423,11 +2344,21 @@ public final class Tempo {
             for (int r = 0; r < rows; r++) from[r + 1] += from[r];
             attrKey = new int[from[rows]];
             attrValue = new long[from[rows]];
-            int[] fill = from[rows] == 0 ? null : Arrays.copyOf(from, rows); // a second pass only for attributes
-            for (int e = 0; fill != null && e < nEvents; e++) {
+            sumRow = new int[sums];
+            sumKey = new int[sums];
+            sumValue = new long[sums];
+            int[] fill = from[rows] == 0 ? null : Arrays.copyOf(from, rows); // a second pass only for attributes and ADD events
+            for (int e = 0, n = 0; (fill != null || n < sums) && e < nEvents; e++) {
                 Events k = events[e >>> Lane.CHUNK_BITS];
                 int i = e & Lane.MASK, kind = k.key[i] & KIND_MASK;
-                if (kind != ATTR_LONG && kind != ATTR_DOUBLE) continue;
+                if (kind == ADD || kind == ADD_WAIT) {
+                    if (cut && (e < sumFrom || e >= sumTo || !addIn(k.key[i], block.depth)) || n == sums) continue;
+                    sumRow[n] = k.row[i];
+                    sumKey[n] = k.key[i];
+                    sumValue[n++] = k.value[i];
+                    continue;
+                }
+                if (fill == null || kind != ATTR_LONG && kind != ATTR_DOUBLE) continue;
                 int j = fill[k.row[i]]++;
                 attrKey[j] = k.key[i];
                 attrValue[j] = k.value[i];
@@ -2436,19 +2367,6 @@ public final class Tempo {
                 String[] text = (String[]) Lane.LABELS.getAcquire(l);
                 label = new String[rows];
                 for (int r = 0; r < rows; r++) if (labelOf[r] >= 0) label[r] = text[labelOf[r]];
-            }
-
-            Aggs a = (Aggs) Lane.AGGS.getAcquire(l);
-            sums = a == null ? 0 : a.size();
-            sumName = new int[sums];
-            sumCell = new long[sums * Aggs.CELLS];
-            if (sums > 0) {
-                System.arraycopy(a.names, 0, sumName, 0, sums);
-                System.arraycopy(a.cells, 0, sumCell, 0, sumCell.length);
-                if (block != null) {
-                    sumIn = new boolean[sums];
-                    for (int e = 0; e < sums; e++) sumIn[e] = Trace.within(a.scopes[e], block);
-                }
             }
         }
 
@@ -2566,8 +2484,9 @@ public final class Tempo {
             headerBytes = own.headerBytes;
             Lane[] lanes = ctx.lanesById();
             shapes = new Shape[lanes.length];
-            // A block's: its own lane and those where a task of it began or was cancelled, as Reach#of reads them
-            int ran = block == null ? -1 : block.lanesRan();
+            // A block's: its own lane and those where a task of it began or was cancelled, as Reach#of reads them;
+            // of one cut off, its own lane alone
+            int ran = block == null ? -1 : block.row == Lane.FRAME ? 0 : block.lanesRan();
             for (int i = 0; i < lanes.length; i++) {
                 if (lanes[i] != null && (i == lane || (ran & 1 << Math.min(i, 31)) != 0)) shapes[i] = Shape.of(lanes[i], block);
             }
@@ -2756,16 +2675,20 @@ public final class Tempo {
                     min = Math.min(min, d);
                     max = Math.max(max, d);
                 }
-                for (int e = 0; e < s.sums; e++) { // as Trace.total: what only the totals read
-                    if (s.sumName[e] != id || subtree && (s.sumIn == null || !s.sumIn[e])) continue;
-                    int b = e * Aggs.CELLS;
-                    long[] c = s.sumCell;
-                    count += c[b + Aggs.COUNT];
-                    sum += c[b + Aggs.SUM];
-                    min = Math.min(min, c[b + Aggs.MIN]);
-                    max = Math.max(max, c[b + Aggs.MAX_DUR]);
-                    waitSum += c[b + Aggs.WAIT_SUM];
-                    waitMax = Math.max(waitMax, c[b + Aggs.WAIT_MAX]);
+                for (int e = 0; e < s.sumKey.length; e++) { // as Trace.total: what only the totals read
+                    int r = s.sumRow[e], key = s.sumKey[e];
+                    // a block's by its anchor; one cut off has no rows, its events were chosen as they were copied
+                    if (addName(key) != id || in != null && !cut() && (r < 0 || r >= in.length || !in[r])) continue;
+                    long v = s.sumValue[e];
+                    if ((key & KIND_MASK) == ADD) {
+                        count++;
+                        sum += v;
+                        min = Math.min(min, v);
+                        max = Math.max(max, v);
+                    } else {
+                        waitSum += v;
+                        waitMax = Math.max(waitMax, v);
+                    }
                 }
             }
             return Totals.merge(totals, id, count, sum, min, max, waitSum, waitMax);
@@ -3715,8 +3638,9 @@ public final class Tempo {
         final int block;              // budget handed to a lane at a time
         final int headerBytes;        // of its own output
         private volatile int credits; // budget of spans and tasks not handed out to a lane
-        volatile Totals totals;       // lane-less: Span#add and the queue waits of lost tasks
+        volatile Totals totals;       // lane-less: Span#add off its lanes, the queue waits of lost tasks, see Lane#occur
         private volatile int cuts;    // of a nested Trace Block: records cut off in it, see Lane#countCut
+        private int before;           // of a nested Trace Block: see opened
 
         /** The root of a trace starting with {@code o}: its lane is attached when the trace opens. */
         Trace(Context ctx, Options o) {
@@ -3816,18 +3740,21 @@ public final class Tempo {
             return t == null ? null : t.copy();
         }
 
-        // A nested Trace Block's place on its lane, for its totals (Context#total(int, Trace)), kept in three
-        // fields of its handle that a frame uses otherwise; a nested Trace Block cut off is a frame and uses
-        // `time` and `wait` as frames do (never opened/closed below), `flags` as here. `time`, written as it opens,
-        // the lane's events and aggregates before it; `wait`, written as it ends, the lane's rows + 1, events
-        // and aggregates then (0 while open); `flags`, the lanes besides its own open span where a task of it,
-        // or of a block in it, began or was cancelled, by bit: the lane's id, 31 for any id from 31 on.
+        // A nested Trace Block's place on its lane, for its totals (Context#total(int, Trace)): `before`, written
+        // as it opens, the lane's events before it. Recorded, in two fields of its handle that a frame uses
+        // otherwise: `wait`, written as it ends, the lane's events << 32 | rows + 1 then (0 while open); `flags`,
+        // the lanes besides its own open span where a task of it, or of a nested Trace Block in it, began or
+        // was cancelled, by bit: the lane's id, 31 for any id from 31 on. Cut off, a frame, which uses `time`
+        // and `wait` as frames do: `flags`, written as it ends, the lane's events + 1 then (0 while open).
 
-        /** Lane, as a block opens: what its lane had of events and aggregates before it. */
-        void opened(int events, int aggs) { time = (long) aggs << 32 | events; }
+        /** Lane, as a nested Trace Block opens: the events its lane had before it. */
+        void opened(int events) { before = events; }
 
-        /** Lane, as a block ends: what its lane has of rows, events and aggregates now. */
-        void closed(int rows, int events, int aggs) { CLOSED.setRelease(this, (long) aggs << 42 | (long) events << 21 | rows + 1); }
+        /** Lane, as a recorded nested Trace Block ends: what its lane has of rows and events now. */
+        void closed(int rows, int events) { CLOSED.setRelease(this, (long) events << 32 | rows + 1); }
+
+        /** Lane, as a nested Trace Block cut off ends: the events its lane has now. */
+        void ended(int events) { RAN.setRelease(this, events + 1); }
 
         /** Any thread: a task of this block began or was cancelled on lane {@code laneId}. */
         void ran(int laneId) {
@@ -3835,15 +3762,16 @@ public final class Tempo {
             if (((int) RAN.getOpaque(this) & bit) == 0) RAN.getAndBitwiseOr(this, bit);
         }
 
-        /** The events of its lane before it opened; and its aggregates ({@link #aggsBefore}). */
-        int eventsBefore() { return (int) time; }
+        /** The events of its lane before it opened. */
+        int eventsBefore() { return before; }
 
-        int aggsBefore() { return (int) (time >>> 32); }
-
-        /** {@link #closed} packed, or 0 while open. Any thread. */
+        /** Of a recorded nested Trace Block, {@link #closed} packed, or 0 while open. Any thread. */
         long closedAt() { return (long) CLOSED.getAcquire(this); }
 
-        /** The lanes by bit, see {@link #ran}. Any thread. */
+        /** Of a nested Trace Block cut off, the events of its lane as it ended ({@link #ended}), or -1 while open. Any thread. */
+        int endedAt() { return (int) RAN.getAcquire(this) - 1; }
+
+        /** Of a recorded nested Trace Block, the lanes by bit, see {@link #ran}. Any thread. */
         int lanesRan() { return (int) RAN.getAcquire(this); }
 
         /** Counts a record cut off in this nested Trace Block. Any thread. */
@@ -3851,12 +3779,6 @@ public final class Tempo {
 
         /** Adds a lane-less occurrence or queue wait of name {@code id} to this scope and every one enclosing it. */
         void addTotal(int id, boolean wait, long nanos) { for (Trace s = this; s != null; s = s.up) s.totals().add(id, wait, nanos); }
-
-        /** Whether scope {@code s} is {@code block} or nested in it. */
-        static boolean within(Trace s, Trace block) {
-            for (; s != null; s = s.up) if (s == block) return true;
-            return false;
-        }
 
         /** The name of a {@code String} parameter, interned; past the cap {@code <other>} (misuse); null stays null. */
         Name nameOf(String text) {
@@ -4094,7 +4016,7 @@ public final class Tempo {
         Name frame;
         long wait;  // 0 while open; the duration once ended
         long time;  // the start
-        int flags;  // of a Trace only, see Trace#ran
+        int flags;  // of a Trace only, see Trace#opened
 
         Span(Lane lane, Context ctx, int depth) {
             this.lane = lane;
