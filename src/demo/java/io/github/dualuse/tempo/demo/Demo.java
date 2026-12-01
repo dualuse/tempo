@@ -225,6 +225,12 @@ public final class Demo {
         return x == null ? 0 : Long.parseLong(x.substring(0, x.indexOf('.')), 36);
     }
 
+    /** How many spans a value left out, cut off past the budget among them: the second part of {@code x=}; 0 without. */
+    public static long dropped(String value) {
+        String x = field(value, "x");
+        return x == null ? 0 : Long.parseLong(x.substring(x.indexOf('.') + 1), 36);
+    }
+
     /** The size of a header value as a proxy counts it: in UTF-8 bytes, not chars. */
     public static int bytes(String s) {
         return s.getBytes(StandardCharsets.UTF_8).length;

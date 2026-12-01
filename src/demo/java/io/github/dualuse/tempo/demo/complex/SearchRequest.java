@@ -30,7 +30,7 @@ import java.util.function.Predicate;
  * on an opt-in ({@code tempo=1}), and times the routing before the handler; a handler that reaches the
  * request's span with {@code Tempo.current()} to mark its phases; tasks from the request thread and from a pool thread (the chain request → {@code io-N} → {@code
  * cpu-N}, with a queue wait on each hop), through {@code Tempo.executor} and as {@code Tempo.runnable}
- * task objects; blocking waits; a hot loop that spends the budget and folds; an early exit that takes
+ * task objects; blocking waits; a hot loop that spends the budget and is cut off; an early exit that takes
  * back every task that has not begun ({@code Task.cancel()} either wins, and the task never runs, or
  * loses to a task already running); a straggler; and the four response headers. It puts together what
  * {@code WorkerPool}, {@code BudgetAndFolding} and {@code ResponseHeaders} show one at a time.
@@ -43,8 +43,8 @@ import java.util.function.Predicate;
  *
  * Look for: {@code load} on {@code io-*} and {@code match} on {@code cpu-*}, each after its
  * queue wait ({@code ░} in the lanes, {@code ~} in the header), the matches waiting longer and longer
- * because three threads cannot keep up with the loads; {@code score ×N} aggregates inside the
- * matches, and {@code x=} in the header; tasks past the budget fold too ({@code match ×1});
+ * because three threads cannot keep up with the loads; {@code score} rows inside the first matches
+ * only, the rest cut off and counted in {@code x=}; tasks past the budget fold ({@code match ×1});
  * the tasks cancelled by the early exit ({@code ⊘}, flag {@code c}); the cold load still open
  * ({@code ▶}, flag {@code o}) on a live lane ({@code ●}). In {@code --tree}, CPU against wall time:
  * {@code match} is on CPU nearly all of its time, {@code load} hardly at all. {@code Runtime} and
@@ -220,7 +220,7 @@ public final class SearchRequest {
         rerank.submit(MATCH, cpu, () -> match(rerank, id));
     }
 
-    /** On {@code cpu-N}: a hot loop of one span per feature. Past the budget, they fold. */
+    /** On {@code cpu-N}: a hot loop of one span per feature. Past the budget, they are cut off. */
     void match(Rerank rerank, int id) {
         for (int f = 0; f < FEATURES; f++) {
             try (Tempo.Span s = Tempo.span(SCORE)) {
@@ -358,8 +358,9 @@ public final class SearchRequest {
 
         // The budget, 512 by default, is spent before the exit, whatever the timing: four matches have
         // ended, and 2 + 48 tasks + 4 x (1 task + 128 score spans) is more than 512.
-        Demo.check(count(rows, v -> v.name == SCORE && v.aggregate) > 0, "past the budget, score spans folded into aggregates");
-        Demo.check(Demo.folded(r.tempoTiming) > 0, "the header counts the folded spans in x=");
+        Demo.check(r.snapshot.total(SCORE).count() > count(rows, v -> v.name == SCORE),
+                "past the budget, score spans are cut off: fewer rows than the totals count");
+        Demo.check(Demo.dropped(r.tempoTiming) > 0, "the header counts the spans cut off in x=, as dropped");
         int total = Demo.bytes(r.runtime) + Demo.bytes(r.serverTiming) + Demo.bytes(r.tempoTiming)
                 + (r.tempoLink == null ? 0 : Demo.bytes(r.tempoLink));
         Demo.check(total <= HEADER_LIMIT, "the timing headers keep to " + HEADER_LIMIT + " bytes together: " + total);

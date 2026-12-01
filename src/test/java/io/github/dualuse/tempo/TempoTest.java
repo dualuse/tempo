@@ -678,11 +678,11 @@ class TempoTest {
     }
 
     /**
-     * Folded spans and their phases share one handle per depth outside strict mode; strict mode gives
+     * Cut-off spans and their phases share one handle per depth outside strict mode; strict mode gives
      * each its own, so a use after close never reaches the next one there.
      */
     @Test
-    void strictGivesEveryFoldedSpanAndRowlessPhaseAHandleOfItsOwn() {
+    void strictGivesEveryCutOffSpanAndRowlessPhaseAHandleOfItsOwn() {
         try (Trace t = Tempo.trace(SEARCH, strict().budget(0))) {
             Span a = Tempo.span(LOAD);
             a.close();
@@ -897,11 +897,11 @@ class TempoTest {
     }
 
     /**
-     * Folded spans write no row and share one handle per depth: the next one at that depth has the same
+     * Cut-off spans write no row and share one handle per depth: the next one at that depth has the same
      * handle, while a recorded span has its own. Released, the shared ones are pooled too.
      */
     @Test
-    void foldedSpansShareOneHandlePerDepth() throws Exception {
+    void cutOffSpansShareOneHandlePerDepth() throws Exception {
         assertNull(onThread("frames", () -> {
             Trace t = Tempo.trace(SEARCH, opts().budget(1));
             Span r = t.span(RERANK);     // recorded: its own handle
@@ -920,13 +920,10 @@ class TempoTest {
             t.close();
             assertEquals(lines(
                     "search 0+0",
-                    "  rerank 0+0",
-                    "  load 0+0 agg*1 min=0 max=0 maxAt=0 extent=0",
-                    "    match 0+0 agg*1 min=0 max=0 maxAt=0 extent=0",
-                    "  decode 0+0 agg*1 min=0 max=0 maxAt=0 extent=0",
-                    "    join 0+0 agg*1 min=0 max=0 maxAt=0 extent=0"), tree(t));
+                    "  rerank 0+0"), tree(t));
+            assertEquals(4, t.cutOff());
 
-            Trace u = Tempo.trace(SEARCH, opts().budget(0)); // folded spans share their depth's handle
+            Trace u = Tempo.trace(SEARCH, opts().budget(0)); // cut-off spans share their depth's handle
             Span v = u.span(LOAD);
             v.close();
             assertSame(v, u.span(DECODE));
@@ -944,27 +941,23 @@ class TempoTest {
     }
 
     /**
-     * As the Span Javadoc says: a span folded past the budget has no row, so it keeps no attributes, and
-     * flags only while it is open; a flag after close (as in a catch block) is dropped, without misuse.
+     * As the Span Javadoc says: a span cut off past the budget has no row, so it keeps no attributes and
+     * no flags, open or closed (as in a catch block), without misuse, also in strict mode.
      */
     @Test
-    void aFoldedSpanTakesFlagsOnlyWhileOpenAndNoAttributes() {
+    void aCutOffSpanTakesNoFlagsAndNoAttributes() {
         Trace t = Tempo.trace(SEARCH, strict().budget(0));
         Span open = t.span(LOAD);
-        open.fail().set(BYTES, 7);       // open: the flag shows on the aggregate, the attribute is dropped
+        open.fail().set(BYTES, 7);
         open.close();
         Span late = t.span(DECODE);
         late.close();
-        late.fail();                     // closed: dropped
+        late.fail();
         t.close();
         assertEquals(0, t.misuses());
-        String tree = tree(t);
-        assertTrue(tree.contains("load") && tree.contains("decode"), tree);
-        for (String line : tree.split("\n")) {
-            assertFalse(line.contains("bytes"), tree);
-            if (line.contains("load")) assertTrue(line.contains("failed"), tree);
-            if (line.contains("decode")) assertFalse(line.contains("failed"), tree);
-        }
+        assertEquals(lines("search 0+0"), tree(t));
+        assertEquals(1, t.total(LOAD).count());
+        assertEquals(1, t.total(DECODE).count());
     }
 
     // ---- phases -----------------------------------------------------------------------------------------
@@ -1390,17 +1383,17 @@ class TempoTest {
     }
 
     @Test
-    void phasesOfFoldedSpansCountTowardsTheTotals() {
+    void phasesOfCutOffSpansCountTowardsTheTotals() {
         Trace t = Tempo.trace(SEARCH, opts().budget(0));
-        try (Span folded = t.span(MATCH)) {
-            Tempo.Phase p = folded.phase(DECODE);
+        try (Span cut = t.span(MATCH)) {
+            Tempo.Phase p = cut.phase(DECODE);
             assertNotSame(Tempo.Phase.NOOP, p);
             p.set(BYTES, 1).label("ignored");   // no row to keep it
             clock.add(3);
-            folded.phase(RERANK);
+            cut.phase(RERANK);
             clock.add(2);
-            folded.done(RERANK);
-            folded.done(LOAD);                 // a named stretch of no time
+            cut.done(RERANK);
+            cut.done(LOAD);                    // a named stretch of no time
         }
         t.close();
         assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", t.total(DECODE).toString());
@@ -1426,15 +1419,15 @@ class TempoTest {
 
     @Test
     void phasesAllocateNothingOnceWarm() {
-        int rounds = 2_000; // three rows per round
+        int rounds = 2_000; // two rows per round, and a span cut off
         for (int i = 0; i < 3; i++) { // as large as the trace measured: the thread pools as many handles
-            Trace warm = Tempo.trace(SEARCH, opts());
+            Trace warm = Tempo.trace(SEARCH, opts().budget(0));
             phases(warm, rounds + 1);
             warm.close();
             warm.release();
         }
-        Trace t = Tempo.trace(SEARCH, opts());
-        phases(t, 1); // creates the phase state, the handles and the event table
+        Trace t = Tempo.trace(SEARCH, opts().budget(0));
+        phases(t, 1); // creates the phase state, the handles, the event table and the entries of the cut-off spans
         assertEquals(0, allocatedBy(() -> phases(t, rounds)), "bytes allocated by " + rounds + " rounds");
         t.close();
         assertEquals(0, t.misuses());
@@ -2875,7 +2868,10 @@ class TempoTest {
         assertEquals(0, steadyAllocatedBy(calls));
         t.close();
         assertEquals(0, t.misuses());
-        assertEquals(1, t.snapshot().shapes[0].aggs); // one summary row of every match
+        Tempo.Shape top = t.snapshot().shapes[0];
+        for (int e = 0; e < top.aggs; e++) assertFalse(top.shown(e)); // cut off: no summary row, only entries the totals read
+        assertTrue(t.cutOff() >= 32_000 && t.cutOff() % 16_000 == 0, "cut off " + t.cutOff());
+        assertEquals(t.cutOff(), t.total(MATCH).count());
         assertEquals(0, t.total(LOAD).count());
     }
 

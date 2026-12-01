@@ -36,13 +36,14 @@ import static org.junit.jupiter.api.Assertions.*;
  * public API on a fake clock and rendered by {@link Trace#toHeader()}, byte for byte.
  *
  * <p>Six canonical vectors are wire-only (testdata/README.md): they describe traces the recorder cannot
- * produce by design. For those the test asserts the closest trace it can record instead, given below as
+ * produce by design. For four of them the test asserts the closest trace it can record instead, given below as
  * a header value that {@code tools/tempo_ref.py} encodes from the vector's JSON with the stated changes,
  * so the expectation does not come from the encoder under test. The reasons, all from the recording
- * model: a thread records one stack, so it runs one task at a time and cannot start a span while an
- * earlier sibling is open on it; a lane holds 35 open spans; work reaches another thread only through a
- * handoff, which always carries its queue wait; a render has one instant and measures CPU time of ended
- * spans only; and an aggregate is one per parent, lap and name, without attributes.
+ * model: a thread records one stack, so it cannot start a span while an earlier sibling is open on it; a
+ * lane holds 35 open spans; and work reaches another thread only through a handoff, which always carries
+ * its queue wait. The other two are decode-only: {@code aggregates} and {@code live-and-folded} hold
+ * aggregates of spans, which the recorder no longer writes (a span past the budget is cut off), so only
+ * the decoders check them.
  */
 class GoldenTest {
 
@@ -480,106 +481,6 @@ class GoldenTest {
             assertHeader("failed-open", closest, s.render(61000, t));
             s.run(1, 61000, load::close);
             s.run(0, 61000, t::close);
-        }
-    }
-
-    /**
-     * Closest: a render has one instant, 75050, at which every open span ends; and CPU time is measured
-     * when a span ends, so the open spans have none. The 48 folded and 3 dropped spans are detail spans
-     * past the budget (spent on {@code rerank} and the four handoffs) still open in two of the tasks: an aggregate is written
-     * once an occurrence has ended.
-     */
-    @Test
-    void liveAndFolded() {
-        String closest = "v1;w=mwevdy39;x=1c.3;l=1.2.3;T=http-4:cpu-1:cpu-2:io-1;N=search:rerank:match:load;"
-                + "S=00.0.1lvc/11.2s.1l3k/22.2s.1lps@1~1e^o/22.2s.1i1u@2~3mk^o/23.2s.2bc@3~5/23.2e4.1j7i@3~0^o;e=6";
-        try (Script s = new Script("live-and-folded")) {
-            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().budget(5))); // rerank and the four handoffs
-            Span rerank = s.on(0, 100, () -> t.span(RERANK));
-            Task m1 = s.on(0, 200, () -> Tempo.task(MATCH)), m2 = s.on(0, 300, () -> Tempo.task(MATCH)),
-                    l1 = s.on(0, 400, () -> Tempo.task(LOAD)), l2 = s.on(0, 3500, () -> Tempo.task(LOAD));
-            Span w1 = s.on(1, 250, m1::begin);
-            s.run(1, 300, () -> {
-                Span x = w1;
-                for (int i = 0; i < 34; i++) x = x.span(SCORE);    // folded, all still open
-                for (int i = 0; i < 3; i++) assertSame(Tempo.NOOP, x.span(SCORE)); // dropped at depth 35
-            });
-            Span w2 = s.on(2, 5000, m2::begin);
-            s.run(2, 5100, () -> {
-                Span x = w2;
-                for (int i = 0; i < 14; i++) x = x.span(SCORE);
-            });
-            Span w3 = s.on(3, 405, l1::begin);
-            s.run(3, 3405, w3::close);
-            Span w4 = s.on(3, 3500, l2::begin);
-            s.run(0, 74100, rerank::close);
-            s.run(0, 75000, t::close);
-            assertHeader("live-and-folded", closest, s.render(75050, t));
-            s.run(1, 75050, w1::close);
-            s.run(2, 75050, w2::close);
-            s.run(3, 75050, w4::close);
-        }
-    }
-
-    /**
-     * Closest: a thread runs one task at a time, so the second {@code load} waits 1960 instead of 1950 and
-     * starts when the first ends on {@code io-1}; the {@code score} aggregate has no attribute, which a
-     * folded span ignores; and the {@code match} of count 1 is left out, as a second aggregate of the
-     * same name under {@code rerank} cannot be recorded (one per parent, lap and name), so {@code cpu-1}
-     * and {@code cpu-2} are in no record and leave the thread table. The budget of three goes to {@code
-     * rerank} and the first two loads, first come, first served; {@code encode}, opened once it is spent,
-     * is a self-contained block, whose row is drawn whatever the budget.
-     */
-    @Test
-    void aggregates() {
-        String closest = "v1;w=mwevdy36;x=dc.0;T=http-2:io-1;N=search:rerank:load:match:score:encode;S=00.0.4abk/11.dw.42ls"
-                + "/22.2s.1jk@1~a/22.1e.2bc@1~1ig/22.3cu.1i0g@1~6y0.jg*334+14.p0.3h0.1xg0.vmw"
-                + "/23.2s.37qo@_~n5c.1xg*3674+14.1jk.6y0.2klc.5eg^f/24.2s.m8+b4.1.9.3uw0.3u48/15.42zo.668;e=8";
-        try (Script s = new Script("aggregates")) {
-            Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().budget(3).cpu(true)));
-            Span rerank = s.on(0, 500, () -> t.span(RERANK));
-            Task a = s.on(0, 600, () -> Tempo.task(LOAD)), b = s.on(0, 650, () -> Tempo.task(LOAD));
-            Span la = s.on(3, 610, a::begin);
-            s.run(3, 2610, la::close);
-            Span lb = s.on(3, 2610, b::begin);
-            s.run(3, 5610, lb::close);
-            // 40 loads past the budget, one after another on io-1: submitted every 2050 from 5000, the slowest
-            // (4500) at 46000, then every 2300 from 50600, the last at 93050; mostly 1700 long after 200 waiting
-            for (int i = 0; i < 40; i++) {
-                long submit = i <= 20 ? 5000 + 2050 * i : i < 39 ? 50600 + 2300 * (i - 21) : 93050;
-                long wait = i == 0 ? 650 : i == 1 ? 700 : i == 39 ? 250 : 200;
-                long dur = i == 1 ? 900 : i == 20 ? 4500 : 1700, cpu = i == 0 ? 1700 : i == 1 ? 900 : i == 2 ? 1400 : -1;
-                Task h = s.on(0, submit, () -> Tempo.task(LOAD));
-                Span l = s.cpu(cpu < 0 ? -1 : 0).on(3, submit + wait, h::begin);
-                s.cpu(cpu).run(3, submit + wait + dur, l::close);
-            }
-            // 40 failed matches, 20 on cpu-1 submitted every 5500 from 5100, 20 on cpu-2: the slowest (9000)
-            // at 12100, then every 5300 from 21800, the last at 118950 waiting 2500; mostly 3650 after 700
-            for (int i = 0; i < 40; i++) {
-                int thread = i < 20 ? 1 : 2, k = i % 20;
-                long submit = thread == 1 ? 5100 + 5500 * k : k == 0 ? 12100 : k < 19 ? 21800 + 5300 * (k - 1) : 118950;
-                long wait = thread == 1 && k == 1 ? 900 : thread == 2 && k == 19 ? 2500 : 700;
-                long dur = thread == 1 ? (k == 0 ? 2000 : k == 1 ? 3950 : 3650) : k == 0 ? 9000 : 3650;
-                Task h = s.on(0, submit, () -> Tempo.task(MATCH));
-                Span m = s.cpu(0).on(thread, submit + wait, () -> h.tryBegin().fail());
-                s.cpu(thread == 1 && k == 1 ? 1950 : dur).run(thread, submit + wait + dur, m::close);
-            }
-            // 400 scores: sum 800, min 1 (first), max 9 at +179000, the last ending at +180000
-            List<long[]> score = new ArrayList<>();
-            score.add(new long[] {5200, 1});
-            for (int k = 0; k < 397; k++) score.add(new long[] {5600 + 400 * k, k < 6 ? 1 : 2});
-            score.add(new long[] {184200, 9});
-            score.add(new long[] {185198, 2});
-            s.cpu(-1);
-            for (long[] o : score) {
-                Span x = s.on(0, o[0], () -> rerank.span(SCORE));
-                s.run(0, o[0] + o[1], x::close);
-            }
-            s.run(0, 190500, rerank::close);
-            Trace encode = s.on(0, 191000, () -> Tempo.trace(ENCODE));
-            s.run(0, 199000, encode::close);
-            s.run(0, 200000, t::close);
-            assertHeader("aggregates", closest, s.render(200000, t));
         }
     }
 

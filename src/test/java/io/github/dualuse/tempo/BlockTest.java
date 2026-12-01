@@ -96,12 +96,12 @@ class BlockTest {
     }
 
     @Test
-    void foldedSpansAreKeptPerBlock() {
+    void cutOffSpansCountPerBlock() {
         Trace req = Tempo.trace(SEARCH, opts().budget(0));
         span(MATCH, 10);
         Trace in = Tempo.trace(RERANK);
         span(MATCH, 3);
-        try (Span s = Tempo.span(MATCH)) {    // a phase of a folded span counts in its scope too
+        try (Span s = Tempo.span(MATCH)) {    // a phase of a cut-off span counts in its scope too
             s.phase(DECODE);
             clock.add(4);
         }
@@ -112,7 +112,7 @@ class BlockTest {
         assertEquals("count=4 sum=37 mean=9 min=3 max=20 waitSum=0 waitMax=0", req.total(MATCH).toString());
         assertEquals(1, in.total(DECODE).count());
         assertEquals(1, req.total(DECODE).count());
-        assertEquals(lines("rerank 0+7", "  match 0+7 agg*2 min=3 max=4 maxAt=3 extent=7"), tree(in));
+        assertEquals(lines("rerank 0+7"), tree(in));
         req.release();
     }
 
@@ -294,11 +294,10 @@ class BlockTest {
                         "    match 0+3 handoff~2",
                         "      load 2+3",
                         "  shard 0+5"),
-                lines("search 0+5",            // folded, and its span past the budget too: a summary row
-                        "  index 0+0",         // of the lane, as it hangs from no row of it
+                lines("search 0+5",            // folded, and its span past the budget cut off
+                        "  index 0+0",
                         "    match 0+3 agg*1 min=3 max=3 maxAt=0 extent=5 handoff~2/2",
-                        "  shard 0+5",
-                        "load 2+3 agg*1 min=3 max=3 maxAt=0 extent=3")};
+                        "  shard 0+5")};
         for (int kind = 0; kind < 2; kind++) {
             Trace req = Tempo.trace(SEARCH, opts().cpu(false).budget(kind == 1 ? 0 : 512));
             Trace b1 = Tempo.trace(INDEX);
@@ -383,16 +382,16 @@ class BlockTest {
         Trace in = block.get();
         assertEquals(lines(
                 "rerank 0+3",
-                "  decode 0+3 phase 'Decode'",
-                "  load 0+3 agg*1 min=3 max=3 maxAt=0 extent=3"), tree(in)); // past the budget, as everything here
+                "  decode 0+3 phase 'Decode'"), tree(in)); // load is past the budget, as everything here: cut off
         assertEquals("Decode", in.toRuntime(-1).replaceAll(".*\\((.*)\\)", "$1"));
         assertEquals(lines(
                 "search 0+17",
                 "  match 0+7 agg*2 min=2 max=5 maxAt=0 extent=17 handoff~25/15 @_", // two threads named worker-1
                 "  rerank 11+3 @worker-1",
-                "    decode 11+3 phase 'Decode' @worker-1",
-                "    load 11+3 agg*1 min=3 max=3 maxAt=0 extent=3 @worker-1"), tree(req));
+                "    decode 11+3 phase 'Decode' @worker-1"), tree(req));
         assertEquals("count=2 sum=7 mean=3 min=2 max=5 waitSum=25 waitMax=15", req.total(MATCH).toString());
+        assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", in.total(LOAD).toString());
+        assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", req.total(LOAD).toString());
         assertEquals(0, req.misuses() + req.dropped());
         req.release();
     }
@@ -449,7 +448,7 @@ class BlockTest {
         clock.add(5);
         assertNull(onThread("worker-1", () -> tasks.forEach(RunnableTask::run)));
         req.close();
-        for (Trace in : blocks) assertEquals(lines("rerank 0+1", "  load 0+1 agg*1 min=1 max=1 maxAt=0 extent=1"), tree(in));
+        for (Trace in : blocks) assertEquals(lines("rerank 0+1"), tree(in)); // its load cut off
         String t = tree(req);
         assertEquals(10, t.lines().filter(l -> l.startsWith("  rerank ")).count(), t);
         assertTrue(t.contains("  match 0+10 agg*10 min=1 max=1 maxAt="), t); // every task stays folded
@@ -506,12 +505,11 @@ class BlockTest {
                 "  rerank 0+4",
                 "    load 0+1",
                 "    load 1+1",
-                "    load 2+2 agg*2 min=1 max=1 maxAt=0 extent=2",
                 "  match 4+1",
                 "  match 5+1",
                 "  match 6+1"), tree(req));
         assertEquals(4, in.total(LOAD).count());
-        assertEquals(2, req.folded());
+        assertEquals(2, req.cutOff());
         assertEquals(5, req.ctx.unspent());
         req.release();
     }
@@ -530,8 +528,8 @@ class BlockTest {
                 "  match 0+1",
                 "  match 1+1",
                 "  rerank 2+3",
-                "    load 2+1",
-                "    load 3+2 agg*2 min=1 max=1 maxAt=0 extent=2"), tree(req));
+                "    load 2+1"), tree(req));
+        assertEquals(2, req.cutOff());
         assertEquals(0, req.ctx.unspent());
         req.release();
     }
@@ -544,7 +542,7 @@ class BlockTest {
         Trace in = Tempo.trace(RERANK, new Options());
         for (int i = 0; i < 550; i++) span(LOAD, 1); // no sub-budget: the request's 600, not a default 512
         in.close();
-        assertEquals(0, req.folded());
+        assertEquals(0, req.cutOff());
         assertEquals(50, req.ctx.unspent());
         assertTrue(in.measuresCpu());
         assertTrue(in.toHeader().length() <= 256 && in.toHeader().contains("x="), in.toHeader());
@@ -554,10 +552,13 @@ class BlockTest {
         for (int i = 0; i < 40; i++) span(LOAD, 1);
         own.close();
         req.close();
-        assertEquals(2, req.folded());
+        assertEquals(2, req.cutOff());
+        assertEquals(2, own.cutOff());
+        assertEquals(0, in.cutOff());
         assertEquals(8, req.ctx.unspent());
         assertFalse(own.measuresCpu());
-        assertTrue(own.toHeader().length() > 256 && own.toHeader().contains(";x=2.0;"), own.toHeader()); // its own limit: no ladder
+        // its own limit: no ladder; the spans cut off in it count as dropped
+        assertTrue(own.toHeader().length() > 256 && own.toHeader().contains(";x=0.2;"), own.toHeader());
         req.release();
 
         Trace strict = Tempo.trace(SEARCH, opts().strict(true));
@@ -855,6 +856,36 @@ class BlockTest {
             req.release();
             if (round >= 3 && adds == blocks && blocks % n == 0) return;
             if (round == 9) assertEquals(blocks, adds, "bytes of " + n + " block calls with an add each");
+        }
+    }
+
+    /**
+     * Spans and phases cut off past the budget in a nested Trace Block allocate nothing past its Trace,
+     * also in a nested Trace Block called hundreds of times: their totals go to the lane, not the Trace.
+     */
+    @Test
+    void spansCutOffInANestedTraceBlockAllocateNothing() {
+        int n = 200; // two entries each: the lane keeps a table of 512 for its next trace
+        for (int round = 0; round < 10; round++) {
+            Trace req = Tempo.trace(SEARCH, opts().budget(0));
+            long blocks = allocatedBy(() -> {
+                for (int i = 0; i < n; i++) Tempo.trace(RERANK).close();
+            });
+            long cut = allocatedBy(() -> {
+                for (int i = 0; i < n; i++) {
+                    Trace in = Tempo.trace(RERANK);
+                    try (Span s = Tempo.span(LOAD)) {
+                        s.phase(DECODE);
+                    }
+                    in.close();
+                }
+            });
+            req.close();
+            assertEquals(n, req.total(LOAD).count());
+            assertEquals(n, req.cutOff());
+            req.release();
+            if (round >= 3 && cut == blocks && blocks % n == 0) return;
+            if (round == 9) assertEquals(blocks, cut, "bytes of " + n + " nested Trace Block calls with a span cut off each");
         }
     }
 

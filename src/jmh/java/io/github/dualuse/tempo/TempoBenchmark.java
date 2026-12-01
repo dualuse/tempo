@@ -175,7 +175,7 @@ public class TempoBenchmark {
         }
     }
 
-    /** A trace without budget: every span and task folds into the lane's aggregates. */
+    /** A trace without budget: every span is cut off, every task folds into the lane's aggregates. */
     @State(Scope.Thread)
     public static class Folding {
         Tempo.Trace trace;
@@ -503,16 +503,15 @@ public class TempoBenchmark {
     }
 
     /**
-     * Cost promise 3: a span through the static API in a trace whose budget is spent, folded into the
-     * summary row of its name: two clock reads and an aggregate update, 0 B, at most 6.4 times {@link
-     * #baselineNanoTime()}.
+     * Cost promise 3: a span through the static API in a trace whose budget is spent, cut off: two clock
+     * reads and an update of the totals of its name, 0 B, at most 6.4 times {@link #baselineNanoTime()}.
      */
     @Benchmark
     public void spanFolded(Folding s) {
         Tempo.span(CHILD).close();
     }
 
-    /** Explicit handle, a trace over its budget: a folded span (two clock reads, an aggregate update). */
+    /** Explicit handle, a trace over its budget: a span cut off (two clock reads, an update of the totals). */
     @Benchmark
     public Tempo.Span folded(Folding s) {
         Tempo.Span d = s.trace.span(CHILD);

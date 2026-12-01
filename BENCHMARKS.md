@@ -94,8 +94,8 @@ solves this per-trace setup out of the per-task figure, from two cycle lengths, 
 setup of both threads (the submitter's trace and the worker's lane) to 1,024 B per trace.
 
 Promise 3: a span past the budget is timed like any other, so it costs its two clock reads and an
-update of the summary row of its name, which exists after the first such span: no row, no
-allocation. `spanFolded` measures it through the static API in a trace whose budget is spent;
+update of the totals of its name in its lane, an entry which exists after the first such span: no
+row, no allocation. `spanFolded` measures it through the static API in a trace whose budget is spent;
 `folded` does the same through a span handle (allocation gated, time reported below).
 
 Promise 4: `span` (through a span handle) is reported beside `spanStatic`; the `ThreadLocal`
@@ -169,7 +169,7 @@ Apple M3 Max, macOS, Amazon Corretto 24.0.2, JMH 1.37, one fork, 3 × 1 s warm-u
 | `spanStatic` | 37.4 ± 2.6 | `Tempo.span(name).close()`: the same, parent found through the `ThreadLocal` |
 | `spanNotInlined` | 36.4 ± 3.3 | `span` with the open call kept out of line |
 | `run` | 36.4 ± 5.6 | `Tempo.run(name, body)` around an empty body |
-| `spanFolded` | 29.3 ± 0.4 | `Tempo.span(name).close()` past the budget: two clock reads and an aggregate update |
+| `spanFolded` | 29.3 ± 0.4 | `Tempo.span(name).close()` past the budget: two clock reads and a totals update in the lane |
 | `folded` | 28.3 ± 0.9 | the same through a span handle |
 | `phase` | 23.1 ± 1.2 | one boundary: the open phase ends and the next starts at one clock read |
 | `done` | 17.5 ± 0.3 | a phase named after the fact, from the last boundary to now |

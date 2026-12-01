@@ -27,8 +27,9 @@ node tests/check_site_headless.mjs   # Tempo Timeline in headless Chrome: sample
      which through `Tempo.executor` is also the `Future`. Running it allocates nothing, on the
      submitting thread or on a thread of its own once that thread has its lane in the trace; the
      lane, set up once per trace and thread, reuses the arrays of the thread's earlier lanes.
-  3. A span past the budget, folded into the summary row of its name, allocates 0 B and costs at
-     most 6.4 times one `System.nanoTime()` through the static API, measured in the same run.
+  3. A span past the budget, cut off and counted in the totals of its name only, allocates 0 B
+     and costs at most 6.4 times one `System.nanoTime()` through the static API, measured in the
+     same run.
   4. A recorded span through the static API costs at most 6.4 times one `System.nanoTime()`,
      measured in the same run.
 

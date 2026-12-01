@@ -14,9 +14,8 @@ import java.util.Locale;
  * handler serves both requests.
  *
  * <p>It shows {@code Options.budget}, spans drawn first come, first served while the budget lasts, a hot
- * loop of 5,000 {@code score} spans that folds into one summary row under {@code rank} once the budget is
- * spent (its count, sum, min and max, and where the slowest was), {@code encode}, opened after that, as a
- * summary row of count 1, and {@code t.total(score)}, which counts every score whatever the trace drew.
+ * loop of 5,000 {@code score} spans of which those past the budget are cut off, {@code encode}, opened
+ * after that, cut off too, and {@code t.total(score)}, which counts every score whatever the trace drew.
  * The hot loop uses a {@code Tempo.name} constant, which needs no lookup per span.
  *
  * <pre>
@@ -24,10 +23,9 @@ import java.util.Locale;
  * ./gradlew -q demo -Pdemo=BudgetAndFolding | tools/tempo --tree   or --agg, or open the printed Tempo-Link
  * </pre>
  *
- * Look for: the header size of each request in the story, the first few {@code score} rows and then one
- * aggregate {@code score ×N} under {@code rank} ({@code --agg} shows its count, sum, min and max), {@code
- * encode ×1}, {@code x=} in the header with the number folded, and {@code p99} on {@code rank}, which a
- * request without opt-in does not compute.
+ * Look for: the header size of each request in the story, the first few {@code score} rows and no more,
+ * no {@code encode}, {@code x=} in the header with the number cut off (its second part, dropped), and
+ * {@code p99} on {@code rank}, which a request without opt-in does not compute.
  */
 @SuppressWarnings("try") // blocks that only time their work never name the span; see src/demo/README.md
 public final class BudgetAndFolding {
@@ -42,7 +40,7 @@ public final class BudgetAndFolding {
 
     static final int SHARDS = 3, ITERATIONS = 5_000;
 
-    // How many spans and tasks a trace draws one by one; past that they fold. The default is 512, more
+    // How many spans and tasks a trace draws one by one; past that spans are cut off. The default is 512, more
     // than a header of 3,000 bytes holds; a small budget for every request, a larger one on request.
     static final int COARSE = 24, DETAILED = 64;
 
@@ -57,21 +55,21 @@ public final class BudgetAndFolding {
             Tempo.Total score = t.total(SCORE);
             Demo.check(score.count() == ITERATIONS && score.mean() == score.sum() / ITERATIONS
                             && score.min() <= score.mean() && score.mean() <= score.max(),
-                    "total(score) counts all " + ITERATIONS + " scores, drawn or folded, and its mean is their sum over their count");
+                    "total(score) counts all " + ITERATIONS + " scores, drawn or cut off, and its mean is their sum over their count");
         }
-        checkFolding(coarse, COARSE);
-        checkFolding(detailed, DETAILED);
+        checkCutOff(coarse, COARSE);
+        checkCutOff(detailed, DETAILED);
         Demo.check(Demo.count(coarse, FETCH) == SHARDS && Demo.count(coarse, DECODE) == SHARDS,
                 "the spans before the hot loop fit the small budget: a fetch and a decode per shard");
-        Demo.check(Demo.folded(coarse.toHeader()) == folded(coarse), "x= in the coarse header counts every folded span");
+        Demo.check(Demo.dropped(coarse.toHeader()) == cutOff(coarse), "x= in the coarse header counts every span cut off as dropped");
         Demo.check(rankHas(coarse, CANDIDATES) && !rankHas(coarse, P99), "coarse: rank has candidates, but p99 was not computed");
         Demo.check(rankHas(detailed, P99), "detailed: rank has p99");
         Demo.check(coarse.toHeader().length() < detailed.toHeader().length(), "the small budget makes the smaller header");
 
-        Demo.say("Two requests through the same handler (Tempo-Timing bytes, records, score rows, folded):");
+        Demo.say("Two requests through the same handler (Tempo-Timing bytes, records, score rows, cut off):");
         story("q=desk+lamp          ", coarse);
         story("q=desk+lamp&tempo=1  ", detailed);
-        Demo.say("The budget caps the rows, first come, first served: encode comes after the hot loop and is folded in both.");
+        Demo.say("The budget caps the rows, first come, first served: encode comes after the hot loop and is cut off in both.");
         Demo.say(String.format(Locale.ROOT, "Both traces count all %d scores, drawn or not: mean %.1f us (coarse), %.1f us (detailed).",
                 ITERATIONS, coarse.total(SCORE).mean() / 1e3, detailed.total(SCORE).mean() / 1e3));
 
@@ -111,7 +109,7 @@ public final class BudgetAndFolding {
         int[] scores = new int[ITERATIONS];
         try (Tempo.Span r = Tempo.span(RANK)) {
             for (int i = 0; i < ITERATIONS; i++) {
-                // A hot loop: within the budget each score is a row, past it they all go into one summary row.
+                // A hot loop: within the budget each score is a row, past it each is cut off, in the totals only.
                 // SCORE is a Tempo.name constant, so the loop looks nothing up.
                 try (Tempo.Span sc = Tempo.span(SCORE)) {
                     scores[i] = (int) Long.remainderUnsigned(Demo.cpu(1), 1000);
@@ -127,45 +125,32 @@ public final class BudgetAndFolding {
 
     // ------------------------------------------------------------------ reading the traces back
 
-    /** The budget's rows, the score loop folded into one summary row under rank, and encode one of count 1. */
-    private static void checkFolding(Tempo.Trace t, int budget) {
-        int rootId = 0, rankId = Demo.id(t, RANK);
-        long[] rows = {0}, scoreRows = {0}, aggregates = {0}, aggCount = {0}, aggParent = {-2}, encode = {-1, -2};
-        boolean[] stats = {false};
+    /** The budget's rows, the rest of the score loop and encode cut off: in the totals, not drawn. */
+    private static void checkCutOff(Tempo.Trace t, int budget) {
+        int rootId = 0;
+        long[] rows = {0}, scoreRows = {0}, aggregates = {0};
         t.forEachSpan(v -> {
-            if (v.id() != rootId && !v.aggregate()) rows[0]++;
-            if (v.name() == ENCODE && v.aggregate()) {
-                encode[0] = v.count();
-                encode[1] = v.parent();
-            }
-            if (v.name() != SCORE) return;
-            if (!v.aggregate()) {
-                scoreRows[0]++;
-                return;
-            }
-            aggregates[0]++;
-            aggCount[0] = v.count();
-            aggParent[0] = v.parent();
-            stats[0] = v.minNanos() <= v.maxNanos() && v.maxNanos() <= v.durationNanos();
+            if (v.id() != rootId) rows[0]++;
+            if (v.aggregate()) aggregates[0]++;
+            if (v.name() == SCORE) scoreRows[0]++;
         });
         String which = budget == COARSE ? "coarse: " : "detailed: ";
         Demo.check(rows[0] == budget, which + "exactly the budget of " + budget + " spans are rows under the root");
-        Demo.check(aggregates[0] == 1 && aggParent[0] == rankId, which + "the folded scores are one summary row under rank");
-        Demo.check(scoreRows[0] + aggCount[0] == ITERATIONS, which + "score rows plus the summary row's count make " + ITERATIONS);
-        Demo.check(stats[0], which + "the summary row keeps min <= max <= sum");
-        Demo.check(encode[0] == 1 && encode[1] == rootId, which + "encode, past the budget, is a summary row of count 1 under the root");
+        Demo.check(aggregates[0] == 0, which + "spans past the budget leave no summary row");
+        Demo.check(t.total(SCORE).count() == ITERATIONS && scoreRows[0] < ITERATIONS,
+                which + "the totals count all " + ITERATIONS + " scores, the rows fewer");
+        Demo.check(Demo.count(t, ENCODE) == 0 && t.total(ENCODE).count() == 1, which + "encode, past the budget, is cut off and counted");
     }
 
-    /** Spans folded into summary rows: the occurrences of the aggregates. */
-    private static long folded(Tempo.Trace t) {
-        return Demo.occurrences(t, Tempo.SpanView::aggregate);
+    /** Spans cut off past the budget: the scores and encodes the totals count but the trace does not draw. */
+    private static long cutOff(Tempo.Trace t) {
+        return t.total(SCORE).count() - Demo.count(t, SCORE) + t.total(ENCODE).count() - Demo.count(t, ENCODE);
     }
 
     private static void story(String query, Tempo.Trace t) {
         String header = t.toHeader();
-        Demo.say(String.format(Locale.ROOT, "  %s %5d bytes %4d records %3d score rows %5d folded", query,
-                header.length(), Demo.count(t, v -> true), Demo.count(t, v -> v.name() == SCORE && !v.aggregate()),
-                folded(t)));
+        Demo.say(String.format(Locale.ROOT, "  %s %5d bytes %4d records %3d score rows %5d cut off", query,
+                header.length(), Demo.count(t, v -> true), Demo.count(t, SCORE), cutOff(t)));
     }
 
     private static boolean rankHas(Tempo.Trace t, Tempo.Name key) {

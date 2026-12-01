@@ -20,8 +20,8 @@ import java.util.concurrent.LinkedBlockingQueue;
  * <p>It shows hand-written stage workers, threads of the service that take jobs from a queue of their
  * own: the request puts a job with a bare task ({@code Tempo.task}) on each worker's queue, and the
  * worker begins it with {@code tryBegin()}, which ends the queue wait and joins the request's trace, so
- * each worker records one lane. It also shows per-frame spans that run past the trace's budget and fold
- * into one aggregate per stage lane, end of stream with poison pills, a summary for the response body
+ * each worker records one lane. It also shows per-frame spans that run past the trace's budget and are
+ * cut off, counted in the totals only, end of stream with poison pills, a summary for the response body
  * built from {@code t.total(name)} (count, sum, mean and slowest), a header kept to its byte limit by
  * folding, and backpressure as {@code waiting()} spans that show where the pipeline is throttled. The header's aggregates carry count, sum, min and max. It builds on {@code
  * WorkerPool} and {@code MetricsAndTotals}.
@@ -34,9 +34,10 @@ import java.util.concurrent.LinkedBlockingQueue;
  *
  * Look for: {@code describe-1} busy from start to end (the slowest stage); {@code backpressure} with
  * flag {@code w} on {@code main} and on the decode threads, because the queues in front of
- * {@code describe} stay full; {@code decode}, {@code describe} and {@code store} as a few rows, then one
- * aggregate ({@code ×N}) per lane once the budget is spent; 8 {@code flush}es, the last one at end of
- * stream; {@code drain} on {@code main} waiting until every stage has finished, so no lane is still live
+ * {@code describe} stay full; {@code decode}, {@code describe} and {@code store} as rows until the
+ * budget is spent, the rest cut off; 8 {@code flush}es, the last one at end of
+ * stream; {@code drain} on {@code main} (cut off past the budget, so in the totals only) waiting until
+ * every stage has finished, so no lane is still live
  * ({@code l=}) when the response is rendered. Or open the printed Tempo-Link.
  */
 @SuppressWarnings("try") // many spans here only time their block, so the block never names the span; see src/demo/README.md
@@ -61,7 +62,7 @@ public final class IngestPipeline {
     static final int READ_MS = 1, DECODE_US = 1_500, DESCRIBE_US = 4_000, STORE_US = 100, FLUSH_MS = 3;
 
     /**
-     * Spans and tasks drawn one by one; the rest fold. 120 frames make over 480 spans, so the budget
+     * Spans and tasks drawn one by one; past it spans are cut off. 120 frames make over 480 spans, so the budget
      * keeps the trace bounded however long the stream is. It still records more than a
      * header of {@link #HEADER_BYTES} can hold, so the header folds further.
      */
@@ -210,7 +211,7 @@ public final class IngestPipeline {
             }
         }
 
-        // The numbers a client logs, from the totals: every frame counts, drawn as a row or folded.
+        // The numbers a client logs, from the totals: every frame counts, drawn as a row or cut off.
         StringBuilder body = new StringBuilder("{\"frames\":").append(FRAME_COUNT).append(",\"summary\":{");
         for (Tempo.Name n : new Tempo.Name[] {DECODE, DESCRIBE, STORE}) {
             Tempo.Total a = t.total(n);
@@ -312,9 +313,10 @@ public final class IngestPipeline {
         for (Tempo.Name n : new Tempo.Name[] {DECODE, DESCRIBE, STORE}) {
             Tempo.Total a = t.total(n);
             Demo.check(a.count() == FRAME_COUNT, n + ": total(" + n + ") counts every frame");
-            Demo.check(Demo.occurrences(t, v -> v.name() == n) == FRAME_COUNT, n + ": rows plus folded counts are all frames");
-            Demo.check(Demo.count(t, v -> v.name() == n && v.aggregate()) >= 1, n + ": past the budget, frames fold into an aggregate");
+            Demo.check(Demo.count(t, n) <= FRAME_COUNT, n + ": at most one row per frame");
         }
+        Demo.check(Demo.count(t, DECODE) + Demo.count(t, DESCRIBE) + Demo.count(t, STORE) < 3 * FRAME_COUNT,
+                "past the budget, per-frame spans are cut off: fewer rows than frames, every frame in the totals");
         Demo.check(t.total(FLUSH).count() == (FRAME_COUNT + BATCH - 1) / BATCH,
                 "the store writes in batches of " + BATCH + ", the last one at end of stream");
 
@@ -337,7 +339,7 @@ public final class IngestPipeline {
         String main = Thread.currentThread().getName();
         Demo.check(Demo.count(t, v -> v.name() == BACKPRESSURE && v.waiting() && main.equals(v.thread())) >= 1,
                 "the request thread waited for room in the decode queue (backpressure)");
-        Demo.check(Demo.count(t, v -> v.name() == DRAIN && v.waiting()) == 1, "the response waited for the stages (drain)");
+        Demo.check(t.total(DRAIN).count() == 1, "the response waited for the stages (drain, past the budget: in the totals only)");
         Demo.check(Demo.count(t, v -> v.open() || v.neverStarted() || v.failed()) == 0 && !header.contains(";l="),
                 "every stage finished before the response was rendered: nothing open, no live lane");
 
@@ -346,6 +348,7 @@ public final class IngestPipeline {
         Demo.check(headerSpans < recorded, "the trace records more spans than the header holds: the header folds further");
         String x = Demo.field(header, "x");
         Demo.check(x != null && Long.parseLong(x.substring(0, x.indexOf('.')), 36) > 0, "the header counts the spans it folded (x=)");
+        Demo.check(Demo.dropped(header) > 0, "and, as dropped, the spans cut off past the budget");
     }
 
     // ------------------------------------------------------------------ small helpers

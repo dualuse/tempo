@@ -267,14 +267,13 @@ class HeaderTest {
     /** An aggregate nested in another one is left out: its spans count as dropped and no longer as folded. */
     @Test
     void aggregateNestedInAnAggregateCountsAsDroppedOnly() {
-        Trace t = Tempo.trace(SEARCH, opts().budget(0));
-        Span root = t;
+        Trace t = Tempo.trace(SEARCH, opts().budget(0).cpu(false));
         for (int i = 0; i < 3; i++) {
             clock.add(1000);
-            try (Span b = root.span(LOAD)) {
+            try (Span b = Tempo.task(LOAD).tryBegin()) { // folded, run inline
                 for (int j = 0; j < 2; j++) {
                     clock.add(1000);
-                    b.span(MATCH).close();
+                    Tempo.task(MATCH).tryBegin().close(); // folded under the load aggregate
                 }
             }
         }
@@ -297,9 +296,9 @@ class HeaderTest {
                 clock.add(1000);
                 d.span(Tempo.name("load-" + i)).close();
             }
-            for (int i = 0; i < 10; i++) {
+            for (int i = 0; i < 10; i++) { // folded handoffs, run inline
                 clock.add(1000);
-                d.span(SCORE).close();
+                Tempo.task(SCORE).tryBegin().close();
             }
         }
         clock.add(1000);
@@ -389,7 +388,7 @@ class HeaderTest {
     void randomRecordingsRoundTrip() {
         SplittableRandom rnd = new SplittableRandom(20261113);
         Map<String, Integer> seen = new TreeMap<>();
-        for (int round = 0; round < 300; round++) roundTrip(rnd, round, seen);
+        for (int round = 0; round < 500; round++) roundTrip(rnd, round, seen);
         for (String what : new String[] {"records", "agg", "agg~", "@_", "wait", "inline", "@", "cpu", "attrs", "f", "c", "o", "n",
                 "w", "m", "p", "unnamed", "live", "dropped"}) {
             assertTrue(seen.getOrDefault(what, 0) > 10, () -> "too few " + seen);
@@ -428,7 +427,7 @@ class HeaderTest {
     /** {@link #randomSnapshot(SplittableRandom, int, Set)}; without {@code phases}, no phases and no unnamed spans. */
     static Snapshot randomSnapshot(SplittableRandom rnd, int round, Set<Long> inline, boolean phases) {
         try (GoldenTest.Script s = new GoldenTest.Script(1794567890123L + round, "http-1", "cpu 1", "cpu-2", "io_1")) {
-            Options o = s.options().budget(rnd.nextInt(10)).cpu(rnd.nextBoolean());
+            Options o = s.options().budget(rnd.nextInt(40)).cpu(rnd.nextBoolean()); // past it, spans cut off and handoffs folded
             Trace t = s.at(0, () -> Tempo.trace(SEARCH, o));
             List<List<Span>> stacks = new ArrayList<>();
             for (int i = 0; i < 4; i++) stacks.add(new ArrayList<>());
@@ -530,7 +529,7 @@ class HeaderTest {
     private static boolean callerRuns(Task h) {
         Tempo.Lane l = h.lane;
         int r = h.row();
-        if (l == null || Thread.currentThread() != l.owner || l.depth == 0 || l.rowCount != r + 1) return false;
+        if (l == null || r < 0 || Thread.currentThread() != l.owner || l.depth == 0 || l.rowCount != r + 1) return false;
         return l.rowAt[l.depth - 1] == l.rows[r >>> Tempo.Lane.CHUNK_BITS].parent[r & Tempo.Lane.MASK];
     }
 

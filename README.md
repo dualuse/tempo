@@ -118,11 +118,12 @@ pool thread therefore takes in the later traces of that thread, so close every t
 
 Every span and task is timed and counts in the totals of its name (`t.total(name)`). A trace
 draws up to `Options.budget(n)` of them individually (512 by default), first come, first served.
-Past the budget they fold: occurrences of the same name under the same parent go into one
-summary row with count, sum, min, max, extent, queue wait sum and max, CPU time, the thread (or
-that there were several) and the flags all of them share. A hot loop of thousands of iterations
-costs one summary row, not thousands of rows, and the header says how many were folded.
-Folding changes what is drawn, never what `total` returns.
+Past the budget a span is cut off with everything under it: it is not drawn, still counts in
+the totals of its name, and the header counts it as dropped (`x=`). A task past the budget
+folds: tasks of the same name under the same parent go into one summary row with count, sum,
+min, max, extent, queue wait sum and max, CPU time, the thread (or that there were several) and
+the flags all of them share. A hot loop of thousands of iterations costs no rows past the budget.
+Cutting off and folding change what is drawn, never what `total` returns.
 
 ```java
 Tempo.Trace t = Tempo.trace("import", Tempo.Options.DEFAULTS.budget(verbose ? 4_096 : 64));
@@ -133,13 +134,13 @@ try (t) {
       convert(row);
     }
   }
-  Tempo.run("commit", () -> commit(rows));           // past the budget too: a summary row of count 1
+  Tempo.run("commit", () -> commit(rows));           // past the budget too: cut off, still in t.total("commit")
 }
 ```
 
-A span past the budget costs its two clock reads and an update of its summary row, and writes
-no row. The budget is spent in the order spans and tasks open, so a span that opens after a hot
-loop has spent it is folded too: a summary row of count 1, its children folded under it.
+A span past the budget costs its two clock reads and an update of the totals of its name, and
+writes no row. The budget is spent in the order spans and tasks open, so a span that opens after
+a hot loop has spent it is cut off too, with its children and the tasks submitted under it.
 
 **CPU time.** Thread CPU time is off by default. With `Options.cpu(true)` it is measured for
 the trace's root and each block's, for every task on a pool thread (each a lane root), and for
@@ -293,8 +294,8 @@ try (q) {
 ```
 
 `set`, `fail()` and `cancel()` also work after the span closed, as in the catch block above,
-until the trace is released. A span folded past the budget has no row: it keeps no attributes,
-and flags only while it is open. `cancel()` on a span marks its work abandoned.
+until the trace is released. A span cut off past the budget has no row: it keeps no attributes
+and no flags. `cancel()` on a span marks its work abandoned.
 `waiting()` marks a blocking wait (a join, a `take`, a `get`), which the viewers draw apart
 from run time and follow across threads on the critical path.
 
@@ -366,16 +367,17 @@ A block that opens inside a task the request folded past its budget hangs from t
 was submitted from: the block's own report is complete, and the request's tree leaves out the task
 between them, whose time still counts in its summary row.
 
-A block keeps its folded spans and tasks and its `add`s in aggregate entries of its
-own, so each call of a block adds entries to its lane's table. A thread keeps a table of up to
-512 entries for its next trace (152 B an entry, 76 KB for each lane a thread has open at once),
-so a request that calls a block a few hundred times per thread allocates nothing for them once
-warm, and finding an entry costs the same however many calls came before. Blocks fill at most
-three quarters of a lane's 4,096 entries; past that a block's occurrence goes to the entry of
-the enclosing block or, ultimately, the request, counted as unattributed: the request's totals
-stay exact, and that block's totals undercount.
+A block keeps its folded tasks, the totals of its spans cut off and its `add`s in aggregate
+entries of its own, so each call of a block adds entries to its lane's table. A thread keeps a
+table of up to 512 entries for its next trace (152 B an entry, 76 KB for each lane a thread has
+open at once), so a request that calls a block a few hundred times per thread allocates nothing
+for them once warm, and finding an entry costs the same however many calls came before. Blocks
+fill at most three quarters of a lane's 4,096 entries. Past that a block's spans cut off and
+`add`s go to totals the block allocates once, so all totals stay exact; a block's folded task
+goes to the entry of the enclosing block or, ultimately, the request, counted as unattributed:
+the request's totals stay exact, and that block's totals undercount.
 
-A nested trace allocates one object, its `Trace`. Spans, drawn or folded, and tasks inside a block
+A nested trace allocates one object, its `Trace`. Spans, drawn or cut off, and tasks inside a block
 allocate as they do outside, and so does `add` (nothing) on the thread recording inside the
 block.
 
