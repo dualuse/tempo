@@ -13,10 +13,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static io.github.dualuse.tempo.Tempo.NOOP;
 import static io.github.dualuse.tempo.TempoTest.allocatedBy;
@@ -686,6 +689,155 @@ class LimitTest {
         assertEquals("count=2 sum=0 mean=0 min=0 max=0 waitSum=18000 waitMax=7000", t.total(MATCH).toString());
         assertTrue(t.toHeader().contains(";x=0.3;"), t.toHeader());
         assertEquals(0, t.misuses());
+    }
+
+    // ---- the lane limit ------------------------------------------------------------------------------
+
+    /**
+     * A task with a body begun on a thread past the lane limit is cut off and counted so, its queue wait and
+     * the body's run in the totals of its name, whichever way the body is called; spans opened in it are
+     * neither drawn nor counted. printOnClose names both limits.
+     */
+    @Test
+    void bodiesPastTheLaneLimitAreCutOffAndTimed() throws Exception {
+        List<String> out = new ArrayList<>();
+        Trace t = Tempo.trace(SEARCH, opts(7).lanes(1).cpu(false)).printOnClose(out::add, "req");
+        RunnableTask r = Tempo.runnable(MATCH, () -> {
+            Tempo.span(LOAD).close(); // the thread has no lane: nothing to open it in
+            clock.add(5);
+        });
+        Tempo.CallableTask<Integer> c = Tempo.callable(MATCH, () -> {
+            clock.add(7);
+            return 1;
+        });
+        Tempo.SupplierTask<Integer> g = Tempo.supplier(MATCH, () -> {
+            clock.add(11);
+            return 2;
+        });
+        clock.add(2);
+        assertNull(onThread("w1", r));
+        assertNull(onThread("w2", () -> {
+            try {
+                assertEquals(1, c.call());
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }));
+        assertNull(onThread("w3", () -> assertEquals(2, g.get())));
+        for (int i = 0; i < 4; i++) Tempo.span(DECODE).close(); // the rows the runs had reserved went back
+        Tempo.span(DECODE).close(); // cut off
+        t.close();
+        assertEquals(lines( // the handoffs of tasks without a record are not drawn
+                "search 0+25",
+                "  decode 25+0",
+                "  decode 25+0",
+                "  decode 25+0",
+                "  decode 25+0"), tree(t));
+        assertEquals(0, t.ctx.unspent());
+        assertEquals(4, t.cutOff());
+        assertEquals(0, t.dropped() + t.misuses());
+        assertEquals("count=3 sum=23 mean=7 min=5 max=11 waitSum=23 waitMax=14", t.total(MATCH).toString());
+        assertEquals(Tempo.Total.EMPTY.toString(), t.total(LOAD).toString());
+        assertEquals(t.total(MATCH).toString(), t.snapshot().total(MATCH).toString());
+        assertNull(r.get(0, TimeUnit.SECONDS));
+        assertEquals(1, c.get(0, TimeUnit.SECONDS));
+        assertTrue(t.toHeader().contains(";x=0.4;"), t.toHeader());
+        assertEquals(List.of("req: 2.5E-8s; 1 span cut off at the limit of 7; 3 tasks cut off at the limit of 1 lane"), out);
+        t.release();
+    }
+
+    /**
+     * The body of a task past the lane limit runs outside any trace, also on a thread inside another trace
+     * (caller runs), which it is back in afterwards: what opens in the body is drawn and counted in neither.
+     */
+    @Test
+    void aBodyPastTheLaneLimitRunsOutsideTheTraceItsThreadIsIn() throws Exception {
+        Trace t = Tempo.trace(SEARCH, opts(1_000).lanes(1).cpu(false));
+        RunnableTask r = Tempo.runnable(MATCH, () -> {
+            assertSame(NOOP, Tempo.current());
+            Tempo.span(LOAD).close();
+            Tempo.runnable(INDEX, () -> clock.add(1)).run();
+            clock.add(4);
+        });
+        assertNull(onThread("w1", () -> {
+            Trace other = Tempo.trace(RERANK, opts(1_000).cpu(false));
+            r.run(); // inline, in the other trace
+            Tempo.span(DECODE).close(); // back in it
+            other.close();
+            assertEquals(lines("rerank 0+5", "  decode 5+0"), tree(other));
+            for (Name n : new Name[] {LOAD, INDEX, MATCH}) assertEquals(Tempo.Total.EMPTY.toString(), other.total(n).toString());
+            assertEquals(0, other.cutOff() + other.dropped() + other.misuses());
+            other.release();
+        }));
+        t.close();
+        assertEquals(1, t.cutOff());
+        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=0 waitMax=0", t.total(MATCH).toString());
+        assertEquals(Tempo.Total.EMPTY.toString(), t.total(LOAD).toString());
+        assertEquals(Tempo.Total.EMPTY.toString(), t.total(INDEX).toString());
+        assertEquals(0, t.dropped() + t.misuses());
+        t.release();
+    }
+
+    /**
+     * In strict mode a task begun on a thread past the lane limit throws, its future completed with the
+     * throwable first, so no get() waits for it; its body never runs. A cancel there throws too, the
+     * future cancelled. Nothing is cut off.
+     */
+    @Test
+    void strictTasksPastTheLaneLimitThrowAndCompleteTheirFuture() throws Exception {
+        Trace t = Tempo.trace(SEARCH, opts(1_000).lanes(1).strict(true).cpu(false));
+        int[] ran = {0};
+        RunnableTask r = Tempo.runnable(MATCH, () -> ran[0]++);
+        Tempo.CallableTask<Integer> c = Tempo.callable(MATCH, () -> ran[0]++);
+        Tempo.SupplierTask<Integer> g = Tempo.supplier(MATCH, () -> ran[0]++);
+        Task h = Tempo.task(MATCH);
+        RunnableTask x = Tempo.runnable(MATCH, () -> ran[0]++);
+        String past = "Tempo misuse: a task past the limit of 1 lane";
+        assertEquals(past, onThread("w1", r).getMessage());
+        assertEquals(past, assertThrows(ExecutionException.class, () -> r.get(1, TimeUnit.SECONDS)).getCause().getMessage());
+        assertEquals(past, onThread("w2", () -> {
+            try {
+                c.call();
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }).getMessage());
+        assertEquals(past, assertThrows(ExecutionException.class, () -> c.get(1, TimeUnit.SECONDS)).getCause().getMessage());
+        CompletableFuture<Integer> async = CompletableFuture.supplyAsync(g, run -> new Thread(run, "w3").start());
+        assertEquals(past, assertThrows(ExecutionException.class, () -> async.get(1, TimeUnit.SECONDS)).getCause().getMessage());
+        assertEquals(past, onThread("w4", h::tryBegin).getMessage());
+        assertEquals(past, onThread("w5", () -> x.cancel(false)).getMessage());
+        assertTrue(x.isCancelled());
+        assertEquals(0, ran[0]);
+        t.close();
+        assertEquals(5, t.misuses());
+        assertEquals(0, t.cutOff());
+        assertEquals(Tempo.Total.EMPTY.toString(), t.total(MATCH).toString()); // neither waits nor runs
+        t.release();
+    }
+
+    /** A task of a nested Trace Block past the lane limit is cut off in it and in the outer trace, its wait and run in both totals. */
+    @Test
+    void aTaskOfANestedTraceBlockPastTheLaneLimitCountsInIt() throws Exception {
+        List<String> out = new ArrayList<>();
+        Trace t = Tempo.trace(SEARCH, opts(1_000).lanes(1).cpu(false)).printOnClose(out::add, "req");
+        Trace in = Tempo.trace(RERANK).printOnClose(out::add, "rerank");
+        RunnableTask r = Tempo.runnable(MATCH, () -> clock.add(5));
+        clock.add(2);
+        assertNull(onThread("w1", r));
+        in.close();
+        t.close();
+        assertEquals(1, in.cutOff());
+        assertEquals(1, t.cutOff());
+        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=2 waitMax=2", in.total(MATCH).toString());
+        assertEquals(in.total(MATCH).toString(), in.snapshot().total(MATCH).toString());
+        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=2 waitMax=2", t.total(MATCH).toString());
+        assertTrue(in.toHeader().contains(";x=0.1;"), in.toHeader());
+        assertTrue(t.toHeader().contains(";x=0.1;"), t.toHeader());
+        assertEquals(List.of(
+                "rerank: 7.0E-9s; 1 task cut off at the limit of 1 lane",
+                "req: 7.0E-9s; 1 task cut off at the limit of 1 lane"), out);
+        t.release();
     }
 
     // ---- the limit itself ----------------------------------------------------------------------------

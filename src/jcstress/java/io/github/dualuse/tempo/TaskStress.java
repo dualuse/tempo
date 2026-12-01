@@ -16,7 +16,8 @@ import static org.openjdk.jcstress.annotations.Expect.FORBIDDEN;
 
 /**
  * jcstress tests of the task state: begin against cancel, release and the cancel of the task's future, for
- * drawn and cut-off tasks, and the interrupt of {@code Future.cancel(true)}.
+ * drawn and cut-off tasks, tasks past the lane limit (lenient and strict), and the interrupt of {@code
+ * Future.cancel(true)}.
  */
 public final class TaskStress {
 
@@ -213,6 +214,85 @@ public final class TaskStress {
         public void arbiter(III_Result r) {
             r.r2 = ran;
             r.r3 = counted(ctx);
+        }
+    }
+
+    /**
+     * The race of {@link Cancel} on threads past the lane limit, which get no lane: the task is cut off
+     * wherever it is begun or cancelled, its wait counted, and its body's run timed into the totals.
+     * Result: the cancel won (1), the body ran (1), and the totals (see {@link #counted}) plus 8 unless the
+     * task is counted as cut off once.
+     */
+    @JCStressTest
+    @Outcome(id = "1, 0, 2", expect = ACCEPTABLE, desc = "Cancelled before it began: its wait counted, no run")
+    @Outcome(id = "0, 1, 3", expect = ACCEPTABLE, desc = "Begun first: its wait and its body's run counted")
+    @Outcome(expect = FORBIDDEN, desc = "Both or neither won, the totals disagree with the body, not cut off once, or misuse")
+    @State
+    public static class PastTheLanesCancel {
+        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().clock(new AtomicLong()::incrementAndGet)
+                .cpu(false).lanes(1));
+        volatile int ran;
+        final Tempo.RunnableTask task = new Tempo.RunnableTask(root(ctx), N, () -> ran = 1);
+
+        @Actor
+        public void worker() {
+            task.run();
+        }
+
+        @Actor
+        public void submitter(III_Result r) {
+            r.r1 = task.cancel() ? 1 : 0;
+        }
+
+        @Arbiter
+        public void arbiter(III_Result r) {
+            r.r2 = ran;
+            r.r3 = counted(ctx) + (ctx.cutOff() == 1 ? 0 : 8);
+        }
+    }
+
+    /**
+     * In strict mode the run and the future's cancel race on threads past the lane limit: the begin throws
+     * and completes the future with its throwable first, or the cancel wins and throws, the future
+     * cancelled; either way the future is done and the body never runs. Result: the run threw (1); the
+     * cancel's result (0, 1) or 2 if it threw; the future: 1 completed exceptionally, 2 cancelled, 3
+     * normally, 0 not done, plus 4 if the body ran.
+     */
+    @JCStressTest
+    @Outcome(id = "1, 0, 1", expect = ACCEPTABLE, desc = "Begun first: thrown, the future completed with it")
+    @Outcome(id = "1, 1, 2", expect = ACCEPTABLE_INTERESTING, desc = "Cancelled between the begin and its throw")
+    @Outcome(id = "0, 2, 2", expect = ACCEPTABLE, desc = "Cancelled before it began: the cancel threw")
+    @Outcome(expect = FORBIDDEN, desc = "A future left pending, a body run, or a limit not enforced")
+    @State
+    public static class StrictPastTheLanes {
+        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().clock(new AtomicLong()::incrementAndGet)
+                .cpu(false).lanes(1).strict(true));
+        volatile int ran;
+        final Tempo.RunnableTask task = new Tempo.RunnableTask(root(ctx), N, () -> ran = 1);
+
+        @Actor
+        public void worker(III_Result r) {
+            try {
+                task.run();
+            } catch (AssertionError e) {
+                r.r1 = 1;
+            }
+        }
+
+        @Actor
+        public void canceller(III_Result r) {
+            try {
+                r.r2 = task.cancel(false) ? 1 : 0;
+            } catch (AssertionError e) {
+                r.r2 = 2;
+            }
+        }
+
+        @Arbiter
+        public void arbiter(III_Result r) {
+            int f = task.future();
+            r.r3 = (f == Tempo.TaskFuture.EXCEPTIONAL ? 1 : f >= Tempo.TaskFuture.CANCELLED ? 2 : f == Tempo.TaskFuture.NORMAL ? 3 : 0)
+                    + (ran == 1 ? 4 : 0);
         }
     }
 

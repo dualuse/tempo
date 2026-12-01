@@ -2185,8 +2185,9 @@ class TempoTest {
         assertSame(NOOP, Tempo.current());
     }
 
+    /** A task begun on a thread past the lane limit is cut off with its queue wait; one begun with tryBegin, its run not counted. */
     @Test
-    void tasksPastTheLaneCapFoldTheirWaitAndCountAsDropped() throws Exception {
+    void tasksPastTheLaneLimitAreCutOffWithTheirWait() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts().lanes(2).cpu(false));
         Span root = t;
         Task a = Tempo.task(MATCH), b = Tempo.task(MATCH), c = Tempo.task(MATCH);
@@ -2196,9 +2197,10 @@ class TempoTest {
         assertNull(onThread("w2", () -> assertSame(NOOP, b.tryBegin())));
         c.tryBegin().close(); // inline on a lane the trace has
         t.close();
-        assertEquals(1, t.dropped());
+        assertEquals(0, t.dropped());
+        assertEquals(1, t.cutOff());
         assertEquals(0, t.misuses());
-        // the two tasks that ran, and the waits of all three
+        // the two tasks that ran recorded, and the waits of all three
         assertEquals("count=2 sum=0 mean=0 min=0 max=0 waitSum=18 waitMax=7", t.total(MATCH).toString());
         assertEquals(lines(
                 "search 0+7",

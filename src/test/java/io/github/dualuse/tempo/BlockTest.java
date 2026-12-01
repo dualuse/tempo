@@ -1016,7 +1016,8 @@ class BlockTest {
         assertEquals(lines(
                 "search 0+5",
                 "  rerank 0+5"), tree(req));
-        assertEquals(1, req.dropped());
+        assertEquals(1, req.cutOff());
+        assertEquals(0, req.dropped());
         req.release();
     }
 }

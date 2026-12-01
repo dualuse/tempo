@@ -56,7 +56,9 @@ import java.util.zip.Deflater;
  * Trace#total}). It is drawn while the trace is within its limit of rows ({@link Options#limit(int)}, by
  * default 100,000), a safety net against runaway traces; past it, a span, phase or task is cut off with
  * everything under it: not drawn, but still counted in the totals, a task with its queue wait, and
- * counted as cut off ({@link Trace#cutOff()}). In strict mode a record past the limit throws instead.
+ * counted as cut off ({@link Trace#cutOff()}). A task begun or cancelled on a thread past the trace's limit
+ * of lanes ({@link Options#lanes(int)}) is cut off too, but counts in the totals only with its queue wait
+ * and its body's run, not with what opens in it. In strict mode a record past either limit throws instead.
  *
  * <p><b>Handles.</b> A {@link Span} is a handle that only its lane's owner thread may use. A recorded
  * span has a handle of its own for the whole trace, so {@code set}, {@code fail} and {@code cancel} after
@@ -464,13 +466,22 @@ public final class Tempo {
 
         /**
          * Lanes of one trace, the root's included; default 256, at least 1. A lane is one thread's record of
-         * the trace, so a pool of platform threads stays far below the cap; with a thread per task (virtual
-         * threads) the tasks begun past it are not recorded but counted as dropped, their queue waits in
-         * {@link Trace#total(Name)}.
+         * the trace, so a pool of platform threads stays far below the limit; with a thread per task (virtual
+         * threads) a task begun or cancelled on a thread past it is cut off, like a record past the {@link
+         * #limit(int) limit}: not drawn, but counted as cut off ({@link Trace#cutOff()}, {@code x=}) and in the
+         * totals of its name with its queue wait and, if it has a body, the body's run. The body runs outside
+         * any trace, so what opens in it is neither drawn nor counted, also on a thread inside another trace;
+         * the run of a task begun with {@link Task#tryBegin()} is not counted, and what the worker opens before
+         * it closes the task's span stays in whatever trace the thread is in. With {@link #strict} the begin or
+         * cancel throws instead, after completing a task's future: with the throwable at a begin, as cancelled
+         * at a cancel.
          */
         public Options lanes(int max) { return new Options(limit, headerBytes, Math.max(1, max), cpu, strict, clock, cpuClock, wallClock, set); }
 
-        /** Throws {@link AssertionError} at the offending call on misuse, and at a record past the {@link #limit(int) limit}. */
+        /**
+         * Throws {@link AssertionError} at the offending call on misuse, and at a record past the {@link
+         * #limit(int) limit} or the {@link #lanes(int) lane limit}.
+         */
         public Options strict(boolean on) { return new Options(limit, headerBytes, lanes, cpu, on, clock, cpuClock, wallClock, set); }
     }
 
@@ -493,7 +504,6 @@ public final class Tempo {
     static final class Context {
         private static final AtomicLong IDS = new AtomicLong();
         private static final VarHandle LANES = Handles.field(Context.class, "lanes", Lane.class),
-                DROPPED = Handles.field(Context.class, "dropped", int.class),
                 CREDITS = Handles.field(Context.class, "credits", int.class);
 
         static final Context NONE = new Context();
@@ -506,7 +516,6 @@ public final class Tempo {
         final Trace root;
         volatile boolean released;
         private volatile Lane lanes;    // CAS-linked registry, newest first
-        private volatile int dropped;   // tasks left unrecorded at the lane cap
         private volatile int credits;   // rows of the limit not handed out to a lane
         private long[] lost;            // guarded by this: (laneId << 32 | row, submit) of handoffs whose task has no record
         private int lostCount;
@@ -550,7 +559,7 @@ public final class Tempo {
             return head != null && head.id + 1 >= maxLanes;
         }
 
-        /** Adds a lane to the registry; null when the trace has its maximum of lanes. */
+        /** Adds a lane to the registry; null past the lane limit. */
         Lane register(Lane lane) {
             Lane head;
             do {
@@ -586,12 +595,16 @@ public final class Tempo {
         }
 
         int dropped() {
-            int n = dropped;
+            int n = 0;
             for (Lane l = lanes; l != null; l = l.next) n += l.dropped;
             return n;
         }
 
-        int cutOff() {
+        /** What was cut off: the records the lanes cut off past the limit, and the tasks cut off past the lane limit. */
+        int cutOff() { return rowCuts() + root.laneCuts(); }
+
+        /** The records the lanes cut off past the limit or under a record cut off. */
+        int rowCuts() {
             int n = 0;
             for (Lane l = lanes; l != null; l = l.next) n += l.cutOff;
             return n;
@@ -725,13 +738,22 @@ public final class Tempo {
         /** Rows of the limit not handed out to a lane. */
         int unspent() { return credits; }
 
-        /** A task begun or cancelled without a record, at the lane cap ({@code count}) or another; its wait counts. */
+        /**
+         * A task begun or cancelled without a record: past the lane limit, cut off and counted so in its scope
+         * and every one enclosing it if {@code count} (not when cut off at its submit, counted there), or at
+         * the depth cap. Its queue wait goes to their lane-less totals, and the row of the limit that its
+         * submit reserved for its run or cancel goes back.
+         */
         void lost(Task h, boolean count) {
-            if (count) DROPPED.getAndAdd(this, 1);
             if (released) return;
-            h.scope.addTotal(h.name.id, true, h.wait);
+            for (Trace s = h.scope; s != null; s = s.up) {
+                Totals t = s.totals();
+                t.add(h.name.id, true, h.wait);
+                if (count) t.cutLane();
+            }
             int row = h.row();
-            if (row < 0) return; // cut off at the submit: nothing drawn to take out
+            if (row < 0) return; // cut off at the submit: nothing drawn to take out, nothing reserved
+            refund(1);
             synchronized (this) {
                 if (lost == null) lost = new long[8];
                 else if (lostCount == lost.length) lost = Arrays.copyOf(lost, 2 * lostCount);
@@ -893,11 +915,13 @@ public final class Tempo {
     static final class Totals {
         static final int COUNT = 0, SUM = 1, MIN = 2, MAX = 3, WAIT_SUM = 4, WAIT_MAX = 5, CELLS = 6;
         private static final VarHandle KEY = MethodHandles.arrayElementVarHandle(int[].class), CELL = Handles.LONGS,
-                NEXT = Handles.field(Totals.class, "next", Totals.class);
+                NEXT = Handles.field(Totals.class, "next", Totals.class),
+                LANE_CUTS = Handles.field(Totals.class, "laneCuts", int.class);
 
         private final int[] keys;   // name id + 1; 0 is a free slot
         private final long[] cells; // CELLS per slot; MIN holds Long.MAX_VALUE - min, so every extreme is a max from 0
         private volatile Totals next;
+        private volatile int laneCuts; // of the first table of a scope: its tasks cut off past the lane limit
 
         Totals(int capacity) {
             keys = new int[capacity];
@@ -911,10 +935,17 @@ public final class Tempo {
             for (int i = 0; i < cells.length; i++) cells[i] = cell(t.cells, i);
             Totals n = t.next;
             next = n == null ? null : new Totals(n);
+            laneCuts = t.laneCuts;
         }
 
         /** A copy that no later add changes. */
         Totals copy() { return new Totals(this); }
+
+        /** Counts a task of the scope cut off past the lane limit. */
+        void cutLane() { LANE_CUTS.getAndAdd(this, 1); }
+
+        /** The tasks of the scope cut off past the lane limit. */
+        int laneCuts() { return laneCuts; }
 
         void add(int id, boolean wait, long nanos) {
             Totals t = this;
@@ -1078,7 +1109,7 @@ public final class Tempo {
             return n;
         }
 
-        /** An idle lane of this thread for the trace: cached, found in the registry, or new; null at the lane cap. */
+        /** An idle lane of this thread for the trace: cached, found in the registry, or new; null past the lane limit. */
         Lane lane(Context ctx) {
             int free = -1;
             for (int i = 0; i < lanes.length; i++) {
@@ -1094,7 +1125,7 @@ public final class Tempo {
             Lane l = ctx.idleLane(Thread.currentThread());
             if (l == null && !ctx.full()) {
                 Lane fresh = new Lane(ctx, this);
-                if ((l = ctx.register(fresh)) == null) fresh.giveBack(); // the cap was reached in between
+                if ((l = ctx.register(fresh)) == null) fresh.giveBack(); // the lane limit was reached in between
             }
             if (l != null) lanes[free >= 0 ? free : victim++ & 3] = l.ref();
             return l;
@@ -1391,7 +1422,7 @@ public final class Tempo {
             return r != null ? r : (ref = new WeakReference<>(this));
         }
 
-        /** A lane that was never registered (at the lane cap): its kit goes back to the slot. */
+        /** A lane that was never registered (past the lane limit): its kit goes back to the slot. */
         void giveBack() { if (slot != null) slot.giveKit(kit); }
 
         boolean retired() { return (state & KIND) == RETIRED; }
@@ -1865,8 +1896,13 @@ public final class Tempo {
         Throwable print(Consumer<String> out, Trace trace) {
             try {
                 String line = trace.tops().runtime(-1);
-                int cut = trace.cutOff();
-                if (cut > 0) line += "; " + grouped(cut) + (cut == 1 ? " span" : " spans") + " cut off at the limit of " + grouped(ctx.limit);
+                boolean live = !ctx.released; // as cutOff(): 0 once released
+                int rows = live ? trace.rowCuts() : 0, tasks = live ? trace.laneCuts() : 0; // each read once: stragglers add
+                if (rows > 0) line += "; " + grouped(rows) + (rows == 1 ? " span" : " spans") + " cut off at the limit of " + grouped(ctx.limit);
+                if (tasks > 0) {
+                    line += "; " + grouped(tasks) + (tasks == 1 ? " task" : " tasks") + " cut off at the limit of "
+                            + grouped(ctx.maxLanes) + (ctx.maxLanes == 1 ? " lane" : " lanes");
+                }
                 out.accept(line);
                 return null;
             } catch (Throwable t) {
@@ -3669,7 +3705,7 @@ public final class Tempo {
         final boolean strict;         // strict here: its own, or any enclosing scope's
         final boolean cpu;            // CPU time of lane roots and of the spans that ask
         final int headerBytes;        // of its own output
-        volatile Totals totals;       // lane-less: Span#add off its lanes, the queue waits of lost tasks, see Lane#occur
+        volatile Totals totals;       // lane-less: Span#add off its lanes, tasks past the lane limit (laneCuts), see Lane#occur
         private volatile int cuts;    // of a nested Trace Block: records cut off in it, see Lane#countCut
         private int before;           // of a nested Trace Block: see opened
 
@@ -3827,7 +3863,9 @@ public final class Tempo {
         /**
          * Count, sum, mean and extremes of every timed occurrence of {@code name} that ended (spans and
          * tasks, drawn or cut off, phases and {@link Span#add}), and the queue waits of its tasks, begun or
-         * cancelled: the same whatever the trace drew. Exact once the contributing threads are done, best
+         * cancelled: the same whatever the trace drew. A task past the {@link Options#lanes(int) lane limit} is
+         * the exception: it counts only with its queue wait and its body's run (none for {@link Task#tryBegin()}),
+         * and nothing that opens in it counts. Exact once the contributing threads are done, best
          * effort while they run. Reads the lanes in place, in time linear in the trace's rows and events; a
          * nested Trace Block's read is as large as the nested Trace Block.
          */
@@ -3919,9 +3957,10 @@ public final class Tempo {
         /**
          * Passes {@code <label>: } and the {@link #toRuntime(int) toRuntime(-1)} text to {@code out} as one
          * line when the trace closes, or at once if it has closed; no prefix for a {@code null} label. If
-         * records were cut off ({@link #cutOff()}), the line ends in {@code ; 1,234 spans cut off at the limit
-         * of 100,000} (spans, phases, nested Trace Blocks and tasks alike), the numbers grouped by commas
-         * whatever the locale. Owner thread only; a throwable from
+         * records were cut off past the limit of rows, the line ends in {@code ; 1,234 spans cut off at the
+         * limit of 100,000} (spans, phases, nested Trace Blocks and tasks alike); if tasks were cut off past the
+         * lane limit, then in {@code ; 3 tasks cut off at the limit of 256 lanes}; the two add up to {@link
+         * #cutOff()}. The numbers are grouped by commas whatever the locale. Owner thread only; a throwable from
          * {@code out} is misuse, thrown in strict mode once the trace has closed.
          */
         public Trace printOnClose(Consumer<String> out, String label) {
@@ -3948,11 +3987,21 @@ public final class Tempo {
 
         /**
          * The records cut off so far, open ones included: spans, phases, nested Trace Blocks and tasks (at
-         * their submit) past the {@link Options#limit(int) limit} or under a record cut off; of a nested Trace
-         * Block, those in it. They are counted in the totals and as dropped ({@code x=}), not drawn. 0 once
-         * released.
+         * their submit) past the {@link Options#limit(int) limit} or under a record cut off, and tasks begun
+         * or cancelled on a thread past the {@link Options#lanes(int) lane limit}; of a nested Trace Block,
+         * those in it. They are counted as dropped ({@code x=}), not drawn, and in the totals, a task past the
+         * lane limit only with its queue wait and its body's run ({@link #total(Name)}). 0 once released.
          */
-        public int cutOff() { return lane == null || ctx.released ? 0 : up != null ? cuts : ctx.cutOff(); }
+        public int cutOff() { return lane == null || ctx.released ? 0 : rowCuts() + laneCuts(); }
+
+        /** What {@link #cutOff()} counts past the limit of rows. */
+        int rowCuts() { return up != null ? cuts : ctx.rowCuts(); }
+
+        /** What {@link #cutOff()} counts past the lane limit: the tasks of this scope, nested Trace Blocks in it included. Any thread. */
+        int laneCuts() {
+            Totals t = totals;
+            return t == null ? 0 : t.laneCuts();
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -4612,7 +4661,9 @@ public final class Tempo {
      * A task runs at most once and is never reused, so a straggler cannot record into another request.
      * Like a span, it is counted in the totals of its name, with its queue wait, and drawn within the
      * limit, which it takes two rows of: a record at its submit, with its run on the thread that ran it;
-     * past the limit, or under a record cut off, it is cut off with all that opens in it, wherever it runs.
+     * past the limit, or under a record cut off, it is cut off with all that opens in it, wherever it runs;
+     * begun or cancelled on a thread past the {@link Options#lanes(int) lane limit} too, where only its queue
+     * wait and a body's run are counted.
      *
      * <p>Begin and {@link #cancel()} race for the task, and exactly one of them wins, inside a trace or
      * not: {@code cancel()} returns {@code true} when the body will not run. So an early exit stops what
@@ -4628,8 +4679,9 @@ public final class Tempo {
      */
     public static class Task extends Timing {
         // state: row << ROW | flag bits | NEW, BEGUN or ENDED (cancelled or rejected), with the state of the
-        // Future of a TaskFuture in FUTURE. row: the task's record at the submit in lane; -1 cut off.
-        static final int NEW = 0, BEGUN = 1, ENDED = 2, STATES = 3,
+        // Future of a TaskFuture in FUTURE. row: the task's record at the submit in lane; -1 cut off. LOST:
+        // begun on a thread past the lane limit, without a record, so the caller of a body times its run.
+        static final int NEW = 0, BEGUN = 1, ENDED = 2, STATES = 3, LOST = 1 << 2,
                 FUTURE = 3, FUTURE_MASK = 7 << FUTURE, WAITERS = 1 << 6, QUIET = 1 << 7, ROW = 8;
         private static final VarHandle STATE = Handles.field(Task.class, "state", int.class);
 
@@ -4747,9 +4799,62 @@ public final class Tempo {
             long now = ctx.now(); // before the lane lookup: a thread's first task sets its lane up, which is run time
             wait = Math.max(0, now - submit);
             Lane l = laneHere(ctx);
-            Span s = l == null ? null : l.task(this, run, now);
-            if (s == null) ctx.lost(this, l == null && row() >= 0); // a task cut off was counted at its submit
-            return s == null ? NOOP : s;
+            if (l == null) return pastLanes(ctx, run);
+            Span s = l.task(this, run, now);
+            if (s != null) return s;
+            ctx.lost(this, false); // the depth cap: dropped there
+            return NOOP;
+        }
+
+        /**
+         * Begun or cancelled on a thread past the lane limit, which gets no lane: cut off, counted so unless cut
+         * off at its submit (counted there), its queue wait in the totals, and its run once a body it begins
+         * ends ({@link #lostAt}). A strict scope throws instead, after completing the future of a begun task
+         * with the throwable ({@link #end} cancels a cancelled one's); the row reserved for its run goes back.
+         */
+        private Span pastLanes(Context ctx, boolean run) {
+            if (scope.strict) {
+                ctx.misuses.incrementAndGet();
+                if (row() >= 0) ctx.refund(1);
+                String lanes = ctx.maxLanes + (ctx.maxLanes == 1 ? " lane" : " lanes");
+                AssertionError e = new AssertionError("Tempo misuse: a task past the limit of " + lanes);
+                if (run) refused(e); // a cancel completes the future as cancelled (end)
+                throw e;
+            }
+            if (run) STATE.getAndBitwiseOr(this, LOST);
+            ctx.lost(this, row() >= 0);
+            return NOOP;
+        }
+
+        /** A strict scope refused the begin past the lane limit with {@code e}, which is thrown next. */
+        void refused(Throwable e) {}
+
+        /** As a body starts: the clock if the task was begun past the lane limit, whose run its caller times; else {@link Long#MIN_VALUE}. */
+        final long lostAt() { return (state & LOST) == 0 ? Long.MIN_VALUE : lane.ctx.now(); }
+
+        /**
+         * As a body begun past the lane limit starts at {@code at} ({@link #lostAt}): leaves the thread's current
+         * lane, of another trace or none, which {@link #lostRan} restores, so the body runs outside any trace and
+         * nothing it opens is drawn or counted. That lane, or null.
+         */
+        static Lane outside(long at) {
+            if (at == Long.MIN_VALUE) return null;
+            ThreadSlot slot = SLOT.get();
+            Lane outer = slot.current;
+            slot.current = null;
+            return outer;
+        }
+
+        /**
+         * As the body started at {@code at} ({@link #lostAt}) ends: a run past the lane limit goes to the totals
+         * of the task's name, and the thread is back in {@code outer}, the lane it left ({@link #outside}).
+         */
+        final void lostRan(long at, Lane outer) {
+            if (at == Long.MIN_VALUE) return;
+            Context ctx = lane.ctx;
+            long ran = Math.max(0, ctx.now() - at);
+            SLOT.get().current = outer;
+            if (!ctx.released) scope.addTotal(name.id, false, ran);
         }
 
         /** The calling thread's lane for the task: its current one in this trace, else an idle one, not the root's. */
@@ -4862,6 +4967,8 @@ public final class Tempo {
             Span s = begin();
             if (s == null) return;
             runner = Thread.currentThread();
+            long lost = lostAt();
+            Lane outer = outside(lost);
             Object o = null;
             int f = NORMAL;
             try {
@@ -4872,15 +4979,19 @@ public final class Tempo {
                 o = t;
                 f = EXCEPTIONAL;
             }
-            finish(s, f, o);
+            finish(s, lost, outer, f, o);
             if (f == EXCEPTIONAL && (state & QUIET) == 0) throw Task.<RuntimeException>sneaky((Throwable) o);
         }
 
-        /** Ends span {@code s} of the body, then completes the future with outcome {@code o}. */
-        final void finish(Span s, int f, Object o) {
+        /**
+         * Ends span {@code s} of the body, or times its run past the lane limit from {@code lost} and returns to
+         * lane {@code outer} ({@link #lostRan}), then completes the future with {@code o}.
+         */
+        final void finish(Span s, long lost, Lane outer, int f, Object o) {
             try {
                 if (future() >= CANCELLED) s.cancel(); // the future was cancelled while the body ran
                 s.close();
+                lostRan(lost, outer);
             } finally {
                 complete(f, o);
                 runner = null;
@@ -4925,6 +5036,9 @@ public final class Tempo {
         }
 
         @Override void ended() { if (future(PENDING, CANCELLED)) wake(); }
+
+        /** The future completes with {@code e}, so no {@link #get()} waits for a body that never runs. */
+        @Override void refused(Throwable e) { complete(EXCEPTIONAL, e); }
 
         /** Cancels the task if it has not begun; otherwise, as a {@code FutureTask}, the future while the body runs. */
         @Override
@@ -5046,15 +5160,17 @@ public final class Tempo {
                 return body();
             }
             runner = Thread.currentThread();
+            long lost = lostAt();
+            Lane outer = outside(lost);
             V v;
             try {
                 v = body();
             } catch (Throwable t) {
                 s.fail();
-                finish(s, EXCEPTIONAL, t);
+                finish(s, lost, outer, EXCEPTIONAL, t);
                 throw t;
             }
-            finish(s, NORMAL, v);
+            finish(s, lost, outer, NORMAL, v);
             return v;
         }
     }
@@ -5083,6 +5199,8 @@ public final class Tempo {
                 if (!begunBefore()) throw cancelled();
                 return body == null ? null : body.get();
             }
+            long lost = lostAt();
+            Lane outer = outside(lost);
             try {
                 return body == null ? null : body.get();
             } catch (Throwable t) {
@@ -5090,6 +5208,7 @@ public final class Tempo {
                 throw t;
             } finally {
                 s.close();
+                lostRan(lost, outer);
             }
         }
     }
