@@ -154,21 +154,21 @@ class HeaderTest {
         Kept tKept = Kept.of(t);
         Span root = t;
         clock.add(1000);
-        Task now = Tempo.task(LOAD);
+        Task now = Here.task(LOAD);
         clock.add(999);
-        Span a = now.tryBegin();
+        Span a = now.begin();
         clock.add(2000);
         a.close();
-        Task slow = Tempo.task(MATCH);
+        Task slow = Here.task(MATCH);
         clock.add(3000);
-        Span b = slow.tryBegin();
+        Span b = slow.begin();
         clock.add(1000);
         b.close();
-        Task later = Tempo.task(DECODE);
+        Task later = Here.task(DECODE);
         clock.add(1000);
         root.span(SCORE).close();
         clock.add(1000);
-        Span c = later.tryBegin();
+        Span c = later.begin();
         clock.add(1000);
         c.close();
         t.close();
@@ -181,8 +181,8 @@ class HeaderTest {
         Trace t = Tempo.trace(SEARCH, opts().cpu(false));
         Kept tKept = Kept.of(t);
         clock.add(1000);
-        Tempo.task(LOAD).reject();
-        Task h = Tempo.task(MATCH);
+        Here.task(LOAD).reject();
+        Task h = Here.task(MATCH);
         clock.add(500);
         h.cancel();
         clock.add(1000);
@@ -196,7 +196,7 @@ class HeaderTest {
         Trace t = Tempo.trace(SEARCH, opts().cpu(false));
         Kept tKept = Kept.of(t);
         clock.add(1000);
-        Task h = Tempo.task(LOAD);
+        Task h = Here.task(LOAD);
         clock.add(4000);
         assertNull(TempoTest.onThread("canceller", h::cancel));
         clock.add(1000);
@@ -216,15 +216,15 @@ class HeaderTest {
         Kept tKept = Kept.of(t);
         Span s = t;
         for (int d = 1; d < 34; d++) s = s.span(LOAD);
-        Task h = Tempo.task(MATCH); // depth 34
+        Task h = Here.task(MATCH); // depth 34
         Task[] next = new Task[1];
         assertNull(TempoTest.onThread("worker", () -> {
-            try (Span m = h.tryBegin(); Span x = m.span(DECODE)) { // depths 34 and 35
-                next[0] = Tempo.task(MATCH);                        // depth 36: left out
+            try (Span m = h.begin(); Span x = m.span(DECODE)) { // depths 34 and 35
+                next[0] = Here.task(MATCH);                        // depth 36: left out
                 x.span(SCORE).close();                             // depth 36: left out
             }
         }));
-        assertNull(TempoTest.onThread("worker-2", () -> next[0].tryBegin().span(LOAD).close())); // 36 and 37
+        assertNull(TempoTest.onThread("worker-2", () -> next[0].begin().span(LOAD).close())); // 36 and 37
         t.close();
         Map<String, Object> got = WireDecoder.decode(tKept.toHeader());
         assertEquals(3L, got.get("dropped"));
@@ -252,7 +252,7 @@ class HeaderTest {
                 s.run(0, 1150 + 100 * i + (i == 7 ? 20 : 0), l::close);
             }
             s.run(0, 6000, d::close);
-            Task h = s.on(0, 6000, () -> Tempo.task(MATCH));
+            Task h = s.on(0, 6000, () -> Here.task(MATCH));
             Span m = s.on(1, 6500, h::begin);
             Span x = s.on(1, 6600, () -> m.span(SCORE).fail());
             Span y = s.on(1, 6700, () -> x.span(RATIO));
@@ -277,10 +277,10 @@ class HeaderTest {
         Kept tKept = Kept.of(t);
         for (int i = 0; i < 3; i++) {
             clock.add(1000);
-            try (Span b = Tempo.task(LOAD).tryBegin()) { // cut off, run inline
+            try (Span b = Here.task(LOAD).begin()) { // cut off, run inline
                 for (int j = 0; j < 2; j++) {
                     clock.add(1000);
-                    Tempo.task(MATCH).tryBegin().close(); // cut off under the load
+                    Here.task(MATCH).begin().close(); // cut off under the load
                 }
             }
         }
@@ -297,9 +297,9 @@ class HeaderTest {
     void anOpenCutOffTaskCountsAsDropped() {
         Trace t = Tempo.trace(SEARCH, opts().limit(0).cpu(false));
         Kept tKept = Kept.of(t);
-        Task h = Tempo.task(LOAD);
+        Task h = Here.task(LOAD);
         clock.add(1000);
-        Span x = h.tryBegin(); // caller-runs, past the limit
+        Span x = h.begin(); // caller-runs, past the limit
         clock.add(1000);
         String main = name(Thread.currentThread().getName());
         assertEquals("v1;w=mwevdy2z;x=0.1;l=0;T=" + main + ";N=search;S=00.0.2^o;e=1", t.toHeader()); // rendered while recording
@@ -428,7 +428,7 @@ class HeaderTest {
                     } else {
                         Span b = s.at(k, () -> {
                             boolean caller = callerRuns(h);
-                            Span x = h.tryBegin();
+                            Span x = h.begin();
                             if (caller && x != NOOP) inline.add((long) h.lane.id << 32 | h.row());
                             return x;
                         });
@@ -444,7 +444,7 @@ class HeaderTest {
                 Span opened = s.at(k, () -> {
                     switch (op) {
                         case 0: return h.span(n);
-                        case 1: return h.span(n).cpu();
+                        case 1: return h.span(n).waiting();
                         case 2: return h.span(n);
                         case 3:
                             if (k == 0 && i == 0) return null;
@@ -458,9 +458,9 @@ class HeaderTest {
                         case 5:
                             int f = rnd.nextInt(4);
                             if (f == 0) h.fail();
-                            else if (f == 1) h.cancel();
+                            else if (f == 1) h.flag(Tempo.CANCELLED);
                             else if (f == 2) h.waiting();
-                            else h.cpu();
+                            else h.fail().waiting();
                             return null;
                         case 6: // a phase, which opens nothing, so the stack stays
                             if (!phases) return null;
@@ -474,11 +474,11 @@ class HeaderTest {
                             switch (rnd.nextInt(3)) {
                                 case 0: h.done(); break;
                                 case 1: h.done(n); break; // names the time since the last boundary, or a mismatch
-                                default: return h.span(); // unnamed
+                                default: return h.span(""); // unnamed
                             }
                             return null;
                         default:
-                            Task x = Tempo.task(task);
+                            Task x = Here.task(task);
                             if (rnd.nextBoolean()) x.set(key, rnd.nextInt(100));
                             pending.add(x);
                             return null;

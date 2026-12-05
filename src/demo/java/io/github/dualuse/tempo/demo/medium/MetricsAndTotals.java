@@ -109,13 +109,13 @@ public final class MetricsAndTotals {
         int tries = 0;
         Tempo.Trace t = Tempo.trace(POST, Tempo.Options.DEFAULTS.strict(true));
         try (t) {
-            Tempo.run(PARSE, () -> Demo.cpu(200));
+            t.span(PARSE, () -> Demo.cpu(200));
 
             // Dedupe restarts with a wider window until it can decide: each try is a row with its window
             // within the limit, and timed into t.total(DEDUPE) either way.
             for (int window = 8; ; window *= 2) {
                 tries++;
-                try (Tempo.Span d = Tempo.span(DEDUPE)) {
+                try (Tempo.Span d = t.span(DEDUPE)) {
                     d.set(WINDOW, window);
                     if (decided(record, window)) break;
                 }
@@ -123,7 +123,7 @@ public final class MetricsAndTotals {
 
             // Shard tasks, like spans, are counted whatever the trace draws: t.total(SHARD) has their run
             // time and their queue wait.
-            try (Tempo.Span index = Tempo.span(INDEX).waiting()) {
+            try (Tempo.Span index = t.span(INDEX).waiting()) {
                 List<Future<?>> tasks = new ArrayList<>();
                 for (int shard = 0; shard < SHARDS; shard++) {
                     String key = record + "/" + shard;
@@ -137,11 +137,11 @@ public final class MetricsAndTotals {
                 for (Future<?> task : tasks) task.get();
             }
 
-            try (Tempo.Span p = Tempo.span(PERSIST)) {      // the record
+            try (Tempo.Span p = t.span(PERSIST)) {      // the record
                 p.set(BYTES, 400 + 100 * record);
                 Demo.io(1);
             }
-            try (Tempo.Span p = Tempo.span(PERSIST)) {      // its index entry
+            try (Tempo.Span p = t.span(PERSIST)) {      // its index entry
                 p.set(BYTES, 64);
                 Demo.io(1);
             }

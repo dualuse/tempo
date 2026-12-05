@@ -21,8 +21,8 @@ import static io.github.dualuse.tempo.TempoTest.onOtherThread;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * The renderers of the root's phases: {@code Runtime} text, generic {@code Server-Timing}, {@code
- * forEachTop}, {@code printOnClose}.
+ * The renderers of the root's phases: {@code Runtime} text, generic {@code Server-Timing}, the phases a
+ * test reads ({@link Here#forEachTop}), and a {@link Tempo.Printer}'s line.
  */
 class RenderTest {
 
@@ -139,7 +139,7 @@ class RenderTest {
         try (Span d = s.span(SCORE)) {
             clock.add(100);
         }
-        Tempo.task(LOAD).tryBegin().close();                // inline task
+        Here.task(LOAD).begin().close();                // inline task
         clock.add(250_000_000 - 100);
         s.phase(MATCH);
         clock.add(1_500_000_000);
@@ -188,69 +188,35 @@ class RenderTest {
         assertEquals("0.000s", t.toRuntime(3));
         assertEquals("0.0s", t.toRuntime(-1));
         assertEquals("total;dur=0.000", t.toServerTiming());
-        t.forEachTop((name, start, dur) -> fail("closed"));
-        assertEquals(4, t.misuses());
+        assertEquals(3, t.misuses());
         assertEquals("1.751s = 0.001s (Decode Input) + 0.250s (Rerank & Filter=Top(10)) + 1.500s (match)", before.toRuntime(3));
         assertEquals("decode-input;dur=1.235, rerank-filter-top-10-;dur=250.000, match;dur=1500.000, total;dur=1751.235",
                 before.toServerTiming());
         List<String> got = new ArrayList<>();
-        before.forEachTop((name, start, dur) -> got.add(name + "|" + start + "+" + dur));
+        Here.forEachTop(before, (name, start, dur) -> got.add(name + "|" + start + "+" + dur));
         assertEquals(3, got.size());
         assertEquals("0.000s", t.snapshot().toRuntime(3));
     }
 
     @Test
-    void printOnCloseWritesOneLine() {
+    void aPrinterWritesOneLineAsTheTraceCloses() {
         List<String> out = new ArrayList<>();
-        Trace t = Tempo.trace(SEARCH, opts()).printOnClose(out::add, "Batch #1: x=(a&b)");
-        Kept tKept = Kept.of(t);
+        Options printed = opts().onClose(Tempo.Printer.DEFAULT.to(out::add));
+        Trace t = Tempo.trace(SEARCH, printed);
         t.phase(DECODE);
         clock.add(500_000_000);
         t.phase(RERANK);
         clock.add(1_000_000_000);
         assertEquals(List.of(), out);
-        t.close();                                   // the root's close prints, not just Trace.close
+        t.close();                                   // the root's close prints, once
         t.close();
-        assertEquals(List.of("Batch #1: x=(a&b): 1.5s = 0.5s (Decode Input) + 1.0s (Rerank & Filter=Top(10))"), out);
+        assertEquals(List.of("search: 1.5s = 0.5s (Decode Input) + 1.0s (Rerank & Filter=Top(10))"), out);
 
         out.clear();
-        try (Trace u = Tempo.trace(SEARCH, opts()).printOnClose(out::add, "Job")) {
+        try (Trace u = Tempo.trace(SEARCH, printed)) {
             clock.add(250_000_000);
         }
-        assertEquals(List.of("Job: 0.25s"), out);
-
-        out.clear();
-        try (Trace u = Tempo.trace(SEARCH, opts()).printOnClose(out::add, null)) {
-            clock.add(1);
-        }
-        assertEquals(List.of("1.0E-9s"), out);
-
-        out.clear();
-        Trace closed = Tempo.trace(SEARCH, opts());
-        Kept closedKept = Kept.of(closed);
-        clock.add(2_000_000_000);
-        closed.close();
-        closed.printOnClose(out::add, "Late");              // closed: its handle is stale, misuse
-        assertEquals(List.of(), out);
-        assertEquals(1, closedKept.misuses());
-    }
-
-    @Test
-    void printOnCloseMisuse() throws Exception {
-        Trace t = Tempo.trace(SEARCH, opts());
-        Kept tKept = Kept.of(t);
-        t.printOnClose(null, "x");
-        assertNull(onOtherThread(() -> t.printOnClose(line -> fail("foreign"), "x")));
-        t.printOnClose(line -> { throw new IllegalStateException("printer"); }, "x");
-        t.close();                                          // the printer's throw is counted, not thrown
-        assertEquals(3, tKept.misuses());
-
-        Trace s = Tempo.trace(SEARCH, opts().strict(true));
-        s.printOnClose(line -> { throw new IllegalStateException("printer"); }, "x");
-        AssertionError e = assertThrows(AssertionError.class, s::close);
-        assertEquals("printer", e.getCause().getMessage());
-        assertSame(NOOP, Tempo.current());                  // the root closed before the rethrow
-        assertThrows(AssertionError.class, () -> s.printOnClose(null, "x"));
+        assertEquals(List.of("search: 0.25s"), out);
     }
 
     @Test

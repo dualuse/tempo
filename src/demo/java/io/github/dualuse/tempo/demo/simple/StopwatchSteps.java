@@ -17,9 +17,9 @@ import java.util.Locale;
  * phases are the parts of the {@code Runtime} and {@code Server-Timing} headers, under their names.
  * Spans opened during a step stay children of the job. A checksum library that times itself
  * hands over its {@code System.nanoTime()} readings, and {@code add} puts what they measured into the
- * job's totals. The archive
- * step is an unnamed span ({@code Tempo.span()}), labelled only by its phases. a {@code Tempo.Printer} in {@code Options.onClose}
- * writes the old log line, {@code forEachTop} reads the steps back.
+ * job's totals. The archive step is an unnamed span ({@code t.span("")}), labelled only by its phases. A
+ * {@code Tempo.Printer} in {@code Options.onClose} writes the old log line, and {@code forEachSpan} reads
+ * the steps back.
  *
  * <pre>
  * ./gradlew -q demo -Pdemo=StopwatchSteps                    the log line, a table of the steps, the headers
@@ -63,7 +63,7 @@ public final class StopwatchSteps {
             // steps, and the parts of the headers.
             t.phase(FETCH);
             download();                                   // a child of the job, during the fetch phase
-            Tempo.run(UNPACK, () -> Demo.cpu(2_000));
+            t.span(UNPACK, () -> Demo.cpu(2_000));
             t.done(FETCH);
 
             t.phase(PARSE);
@@ -76,7 +76,7 @@ public final class StopwatchSteps {
 
             // The checksum library times itself and reports System.nanoTime() readings. Its span is timed as
             // any other; what the library measured goes into the job's totals with add, drawn nowhere.
-            try (Tempo.Span c = Tempo.span(CHECKSUM)) {
+            try (Tempo.Span c = t.span(CHECKSUM)) {
                 checksum.verify();
                 c.add(READ, checksum.read - checksum.started).add(HASH, checksum.hashed - checksum.read);
             }
@@ -84,7 +84,7 @@ public final class StopwatchSteps {
             t.phase(STORE);
             long stored = 0;
             for (int batch = 0; batch < 3; batch++) {
-                try (Tempo.Span w = Tempo.span(WRITE)) {   // children of the job, during the store phase
+                try (Tempo.Span w = t.span(WRITE)) {       // children of the job, during the store phase
                     Demo.io(4);
                     w.set(ROWS, 400);
                     stored += 400;
@@ -94,7 +94,7 @@ public final class StopwatchSteps {
             t.done();
 
             // A span without a name: its phases are its label in the viewers ("compress · copy").
-            try (Tempo.Span archive = Tempo.span()) {
+            try (Tempo.Span archive = t.span("")) {
                 archive.phase(COMPRESS);
                 Demo.cpu(1_500);
                 archive.phase(COPY);
@@ -106,16 +106,17 @@ public final class StopwatchSteps {
     /** Reads the finished job back as its trace closes: the steps, the headers, and what the checks claim. */
     static void report(Tempo.Trace t, List<String> log, Checksum checksum) {
 
-        // forEachTop walks the steps: the same numbers the Runtime header prints.
+        // The steps are the phases of the job's span, the root: the same numbers the Runtime header prints.
         List<String> steps = new ArrayList<>();
         long[] lastStart = {-1};
         boolean[] ordered = {true};
         Demo.say(String.format(Locale.ROOT, "%-8s %9s %9s", "step", "start ms", "ms"));
-        t.forEachTop((name, startNanos, durationNanos) -> {
-            Demo.say(String.format(Locale.ROOT, "%-8s %9.3f %9.3f", name, startNanos / 1e6, durationNanos / 1e6));
-            steps.add(name.toString());
-            ordered[0] &= startNanos > lastStart[0];
-            lastStart[0] = startNanos;
+        t.forEachSpan(v -> {
+            if (!v.phase() || v.parent() != 0) return;
+            Demo.say(String.format(Locale.ROOT, "%-8s %9.3f %9.3f", v.name(), v.startNanos() / 1e6, v.durationNanos() / 1e6));
+            steps.add(v.name().toString());
+            ordered[0] &= v.startNanos() > lastStart[0];
+            lastStart[0] = v.startNanos();
         });
         Demo.say(String.format(Locale.ROOT, "checksum, as the library measured it (t.total): read %.3f ms, hash %.3f ms",
                 t.total(READ).sum() / 1e6, t.total(HASH).sum() / 1e6));
@@ -124,8 +125,8 @@ public final class StopwatchSteps {
 
         String runtime = t.toRuntime(3), serverTiming = t.toServerTiming();
         Demo.check(steps.equals(List.of("fetch", "parse", "validate", "store")),
-                "forEachTop visits the steps fetch, parse, validate, store: " + steps);
-        Demo.check(ordered[0], "forEachTop visits the steps in start order");
+                "the job's phases are the steps fetch, parse, validate, store: " + steps);
+        Demo.check(ordered[0], "forEachSpan visits the steps in start order");
         Demo.check(runtime.contains("s (fetch)") && runtime.contains("s (parse)") && runtime.contains("s (validate)")
                         && runtime.contains("s (store)"),
                 "Runtime prints each step under its name: " + runtime);
@@ -162,9 +163,9 @@ public final class StopwatchSteps {
                 "phases count towards the totals of their names");
     }
 
-    /** Download the file; it opens its span under whatever span its caller has open. */
+    /** Download the file: it opens a trace of its own, a nested Trace Block under whatever span its caller has open. */
     static void download() {
-        try (Tempo.Span d = Tempo.span(DOWNLOAD)) {
+        try (Tempo.Trace d = Tempo.trace(DOWNLOAD)) {
             Demo.io(15);
             d.set(BYTES, 48_213);
         }

@@ -8,10 +8,10 @@ import io.github.dualuse.tempo.demo.Demo;
  * the query, looks the greeting up (which loads it), renders the body and stores the visit count, each
  * a span under the request.
  *
- * <p>It shows the three ways to open a span (try-with-resources, {@code Tempo.run} and {@code
- * Tempo.call}), all static: a span opens under the innermost open span of its thread, so no method
- * takes a span or a trace as a parameter. It also shows a span nested in another, a number on a span,
- * and the four headers a service sends with the response.
+ * <p>It shows the two ways to open a span on the trace's handle (try-with-resources, and {@code t.span(name,
+ * body)} around a lambda), and a helper deep in the code that receives no handle and opens a trace of its
+ * own: inside the request that is a nested Trace Block of it, under the innermost open span. It also shows
+ * a span nested in another, a number on a span, and the four headers a service sends with the response.
  *
  * <pre>
  * ./gradlew -q demo -Pdemo=FirstTrace               the story and the response
@@ -35,12 +35,15 @@ public final class FirstTrace {
     public static void main(String[] args) throws Exception {
         // The trace's root span opens here, on this thread; strict turns any misuse into an AssertionError.
         // Its onClose consumer runs as it closes, while it is still readable: it checks and responds.
-        Tempo.Trace t = Tempo.trace("GET /hello", Tempo.Options.DEFAULTS.strict(true).onClose(FirstTrace::respond));
-        try (t) {
-            handle("name=Ada");
+        try (Tempo.Trace t = Tempo.trace("GET /hello", Tempo.Options.DEFAULTS.strict(true).onClose(FirstTrace::respond))) {
+            handle(t, "name=Ada");
         }
-        // Closed: its buffers went back to the thread's pools, and its handle reads nothing any more.
-        Demo.check(Tempo.current() == Tempo.NOOP, "outside the trace a span opens nothing: Tempo.current() is NOOP");
+        // Closed: its buffers went back to the thread's pools. The thread is in no trace now, so the next
+        // Tempo.trace starts a request of its own rather than a nested Trace Block of this one.
+        try (Tempo.Trace next = Tempo.trace("GET /next")) {
+            Demo.check(Demo.count(next, v -> true) == 1 && Demo.count(next, HELLO) == 0,
+                    "after the close a trace starts a new request, not a nested Trace Block of the closed one");
+        }
     }
 
     /** Reads the finished trace back, as it closes, and sends the response. */
@@ -66,10 +69,10 @@ public final class FirstTrace {
         Demo.respond(t);
     }
 
-    /** The request handler. It receives no span: each span it opens nests under the innermost open one. */
-    static String handle(String query) {
-        // Tempo.call and Tempo.run wrap a lambda in a span; a throw from the body flags the span failed.
-        String name = Tempo.call("parse", () -> {
+    /** The request handler: it opens its spans on the trace's handle. */
+    static String handle(Tempo.Trace t, String query) {
+        // t.span(name, body) wraps a lambda in a span: a value comes back, a throw flags the span failed.
+        String name = t.span("parse", () -> {
             Demo.cpu(1500);
             return query.substring(query.indexOf('=') + 1);
         });
@@ -77,23 +80,26 @@ public final class FirstTrace {
         // try-with-resources for a block. The handle belongs to this thread and to this span while it is
         // open, so use it inside the block.
         String greeting;
-        try (Tempo.Span lookup = Tempo.span("lookup")) {
+        try (Tempo.Span lookup = t.span("lookup")) {
             Demo.cpu(100);
-            greeting = load();      // load opens its span inside lookup: a child of lookup
+            greeting = load();      // load opens its own trace inside lookup: a child of lookup
             lookup.set("hit", 1);
         }
 
-        String body = Tempo.call("render", () -> {
+        String body = t.span("render", () -> {
             Demo.cpu(300);
             return greeting + ", " + name + "!";
         });
-        Tempo.run("store", () -> Demo.io(2));   // store the visit count
+        t.span("store", () -> { Demo.io(2); });   // a block without a value: store the visit count
         return body;
     }
 
-    /** Any code can open a span; it lands under whatever span its caller has open. */
+    /**
+     * Code that receives no handle opens a trace of its own. Inside a request it is a nested Trace Block of
+     * it, under whatever span its caller has open; called outside one, it would be a trace by itself.
+     */
     static String load() {
-        try (Tempo.Span load = Tempo.span("load")) {
+        try (Tempo.Trace load = Tempo.trace("load")) {
             Demo.io(3);
             String value = "Hello";
             load.set("bytes", value.length());   // a number on the span (see AttributesAndFailures)

@@ -53,15 +53,15 @@ class SetupTimeTest {
         }
     }
 
-    /** {@code start+duration} of every span, and the labelled phases of {@code forEachTop}, of the trace and its snapshot. */
+    /** {@code start+duration} of every span, and the phases of the root, of the trace and its snapshot. */
     static String starts(Trace t) {
         StringBuilder b = new StringBuilder();
         t.forEachSpan(v -> b.append(v.name()).append(' ').append(v.startNanos()).append('+').append(v.durationNanos()).append('\n'));
-        t.forEachTop((name, start, dur) -> b.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
+        Here.forEachTop(t, (name, start, dur) -> b.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
         Tempo.Snapshot s = t.snapshot();
         StringBuilder c = new StringBuilder();
         s.forEachSpan(v -> c.append(v.name()).append(' ').append(v.startNanos()).append('+').append(v.durationNanos()).append('\n'));
-        s.forEachTop((name, start, dur) -> c.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
+        Here.forEachTop(s, (name, start, dur) -> c.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
         assertEquals(b.toString(), c.toString(), "the snapshot reads as the trace");
         return b.toString();
     }
@@ -73,7 +73,7 @@ class SetupTimeTest {
         Tempo.Snapshot s = t.snapshot();
         StringBuilder c = new StringBuilder();
         s.forEachSpan(v -> c.append(v.name()).append(' ').append(v.startNanos()).append('+').append(v.durationNanos()).append('\n'));
-        s.forEachTop((name, start, dur) -> c.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
+        Here.forEachTop(s, (name, start, dur) -> c.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
         assertEquals(b.toString(), c.toString(), "the snapshot reads as the trace");
         return b.toString();
     }
@@ -136,7 +136,7 @@ class SetupTimeTest {
             tKept.forEachSpan(v -> starts.add(v.startNanos()));
             tKept.forEachTop((name, start, dur) -> starts.add(start));
             tKept.snapshot().forEachSpan(v -> starts.add(v.startNanos()));
-            tKept.snapshot().forEachTop((name, start, dur) -> starts.add(start));
+            Here.forEachTop(tKept.snapshot(), (name, start, dur) -> starts.add(start));
             assertEquals(List.of(0L, 0L, 0L, 0L, 0L, 0L), starts, "cpu " + cpu);
         }
     }
@@ -194,15 +194,15 @@ class SetupTimeTest {
         Recording started = new Recording(); // on: the start reads it first, then each lane root
         Trace a = Tempo.trace(SEARCH, new Options().cpuClock(started).cpu(true));
         assertEquals(List.of(me), started.threads);
-        Task h = Tempo.task(MATCH);
-        assertNull(onThread("worker", () -> h.tryBegin().close()));
+        Task h = Here.task(MATCH);
+        assertNull(onThread("worker", () -> h.begin().close()));
         a.close();
         assertEquals(List.of(me, "worker", "worker", me), started.threads);
 
         Recording off = new Recording(); // off, by default or set: never
         Trace c = Tempo.trace(SEARCH, new Options().cpuClock(off));
-        Task g = Tempo.task(MATCH);
-        assertNull(onThread("worker", () -> g.tryBegin().close()));
+        Task g = Here.task(MATCH);
+        assertNull(onThread("worker", () -> g.begin().close()));
         c.close();
         Trace d = Tempo.trace(SEARCH, new Options().cpuClock(off).cpu(false));
         d.close();
@@ -221,10 +221,10 @@ class SetupTimeTest {
             Trace t = Tempo.trace(SEARCH, new Options().clock(clock).cpuClock(costly).cpu(true).limit(limit));
             Kept tKept = Kept.of(t);
             clock.add(10);
-            Task h = Tempo.task(MATCH); // submitted at 17: the root's CPU read came first
+            Task h = Here.task(MATCH); // submitted at 17: the root's CPU read came first
             clock.add(30);
             assertNull(onThread("worker", () -> {
-                Span m = h.tryBegin();              // begins at 47, then reads CPU: 54
+                Span m = h.begin();              // begins at 47, then reads CPU: 54
                 cpu[0] += 3;
                 clock.add(5);
                 m.close();                       // ends at 59, then reads CPU: 66
@@ -264,10 +264,10 @@ class SetupTimeTest {
             Trace t = trace[0] = Tempo.trace(SEARCH, new Options().clock(clock).cpu(false).limit(limit));
             Kept tKept = Kept.of(t);
             base.addAndGet(10);
-            Task h = Tempo.task(MATCH); // submitted at 10
+            Task h = Here.task(MATCH); // submitted at 10
             base.addAndGet(30);
             assertNull(onThread("worker", () -> {
-                Span m = h.tryBegin();              // wins the handoff at 40, then sets the worker's lane up: 1040
+                Span m = h.begin();              // wins the handoff at 40, then sets the worker's lane up: 1040
                 base.addAndGet(5);
                 m.close();                       // 1045
             }));

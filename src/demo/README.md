@@ -35,32 +35,31 @@ how to run it, and what to look for in the output.
 
 All demos write their code the same way:
 
-- **try-with-resources first.** A block of code is timed by `try (Tempo.Span s = Tempo.span("load")) { ... }`.
-  `Tempo.run("store", () -> ...)` and `Tempo.call("render", () -> ...)` are the compact form for a
-  lambda; a throw from the body flags the span failed and is rethrown as it was.
-- **Static calls.** `Tempo.span` opens a span under the innermost open span of the calling thread,
-  so spans assemble themselves. No method takes a span or a
-  trace as a parameter; a helper that opens a span lands under whatever its caller has open.
-- **`Tempo.current()` is the escape hatch.** Code that was handed no span and wants to annotate
-  the one it runs in asks for it explicitly: a helper puts a number on its caller's span, a task's
-  body on the task's span, a handler on the request span a filter opened.
-- **The trace is declared before its `try`**, as in `Tempo.Trace t = Tempo.trace(...); try (t) { ... }`,
-  so that it can be read and rendered after it closed.
+- **`Tempo.trace` with try-with-resources, and spans on its handle.** A block of code is timed by
+  `try (Tempo.Span s = t.span("load")) { ... }`. `t.span("store", () -> { ... })` and
+  `t.span("render", () -> ...)` are the compact form for a lambda, without and with a value; a throw
+  from the body flags the span failed and is rethrown as it was.
+- **Handles are passed, or code opens a trace of its own.** A handler gets the trace's handle (or a
+  span's) and opens its spans on it. Code that is handed no handle, a shared helper or a task's body,
+  opens `Tempo.trace(name)`: inside a request that is a nested Trace Block under the innermost open
+  span of its thread, outside one a trace by itself.
+- **Read in `Options.onClose`.** A trace is rendered and read while it is open, or in its onClose
+  consumer as it closes; its close hands it back to the thread's pools.
 - **Names.** Every method that takes a `Tempo.Name` also takes a `String`, looked up in a global
   table. `FirstTrace` uses strings; the other demos keep `Tempo.name(...)` constants, which a hot
   loop needs because they cost no lookup per span.
 - **Tasks.** Work for another thread goes through `Tempo.executor(pool, name)`, or is a task object
-  made with `Tempo.runnable`, `Tempo.callable` or `Tempo.task` where the demo needs the object
-  itself: to set attributes at the submit, to cancel only what has not begun, or to begin it by hand.
+  made with `Tempo.runnable` or `Tempo.supplier` where the demo needs the object itself: to set
+  attributes at the submit, to cancel only what has not begun, or to queue it for a worker of its own.
 
 ### `@SuppressWarnings("try")`
 
 The demo source set compiles with `-Xlint:all -Werror`, because the demos are read as examples.
-javac's `try` lint warns about `try (Tempo.Span s = Tempo.span("x")) { work(); }` when the block
+javac's `try` lint warns about `try (Tempo.Span s = t.span("x")) { work(); }` when the block
 never names `s`: it assumes a resource exists to be used. Timing a block is exactly that pattern,
 so a demo that has such blocks puts `@SuppressWarnings("try")` on the class or the method, with
 a short comment pointing here. Builds without `-Xlint` need nothing. Where the block uses the
-span anyway (to set a number on it), or `Tempo.run` fits, no annotation is needed.
+span anyway (to set a number on it), or `t.span(name, body)` fits, no annotation is needed.
 
 ## Reading order
 
@@ -72,16 +71,16 @@ totals, headers, nested Trace Blocks), and the complex ones combine them into a 
 
 | Demo | What it teaches | Tempo API it introduces |
 |---|---|---|
-| `FirstTrace` | One request recorded as a trace: spans opened with static calls, a nested span, a number on a span, the four response headers. | `Tempo.trace`, `Options.strict`, `Tempo.span` / `run` / `call`, `Span.set`, `Trace.forEachSpan`, `Options.onClose` |
-| `StopwatchSteps` | A job that used to time itself with a stopwatch: phases named before or after they run, times a library measured itself from `System.nanoTime()` readings added to the totals, an unnamed span labelled by its phases, and the `Runtime` and `Server-Timing` headers from the phases. | `phase`, `done` / `done(name)`, `Span.add`, `Tempo.span()`, `Options.onClose` with a `Tempo.Printer`, `forEachTop`, `toRuntime`, `toServerTiming` |
-| `AttributesAndFailures` | Numbers on spans, failed and cancelled work, shared code that opens its own span or annotates its caller's span, and what happens to a span left open. | long and double attributes, `fail`, `cancel`, `Tempo.current`, `Tempo.NOOP`, healed misuse (`m`) versus `strict` |
+| `FirstTrace` | One request recorded as a trace: spans opened on its handle, a helper that opens a trace of its own (a nested Trace Block), a number on a span, the four response headers. | `Tempo.trace`, `Options.strict`, `t.span` / `t.span(name, body)`, `Span.set`, `Trace.forEachSpan`, `Options.onClose` |
+| `StopwatchSteps` | A job that used to time itself with a stopwatch: phases named before or after they run, times a library measured itself from `System.nanoTime()` readings added to the totals, an unnamed span labelled by its phases, and the `Runtime` and `Server-Timing` headers from the phases. | `phase`, `done` / `done(name)`, `Span.add`, `t.span("")`, `Options.onClose` with a `Tempo.Printer`, `forEachSpan`, `toRuntime`, `toServerTiming` |
+| `AttributesAndFailures` | Numbers on spans, failed and given-up work, shared code that opens a trace of its own or annotates the span it is handed, and what happens to a span left open. | long and double attributes, `fail`, `t.span(name, body)`, nested Trace Blocks, healed misuse (`m`) versus `strict` |
 
 ### Medium: one concept each
 
 | Demo | What it teaches | Tempo API it introduces |
 |---|---|---|
 | `LimitAndCutOff` | The limit as a safety net, the same for every request: a hot loop drawn whole and folded into the header at output, 3,000 bytes or more when the client asks for it, a runaway loop cut off past the limit, and totals that count every span whatever the trace drew. | `Options.limit`, `Options.headerBytes`, `Trace.cutOff`, `Trace.total`, `Total.mean`, `x=` |
-| `WorkerPool` | Work submitted to thread pools: queue wait, CPU time per task, a blocking join, and the ways a task ends without running on the pool (caller-runs, rejected, cancelled through its future by an early exit). | `Tempo.executor`, `Future.cancel`, `waiting`, `Tempo.current` in a task, `Options.cpu` |
+| `WorkerPool` | Work submitted to thread pools: queue wait, CPU time per task, a blocking join, and the ways a task ends without running on the pool (caller-runs, rejected, cancelled through its future by an early exit). | `Tempo.executor`, `Future.cancel`, `waiting`, `Task.set` at the submit, `Options.cpu` |
 | `MetricsAndTotals` | Spans that also feed a service's metrics once the trace is done, totals of spans and of pool tasks, with the tasks' queue wait, and a measurement taken elsewhere. | `Trace.forEachSpan`, `Trace.total` (`count`, `mean`, `waitSum`, `waitMax`), `Span.add`, `Trace.elapsedNanos` |
 | `ResponseHeaders` | Getting a trace out of a service: four headers under one byte limit, a link to a self-hosted viewer, reading a trace in code. | `toHeader(maxBytes)`, `toLink(base)`, `Options.onClose`, `x=folded.dropped` |
 | `NestedTraceBlocks` | A component that starts its own trace, run alone by a nightly job and inside a request: as a nested Trace Block of the request it keeps its own totals and settings (all but the limit, which is the request's), its tasks on a pool included, and logs the same report either way. | `Tempo.trace` inside a trace as a nested Trace Block, its `total`, a shared immutable `Options` constant (`strict`), `Options.onClose` with a `Tempo.Printer` |
@@ -90,9 +89,9 @@ totals, headers, nested Trace Blocks), and the complex ones combine them into a 
 
 | Demo | What it teaches | Combines |
 |---|---|---|
-| `SearchRequest` | One request through a filter and a handler with an `io` pool and a `cpu` pool: a chain of tasks request → `io-N` → `cpu-N`, a handler that reaches the request span with `Tempo.current()` to mark its phases, an early exit that cancels every task not yet begun (`Task.cancel`), a straggler still open at render. | `LimitAndCutOff`, `WorkerPool`, `ResponseHeaders` |
-| `IngestPipeline` | An upload processed by stage workers connected by bounded queues: hand-written workers that take jobs from their own queue and begin the request's tasks with `Task.tryBegin`, backpressure, end of stream, a summary from totals. | `WorkerPool`, `MetricsAndTotals`, `ResponseHeaders` |
-| `BatchUpload` | A batch processed in parallel with nested fan-out (two hops), one corrupt item, a bounded pool that refuses work, and a deadline enforced by the workers and the request thread at once, one cancel winning per item; each item is a `Tempo.callable` task and its own future. | `WorkerPool`, `AttributesAndFailures` |
+| `SearchRequest` | One request through a filter and a handler with an `io` pool and a `cpu` pool: a chain of tasks request → `io-N` → `cpu-N`, a handler handed the trace's handle to mark its phases, an early exit that cancels every task not yet begun (`Task.cancel`), a straggler still open at render. | `LimitAndCutOff`, `WorkerPool`, `ResponseHeaders` |
+| `IngestPipeline` | An upload processed by stage workers connected by bounded queues: hand-written workers that run the request's `RunnableTask`s queued for them, backpressure, end of stream, a summary from totals. | `WorkerPool`, `MetricsAndTotals`, `ResponseHeaders` |
+| `BatchUpload` | A batch processed in parallel with nested fan-out (two hops), one corrupt item, a bounded pool that refuses work, and a deadline enforced by the workers and the request thread at once, one cancel winning per item; each item is a `Tempo.runnable` task and its own future. | `WorkerPool`, `AttributesAndFailures` |
 | `PoolDiagnosis` | One pool or two? The same concurrent load under both layouts, compared by reading the traces in code (totals for the queue waits, a walk for threads and CPU), with `--diff`, `--stats` and `--pools`. | `WorkerPool`, `MetricsAndTotals`, reading a trace (`ResponseHeaders`) |
 
 ## What to look for

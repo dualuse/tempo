@@ -193,13 +193,13 @@ class LimitTest {
         Kept tKept = Kept.of(t);
         Span s = t;
         Task[] hs = new Task[lanes];
-        for (int i = 0; i < lanes; i++) hs[i] = Tempo.task(MATCH);
+        for (int i = 0; i < lanes; i++) hs[i] = Here.task(MATCH);
         assertEquals(limit - 2 * lanes, t.ctx().unspent()); // a task takes two rows at its submit: none left held
         for (int i = 0; i < lanes; i++) {
             int before = limit - 2 * lanes - i;
             Task h = hs[i];
             assertNull(onThread("worker-" + i, () -> {
-                try (Span w = h.tryBegin()) { // its row was taken at the submit
+                try (Span w = h.begin()) { // its row was taken at the submit
                     w.span(LOAD).close();
                     assertEquals(before - 4, t.ctx().unspent()); // the lane holds the rest of its batch while open
                 }
@@ -230,7 +230,7 @@ class LimitTest {
             List<Future<?>> fs = new ArrayList<>();
             for (int i = 0; i < tasks; i++) {
                 Runnable task = Tempo.runnable(MATCH, () -> {
-                    for (int k = 0; k < perTask; k++) Tempo.current().span(LOAD).close();
+                    for (int k = 0; k < perTask; k++) Here.current().span(LOAD).close();
                 });
                 fs.add(pool.submit(() -> {
                     go.await();
@@ -257,9 +257,9 @@ class LimitTest {
         }
     }
 
-    /** A cut-off span measures no CPU time: {@link Span#cpu()} on it reads no clock. */
+    /** A nested Trace Block cut off measures no CPU time: it reads no CPU clock, in a trace that measures CPU. */
     @Test
-    void aCutOffSpanReadsNoCpuClock() {
+    void aNestedTraceBlockCutOffReadsNoCpuClock() {
         TempoTest.Clock cpu = new TempoTest.Clock();
         int[] reads = {0};
         Trace t = Tempo.trace(SEARCH, opts(0).cpuClock(() -> {
@@ -270,7 +270,7 @@ class LimitTest {
         Span s = t;
         int before = reads[0];
         for (long d : new long[] {3, 4}) {
-            Span x = s.span(LOAD).cpu();
+            Trace x = Tempo.trace(LOAD); // measured, if it were not cut off
             cpu.add(d - 1);
             clock.add(d);
             x.close();
@@ -318,15 +318,15 @@ class LimitTest {
         Span a = s.span(MATCH);
         clock.add(3);
         a.close();
-        Span c = s.span(MATCH).cancel(); // cancelled, but not a task: it counts
+        Span c = s.span(MATCH).flag(Tempo.CANCELLED); // cancelled, but not a task: it counts
         clock.add(2);
         c.close();
-        Task h = Tempo.task(MATCH);
+        Task h = Here.task(MATCH);
         clock.add(4);
-        Span b = h.tryBegin();               // inline task: waited 4, ran 5
+        Span b = h.begin();               // inline task: waited 4, ran 5
         clock.add(5);
         b.close();
-        Task g = Tempo.task(MATCH);
+        Task g = Here.task(MATCH);
         clock.add(6);
         g.cancel();                       // a cancelled task: its wait counts, its row does not
         spans(s, MATCH, 1, 7);            // recorded, then cut off
@@ -401,31 +401,31 @@ class LimitTest {
         Task[] load = new Task[3];
         for (int i = 0; i < 3; i++) {
             clock.add(10);
-            load[i] = Tempo.task(LOAD);    // submitted at 10, 20, 30
+            load[i] = Here.task(LOAD);    // submitted at 10, 20, 30
         }
         clock.add(10);
         assertNull(onThread("w1", () -> {
             clock.add(5);
-            Span x = load[0].tryBegin();     // waited 35
+            Span x = load[0].begin();     // waited 35
             assertEquals(Tempo.Lane.FRAME, x.row);
             clock.add(15);
             x.fail().close();
         }));
         assertNull(onThread("w2", () -> {
-            Span x = load[1].tryBegin();     // waited 40
+            Span x = load[1].begin();     // waited 40
             clock.add(5);
             x.fail().close();
         }));
-        Span x = load[2].tryBegin();         // caller-runs, waited 35
+        Span x = load[2].begin();         // caller-runs, waited 35
         clock.add(10);
         x.fail().close();
         Span rerank = s.span(RERANK);
-        Task m1 = Tempo.task(MATCH), m2 = Tempo.task(MATCH);
+        Task m1 = Here.task(MATCH), m2 = Here.task(MATCH);
         clock.add(2);
         assertNull(onThread("w1", () -> {
-            m1.tryBegin().fail().close();    // waited 2
+            m1.begin().fail().close();    // waited 2
             clock.add(3);
-            Span y = m2.tryBegin();          // waited 5
+            Span y = m2.begin();          // waited 5
             clock.add(4);
             y.close();
         }));
@@ -452,13 +452,13 @@ class LimitTest {
     @Test
     void aTaskSubmittedUnderACutOffRecordStaysCutOffWhereverItRuns() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(4096)); // lanes take batches of 4
-        Task w = Tempo.task(MATCH);
+        Task w = Here.task(MATCH);
         Kept tKept = Kept.of(t);
         CountDownLatch holding = new CountDownLatch(1), go = new CountDownLatch(1);
         Throwable[] failed = {null};
         Thread worker = new Thread(() -> {
-            try (Span x = w.tryBegin()) {
-                Tempo.span(LOAD).close();     // takes a batch of 4 and keeps 3
+            try (Span x = w.begin()) {
+                Here.span(LOAD).close();     // takes a batch of 4 and keeps 3
                 holding.countDown();
                 go.await();
             } catch (Throwable e) {
@@ -468,10 +468,10 @@ class LimitTest {
         worker.start();
         holding.await();
         Span m = t.span(MATCH);
-        while (t.cutOff() == 0) Tempo.span(LOAD).close(); // spends the rest
-        Span x = Tempo.span(DECODE);         // cut off
+        while (t.cutOff() == 0) Here.span(LOAD).close(); // spends the rest
+        Span x = Here.span(DECODE);         // cut off
         Trace b = Tempo.trace(RERANK);       // under it: cut off
-        Task h = Tempo.task(LOAD);           // under it: cut off
+        Task h = Here.task(LOAD);           // under it: cut off
         Tempo.Scope rb = b.stop();           // its record, read below after its depth opened again
         b.close();
         x.close();
@@ -479,8 +479,8 @@ class LimitTest {
         worker.join();                       // its lane is idle: the rows it kept are back
         assertNull(failed[0]);
         assertEquals(3, t.ctx().unspent());
-        try (Span r = h.tryBegin()) {        // inline under the recorded match
-            Tempo.span(DECODE).close();
+        try (Span r = h.begin()) {        // inline under the recorded match
+            Here.span(DECODE).close();
         }
         m.close();
         t.close();
@@ -503,14 +503,14 @@ class LimitTest {
         Trace t = Tempo.trace(SEARCH, opts(1));
         Kept tKept = Kept.of(t);
         Span m = t.span(MATCH);              // the limit's one row
-        Task h = Tempo.task(LOAD);           // past it
-        try (Span r = h.tryBegin()) {        // inline under match
-            Tempo.span(DECODE).close();
+        Task h = Here.task(LOAD);           // past it
+        try (Span r = h.begin()) {        // inline under match
+            Here.span(DECODE).close();
             try (Trace b = Tempo.trace(RERANK)) {
                 b.span(DECODE).close();
                 assertEquals(1, b.cutOff());
             }
-            Tempo.task(RERANK).tryBegin().close();
+            Here.task(RERANK).begin().close();
         }
         m.close();
         t.close();
@@ -534,21 +534,21 @@ class LimitTest {
         Span rerank = t.span(RERANK);
         Kept tKept = Kept.of(t);
         clock.add(10_000);
-        Task a = Tempo.task(LOAD);
+        Task a = Here.task(LOAD);
         clock.add(10_000);
-        Task b = Tempo.task(LOAD);
+        Task b = Here.task(LOAD);
         clock.add(10_000);
         a.cancel();                                    // waited 20
         clock.add(20_000);
         assertNull(onThread("canceller", b::reject));  // waited 30
         clock.add(10_000);
-        Tempo.task(MATCH);                             // never started
+        Here.task(MATCH);                             // never started
         clock.add(10_000);
-        Tempo.task(MATCH);
+        Here.task(MATCH);
         clock.add(5_000);
-        Tempo.task(DECODE);                            // never started
+        Here.task(DECODE);                            // never started
         clock.add(5_000);
-        Task e = Tempo.task(DECODE);
+        Task e = Here.task(DECODE);
         clock.add(5_000);
         e.cancel();                                    // waited 5
         clock.add(5_000);
@@ -575,11 +575,11 @@ class LimitTest {
     void aCutOffTaskOnAnotherThreadCutsOffItsSpansAndTasks() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(0).cpu(false));
         Kept tKept = Kept.of(t);
-        Task h = Tempo.task(MATCH);
+        Task h = Here.task(MATCH);
         Task[] g = new Task[1];
         assertNull(onThread("w1", () -> {
             clock.add(10_000);
-            try (Span x = h.tryBegin()) {
+            try (Span x = h.begin()) {
                 Span d = x.span(DECODE);
                 assertEquals(Tempo.Lane.FRAME, d.row);
                 clock.add(5_000);
@@ -587,12 +587,12 @@ class LimitTest {
                 Span l = x.span(LOAD);
                 clock.add(3_000);
                 l.close();
-                g[0] = Tempo.task(LOAD);
+                g[0] = Here.task(LOAD);
             }
         }));
         assertNull(onThread("w2", () -> {
             clock.add(2_000);
-            Span y = g[0].tryBegin();
+            Span y = g[0].begin();
             clock.add(4_000);
             y.close();
         }));
@@ -614,23 +614,23 @@ class LimitTest {
         Trace t = Tempo.trace(SEARCH, opts(1)); // too few rows for a task (two), enough for the phase
         Span s = t;
         Kept tKept = Kept.of(t);
-        Task h1 = Tempo.task(LOAD);
+        Task h1 = Here.task(LOAD);
         clock.add(5);
-        Span x = h1.tryBegin(); // caller-runs
+        Span x = h1.begin(); // caller-runs
         clock.add(5);
         x.close();
-        Task h2 = Tempo.task(LOAD);
+        Task h2 = Here.task(LOAD);
         assertNull(onThread("w1", () -> {
             clock.add(2);
-            Span y = h2.tryBegin();
+            Span y = h2.begin();
             clock.add(8);
             y.close();
         }));
         s.done(DECODE);
-        Task h3 = Tempo.task(LOAD);
+        Task h3 = Here.task(LOAD);
         assertNull(onThread("w1", () -> {
             clock.add(1);
-            h3.tryBegin().close();
+            h3.begin().close();
         }));
         clock.add(1);
         t.close();
@@ -653,7 +653,7 @@ class LimitTest {
             java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
             java.util.concurrent.atomic.AtomicReference<Throwable> thrown = new java.util.concurrent.atomic.AtomicReference<>();
             List<Runnable> submitted = new ArrayList<>(); // all submitted first: the limit goes to the first handoffs
-            for (int i = 0; i < tasks; i++) submitted.add(Tempo.runnable(MATCH, () -> Tempo.current().span(LOAD).close()));
+            for (int i = 0; i < tasks; i++) submitted.add(Tempo.runnable(MATCH, () -> Here.current().span(LOAD).close()));
             Thread runner = new Thread(() -> {
                 try {
                     List<Future<?>> fs = new ArrayList<>();
@@ -695,12 +695,12 @@ class LimitTest {
     void cutOffTasksPastTheLaneCapAreCountedOnce() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(0).lanes(2).cpu(false));
         Kept tKept = Kept.of(t);
-        Task a = Tempo.task(MATCH), b = Tempo.task(MATCH), c = Tempo.task(MATCH);
+        Task a = Here.task(MATCH), b = Here.task(MATCH), c = Here.task(MATCH);
         clock.add(4_000);
-        assertNull(onThread("w1", () -> a.tryBegin().close()));
+        assertNull(onThread("w1", () -> a.begin().close()));
         clock.add(3_000);
-        assertNull(onThread("w2", () -> assertSame(NOOP, b.tryBegin())));
-        c.tryBegin().close(); // caller-runs
+        assertNull(onThread("w2", () -> assertSame(NOOP, b.begin())));
+        c.begin().close(); // caller-runs
         t.close();
         assertEquals(lines("search 0+7000"), tree(tKept));
         assertEquals(0, tKept.dropped());
@@ -715,18 +715,18 @@ class LimitTest {
     /**
      * A task with a body begun on a thread past the lane limit is cut off and counted so, its queue wait and
      * the body's run in the totals of its name, whichever way the body is called; spans opened in it are
-     * neither drawn nor counted. printOnClose names both limits.
+     * neither drawn nor counted. A printer's line names both limits.
      */
     @Test
     void bodiesPastTheLaneLimitAreCutOffAndTimed() throws Exception {
         List<String> out = new ArrayList<>();
-        Trace t = Tempo.trace(SEARCH, opts(7).lanes(1).cpu(false)).printOnClose(out::add, "req");
+        Trace t = Tempo.trace(SEARCH, opts(7).lanes(1).cpu(false).onClose(Tempo.Printer.DEFAULT.to(out::add)));
         Kept tKept = Kept.of(t);
         RunnableTask r = Tempo.runnable(MATCH, () -> {
-            Tempo.span(LOAD).close(); // the thread has no lane: nothing to open it in
+            Here.span(LOAD).close(); // the thread has no lane: nothing to open it in
             clock.add(5);
         });
-        Tempo.CallableTask<Integer> c = Tempo.callable(MATCH, () -> {
+        Tempo.CallTask<Integer> c = Here.callable(MATCH, () -> {
             clock.add(7);
             return 1;
         });
@@ -737,15 +737,16 @@ class LimitTest {
         clock.add(2);
         assertNull(onThread("w1", r));
         assertNull(onThread("w2", () -> {
+            c.run();
             try {
-                assertEquals(1, c.call());
+                assertEquals(1, c.get());
             } catch (Exception e) {
                 throw new IllegalStateException(e);
             }
         }));
         assertNull(onThread("w3", () -> assertEquals(2, g.get())));
-        for (int i = 0; i < 4; i++) Tempo.span(DECODE).close(); // the rows the runs had reserved went back
-        Tempo.span(DECODE).close(); // cut off
+        for (int i = 0; i < 4; i++) Here.span(DECODE).close(); // the rows the runs had reserved went back
+        Here.span(DECODE).close(); // cut off
         t.close();
         assertEquals(lines( // the handoffs of tasks without a record are not drawn
                 "search 0+25",
@@ -762,7 +763,7 @@ class LimitTest {
         assertNull(r.get(0, TimeUnit.SECONDS));
         assertEquals(1, c.get(0, TimeUnit.SECONDS));
         assertTrue(tKept.toHeader().contains(";x=0.4;"), tKept.toHeader());
-        assertEquals(List.of("req: 2.5E-8s; 1 span cut off at the limit of 7; 3 tasks cut off at the limit of 1 lane"), out);
+        assertEquals(List.of("search: 2.5E-8s; 1 span cut off at the limit of 7; 3 tasks cut off at the limit of 1 lane"), out);
     }
 
     /**
@@ -774,8 +775,8 @@ class LimitTest {
         Trace t = Tempo.trace(SEARCH, opts(1_000).lanes(1).cpu(false));
         Kept tKept = Kept.of(t);
         RunnableTask r = Tempo.runnable(MATCH, () -> {
-            assertSame(NOOP, Tempo.current());
-            Tempo.span(LOAD).close();
+            assertSame(NOOP, Here.current());
+            Here.span(LOAD).close();
             Tempo.runnable(INDEX, () -> clock.add(1)).run();
             clock.add(4);
         });
@@ -783,7 +784,7 @@ class LimitTest {
             Trace other = Tempo.trace(RERANK, opts(1_000).cpu(false));
             Kept otherKept = Kept.of(other);
             r.run(); // inline, in the other trace
-            Tempo.span(DECODE).close(); // back in it
+            Here.span(DECODE).close(); // back in it
             other.close();
             assertEquals(lines("rerank 0+5", "  decode 5+0"), tree(otherKept));
             for (Name n : new Name[] {LOAD, INDEX, MATCH}) assertEquals(Tempo.Total.EMPTY.toString(), otherKept.total(n).toString());
@@ -808,24 +809,20 @@ class LimitTest {
         Kept tKept = Kept.of(t);
         int[] ran = {0};
         RunnableTask r = Tempo.runnable(MATCH, () -> ran[0]++);
-        Tempo.CallableTask<Integer> c = Tempo.callable(MATCH, () -> ran[0]++);
+        Tempo.CallTask<Integer> c = Here.callable(MATCH, () -> ran[0]++);
         Tempo.SupplierTask<Integer> g = Tempo.supplier(MATCH, () -> ran[0]++);
-        Task h = Tempo.task(MATCH);
+        Task h = Here.task(MATCH);
         RunnableTask x = Tempo.runnable(MATCH, () -> ran[0]++);
         String past = "Tempo misuse: a task past the limit of 1 lane";
         assertEquals(past, onThread("w1", r).getMessage());
         assertEquals(past, assertThrows(ExecutionException.class, () -> r.get(1, TimeUnit.SECONDS)).getCause().getMessage());
         assertEquals(past, onThread("w2", () -> {
-            try {
-                c.call();
-            } catch (Exception e) {
-                throw new IllegalStateException(e);
-            }
+            c.run();
         }).getMessage());
         assertEquals(past, assertThrows(ExecutionException.class, () -> c.get(1, TimeUnit.SECONDS)).getCause().getMessage());
         CompletableFuture<Integer> async = CompletableFuture.supplyAsync(g, run -> new Thread(run, "w3").start());
         assertEquals(past, assertThrows(ExecutionException.class, () -> async.get(1, TimeUnit.SECONDS)).getCause().getMessage());
-        assertEquals(past, onThread("w4", h::tryBegin).getMessage());
+        assertEquals(past, onThread("w4", h::begin).getMessage());
         assertEquals(past, onThread("w5", () -> x.cancel(false)).getMessage());
         assertTrue(x.isCancelled());
         assertEquals(0, ran[0]);
@@ -839,9 +836,9 @@ class LimitTest {
     @Test
     void aTaskOfANestedTraceBlockPastTheLaneLimitCountsInIt() throws Exception {
         List<String> out = new ArrayList<>();
-        Trace t = Tempo.trace(SEARCH, opts(1_000).lanes(1).cpu(false)).printOnClose(out::add, "req");
+        Trace t = Tempo.trace(SEARCH, opts(1_000).lanes(1).cpu(false).onClose(Tempo.Printer.DEFAULT.to(out::add)));
         Kept tKept = Kept.of(t);
-        Trace in = Tempo.trace(RERANK).printOnClose(out::add, "rerank");
+        Trace in = Tempo.trace(RERANK, Options.DEFAULTS.onClose(Tempo.Printer.DEFAULT.to(out::add)));
         Kept inKept = Kept.of(in);
         RunnableTask r = Tempo.runnable(MATCH, () -> clock.add(5));
         clock.add(2);
@@ -857,7 +854,7 @@ class LimitTest {
         assertTrue(tKept.toHeader().contains(";x=0.1;"), tKept.toHeader());
         assertEquals(List.of(
                 "rerank: 7.0E-9s; 1 task cut off at the limit of 1 lane",
-                "req: 7.0E-9s; 1 task cut off at the limit of 1 lane"), out);
+                "search: 7.0E-9s; 1 task cut off at the limit of 1 lane"), out);
     }
 
     // ---- the limit itself ----------------------------------------------------------------------------
@@ -867,7 +864,7 @@ class LimitTest {
     void theDefaultLimitIsAHundredThousandRows() {
         Trace t = Tempo.trace(SEARCH, new Options().clock(clock));
         Kept tKept = Kept.of(t);
-        for (int i = 0; i < 100_005; i++) Tempo.span(LOAD).close();
+        for (int i = 0; i < 100_005; i++) Here.span(LOAD).close();
         t.close();
         assertEquals(5, tKept.cutOff());
         assertEquals(100_005, tKept.total(LOAD).count());
@@ -882,11 +879,11 @@ class LimitTest {
     void aTaskTakesTwoRowsAtItsSubmitSoItsBeginNeverFails() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(3).cpu(false));
         Kept tKept = Kept.of(t);
-        Task h = Tempo.task(MATCH);   // rows 1 and 2
-        Tempo.span(LOAD).close();     // row 3: the limit is spent
-        Tempo.span(LOAD).close();     // cut off
+        Task h = Here.task(MATCH);   // rows 1 and 2
+        Here.span(LOAD).close();     // row 3: the limit is spent
+        Here.span(LOAD).close();     // cut off
         assertNull(onThread("w1", () -> {
-            try (Span w = h.tryBegin()) {
+            try (Span w = h.begin()) {
                 assertNotEquals(Tempo.Lane.FRAME, w.row);
             }
         }));
@@ -908,20 +905,20 @@ class LimitTest {
     void strictModeThrowsAtARecordPastTheLimitAndChangesNothing() {
         Trace t = Tempo.trace(SEARCH, opts(3).strict(true));
         Kept tKept = Kept.of(t);
-        Span m = Tempo.span(MATCH);  // row 1
+        Span m = Here.span(MATCH);  // row 1
         m.phase(DECODE);             // row 2
         clock.add(2);
-        Tempo.span(LOAD).close();    // row 3: the limit is spent
+        Here.span(LOAD).close();    // row 3: the limit is spent
         String message = "Tempo misuse: a record past the limit of 3 rows";
-        assertEquals(message, assertThrows(AssertionError.class, () -> Tempo.span(LOAD)).getMessage());
+        assertEquals(message, assertThrows(AssertionError.class, () -> Here.span(LOAD)).getMessage());
         assertEquals(message, assertThrows(AssertionError.class, () -> m.phase(RERANK)).getMessage());
         clock.add(1);
         m.done();                    // decode is still the open phase: it ends now
         assertEquals(message, assertThrows(AssertionError.class, () -> m.done(RERANK)).getMessage());
         assertEquals(message, assertThrows(AssertionError.class, () -> Tempo.trace(INDEX)).getMessage());
-        assertEquals(message, assertThrows(AssertionError.class, () -> Tempo.task(LOAD)).getMessage());
+        assertEquals(message, assertThrows(AssertionError.class, () -> Here.task(LOAD)).getMessage());
         assertEquals(message, assertThrows(AssertionError.class, () -> Tempo.runnable(LOAD, () -> fail("never"))).getMessage());
-        assertSame(m, Tempo.current());
+        assertSame(m, Here.current());
         m.close();
         t.close();
         assertEquals(lines(
@@ -942,13 +939,13 @@ class LimitTest {
     void aNestedTraceBlocksStrictIsIgnoredUnderACutOffSpan() {
         Trace t = Tempo.trace(SEARCH, opts(0));
         Kept tKept = Kept.of(t);
-        Span x = Tempo.span(MATCH); // cut off
+        Span x = Here.span(MATCH); // cut off
         Trace in = Tempo.trace(INDEX, new Options().strict(true));
-        assertSame(in, Tempo.current());
-        Tempo.span((Name) null).close(); // lenient: healed as ?, counted
+        assertSame(in, Here.current());
+        Here.span((Name) null).close(); // lenient: healed as ?, counted
         assertEquals(1, in.cutOff());
         in.close();
-        assertSame(x, Tempo.current());
+        assertSame(x, Here.current());
         x.close();
         t.close();
         assertEquals(3, tKept.cutOff());
@@ -956,29 +953,30 @@ class LimitTest {
     }
 
     /**
-     * The line printOnClose writes ends with what was cut off, the numbers grouped by commas whatever the
+     * The line a printer writes ends with what was cut off, the numbers grouped by commas whatever the
      * locale; a nested Trace Block's line counts its own.
      */
     @Test
-    void printOnCloseEndsWithWhatWasCutOff() {
+    void aPrintersLineEndsWithWhatWasCutOff() {
         List<String> out = new ArrayList<>();
         Locale was = Locale.getDefault();
         Locale.setDefault(Locale.GERMANY); // groups by dots: not used
         try {
-            Trace t = Tempo.trace(SEARCH, opts(1_000)).printOnClose(out::add, "req");
-            for (int i = 0; i < 2_234; i++) Tempo.span(LOAD).close();
-            Trace in = Tempo.trace(RERANK).printOnClose(out::add, null); // cut off: the limit is spent
-            Tempo.span(LOAD).close();
+            Tempo.Printer printer = Tempo.Printer.DEFAULT.to(out::add);
+            Trace t = Tempo.trace(SEARCH, opts(1_000).onClose(printer));
+            for (int i = 0; i < 2_234; i++) Here.span(LOAD).close();
+            Trace in = Tempo.trace(RERANK, Options.DEFAULTS.onClose(printer)); // cut off: the limit is spent
+            Here.span(LOAD).close();
             clock.add(5);
             in.close();
             t.close();
-            Trace whole = Tempo.trace(SEARCH, opts(1_000)).printOnClose(out::add, "small");
-            Tempo.span(LOAD).close();
+            Trace whole = Tempo.trace(SEARCH, opts(1_000).onClose(printer));
+            Here.span(LOAD).close();
             whole.close();
             assertEquals(List.of(
-                    "5.0E-9s; 1 span cut off at the limit of 1,000",
-                    "req: 5.0E-9s; 1,236 spans cut off at the limit of 1,000", // the loads, the nested Trace Block and its load
-                    "small: 0.0s"), out);
+                    "rerank: 5.0E-9s; 1 span cut off at the limit of 1,000",
+                    "search: 5.0E-9s; 1,236 spans cut off at the limit of 1,000", // the loads, the nested Trace Block and its load
+                    "search: 0.0s"), out);
         } finally {
             Locale.setDefault(was);
         }
@@ -997,7 +995,7 @@ class LimitTest {
     void attributesPastTheLanesRoomAreDroppedAndCounted() {
         Trace t = Tempo.trace(SEARCH, opts(1).cpu(false));
         Kept tKept = Kept.of(t);
-        for (int i = 0; i < 5_000; i++) Tempo.span(LOAD).close(); // a row, the rest cut off: events for the totals only
+        for (int i = 0; i < 5_000; i++) Here.span(LOAD).close(); // a row, the rest cut off: events for the totals only
         for (int i = 0; i < 10_000; i++) t.set(BYTES, i);         // two rows: room for 8,208 events
         assertEquals(10_000 - (8_208 - 4_104), t.dropped());       // the cut-off loads took 4,104 events
         t.close();
@@ -1012,9 +1010,9 @@ class LimitTest {
     void cutOffIsZeroOnceClosed() {
         Trace t = Tempo.trace(SEARCH, opts(0));
         Kept tKept = Kept.of(t);
-        Tempo.span(LOAD).close();
+        Here.span(LOAD).close();
         Trace in = Tempo.trace(RERANK); // cut off: the limit is 0
-        Tempo.span(LOAD).close();
+        Here.span(LOAD).close();
         Kept inKept = Kept.of(in);
         in.close();
         t.close();

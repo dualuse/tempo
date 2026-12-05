@@ -36,15 +36,17 @@ import java.util.zip.Deflater;
  * Phase profiling for request-shaped work.
  *
  * <p>A {@link Trace} records a tree of {@link Span}s into per-thread primitive buffers. Code opens spans
- * with static calls, and they assemble themselves under the thread's innermost open span.
+ * on the trace's handle, or on a span's, and opens a trace of its own where it is deeper down: inside a
+ * trace that is a nested Trace Block of it.
  *
  * <pre>{@code
  * static final Tempo.Name DECODE = Tempo.name("decode");
  *
  * try (Tempo.Trace t = Tempo.trace("GET /search")) {
- *     try (Tempo.Span s = Tempo.span(DECODE)) {
+ *     try (Tempo.Span s = t.span(DECODE)) {
  *         s.set("bytes", image.length);
  *     }
+ *     Hits hits = t.span("match", () -> index.match(query)); // a span around a body
  *     response.header("Tempo-Timing", t.toHeader()); // before the close: the close hands the trace back to the pools
  * }
  * }</pre>
@@ -59,12 +61,11 @@ import java.util.zip.Deflater;
  * Trace#total}). It is drawn while the trace is within its limit of rows ({@link Options#limit(int)}, by
  * default 100,000), a safety net against runaway traces; past it, a span, phase or task is cut off with
  * everything under it: not drawn, but still counted in the totals, a task with its queue wait, and
- * counted as cut off ({@link Trace#cutOff()}). A task begun or cancelled on a thread past the trace's limit
- * of lanes ({@link Options#lanes(int)}) is cut off too, but counts in the totals only with its queue wait
- * and its body's run (none for {@link Task#tryBegin()}), not with what opens in it. In strict mode a record
- * past either limit throws instead. A span, task or nested Trace Block opened while 35 records of the trace
- * are open on its thread (the depth cap) is dropped: not drawn, not cut off, and not in the totals but for
- * a task's queue wait.
+ * counted as cut off ({@code x=} in the header). A task begun or cancelled on a thread past the trace's
+ * limit of lanes ({@link Options#lanes(int)}) is cut off too, but counts in the totals only with its queue
+ * wait and its body's run, not with what opens in it. In strict mode a record past either limit throws
+ * instead. A span, task or nested Trace Block opened while 35 records of the trace are open on its thread
+ * (the depth cap) is dropped: not drawn, not cut off, and not in the totals but for a task's queue wait.
  *
  * <p><b>Handles.</b> A {@link Span} is a handle that only its lane's owner thread may use. Each depth of
  * a thread's lane has one handle, recycled at close: a span opened at depth <i>d</i> takes that depth's
@@ -77,17 +78,16 @@ import java.util.zip.Deflater;
  * <p><b>Misuse.</b> Recording never throws into the caller. Misuse (a null name, a call on a closed,
  * foreign or stale handle, a span closed out of order, a second begin) is healed and counted; with
  * {@link Options#strict} it throws an {@link AssertionError} at the call instead. The one exception is
- * {@link #executor} over a null pool. Outside a trace every span is the no-op {@link #NOOP}; after
- * its trace's close every read through its handles is empty, and never throws but in strict mode.
+ * {@link #executor} over a null pool. After its trace's close every read through its handles is empty,
+ * and never throws but in strict mode.
  *
  * <p><b>Cost.</b> A span, drawn or cut off, allocates nothing once warm; a task allocates itself (see
- * CONTRIBUTING.md, "Four cost promises").
+ * CONTRIBUTING.md, the cost promises).
  *
- * <p>Work for another thread is a {@link Task}: {@link #runnable}, {@link #callable} or {@link
- * #supplier} where it is submitted, or a {@link #executor} that makes one of every submit; it records its
- * queue wait. A trace started inside another one is a nested Trace Block (see {@link Trace}). Build
+ * <p>Work for another thread is a {@link Task}: {@link #runnable} or {@link #supplier} where it is
+ * submitted, or an {@link #executor} that makes one of every submit; it records its queue wait. Build
  * with {@code -Xlint} and a span opened by try-with-resources but not used in its try block warns; {@code
- * @SuppressWarnings("try")} silences it, or {@link #run} and {@link #call} are the compact form.
+ * @SuppressWarnings("try")} silences it, or {@link Span#span(Name, ThrowingRunnable)} is the compact form.
  */
 public final class Tempo {
 
@@ -133,10 +133,10 @@ public final class Tempo {
     static final ThreadLocal<ThreadSlot> SLOT = ThreadLocal.withInitial(ThreadSlot::new);
 
     /**
-     * The handle that records nothing. Every method on it returns at once; never {@code null}. It is also
-     * what a span opened through a handle under a nested Trace Block returns (see {@link Trace}).
+     * The handle that records nothing: every method on it returns at once. It is what a span opened at the
+     * depth cap, or through a handle under a nested Trace Block (see {@link Trace}), returns.
      */
-    public static final Trace NOOP = new Trace(null, 0);
+    static final Trace NOOP = new Trace(null, 0);
 
     private Tempo() {}
 
@@ -150,7 +150,7 @@ public final class Tempo {
     /** Starts a trace whose root span is opened on the calling thread; see {@link #trace(Name, Options)}. */
     public static Trace trace(Name name) { return trace(name, null); }
 
-    /** Like {@link #trace(Name)}, the name looked up as for {@link #span(String)}. */
+    /** Like {@link #trace(Name)}, the name looked up as for {@link Span#span(String)}. */
     public static Trace trace(String name) { return trace(name, null); }
 
     /**
@@ -165,74 +165,11 @@ public final class Tempo {
         return Trace.open(name, null, o, o.clock.getAsLong());
     }
 
-    /** Like {@link #trace(Name, Options)}, the name looked up as for {@link #span(String)}. */
+    /** Like {@link #trace(Name, Options)}, the name looked up as for {@link Span#span(String)}. */
     public static Trace trace(String name, Options options) {
         Options o = options == null ? Options.DEFAULTS : options;
         return Trace.open(null, name, o, o.clock.getAsLong());
     }
-
-    /** Opens a span under the calling thread's innermost open span. */
-    public static Span span(Name name) {
-        Lane l = SLOT.get().current;
-        return l != null ? l.openSpan(name, 0) : NOOP;
-    }
-
-    /** Like {@link #span(Name)}, the name looked up (and added, up to 4,096, then {@code <other>}) globally. */
-    public static Span span(String name) {
-        Lane l = SLOT.get().current;
-        return l != null ? l.openSpan(name) : NOOP;
-    }
-
-    /** An unnamed span, labelled only by its phases: {@link #span(Name)} with the name {@code ""}. */
-    public static Span span() { return span(Name.EMPTY); }
-
-    /** Runs {@code body} inside a {@link #span(Name)}; a throwable flags the span failed and is rethrown unwrapped. */
-    public static <E extends Exception> void run(Name name, ThrowingRunnable<E> body) throws E { run(span(name), body); }
-
-    /** Like {@link #run(Name, ThrowingRunnable)}, the name looked up as for {@link #span(String)}. */
-    public static <E extends Exception> void run(String name, ThrowingRunnable<E> body) throws E { run(span(name), body); }
-
-    /** Like {@link #run(Name, ThrowingRunnable)} for a body with a result. */
-    public static <T, E extends Exception> T call(Name name, ThrowingSupplier<T, E> body) throws E { return call(span(name), body); }
-
-    /** Like {@link #call(Name, ThrowingSupplier)}, the name looked up as for {@link #span(String)}. */
-    public static <T, E extends Exception> T call(String name, ThrowingSupplier<T, E> body) throws E { return call(span(name), body); }
-
-    /** The body of {@link #run(Name, ThrowingRunnable)} and its overloads, on the span {@code s} they opened. */
-    private static <E extends Exception> void run(Span s, ThrowingRunnable<E> body) throws E {
-        try {
-            body.run();
-        } catch (Throwable t) {
-            s.fail();
-            throw t;
-        } finally {
-            s.close();
-        }
-    }
-
-    /** The body of {@link #call(Name, ThrowingSupplier)} and its overloads, on the span {@code s} they opened. */
-    private static <T, E extends Exception> T call(Span s, ThrowingSupplier<T, E> body) throws E {
-        try {
-            return body.get();
-        } catch (Throwable t) {
-            s.fail();
-            throw t;
-        } finally {
-            s.close();
-        }
-    }
-
-    /** The calling thread's innermost open span, as in {@code Tempo.current().set("hits", n)}; a phase is none. */
-    public static Span current() {
-        Lane l = SLOT.get().current;
-        return l == null ? NOOP : l.handles[l.depth - 1];
-    }
-
-    /** A task without a body, which a hand-written worker begins with {@link Task#tryBegin()}; see {@link Task}. */
-    public static Task task(Name name) { return new Task(name, null, 0); }
-
-    /** Like {@link #task(Name)}, the name looked up as for {@link #span(String)}. */
-    public static Task task(String name) { return new Task(null, name, 0); }
 
     /**
      * A task that runs {@code body}, and the {@link java.util.concurrent.Future} of it: hand it to an
@@ -242,31 +179,24 @@ public final class Tempo {
      */
     public static RunnableTask runnable(Name name, Runnable body) { return new RunnableTask(name, null, body, 0); }
 
-    /** Like {@link #runnable(Name, Runnable)}, the name looked up as for {@link #span(String)}. */
+    /** Like {@link #runnable(Name, Runnable)}, the name looked up as for {@link Span#span(String)}. */
     public static RunnableTask runnable(String name, Runnable body) { return new RunnableTask(null, name, body, 0); }
-
-    /** Like {@link #runnable(Name, Runnable)} for a body with a result. */
-    public static <V> CallableTask<V> callable(Name name, Callable<V> body) { return new CallTask<>(name, null, body, 0); }
-
-    /** Like {@link #callable(Name, Callable)}, the name looked up as for {@link #span(String)}. */
-    public static <V> CallableTask<V> callable(String name, Callable<V> body) { return new CallTask<>(null, name, body, 0); }
 
     /** Like {@link #runnable(Name, Runnable)} for a {@link Supplier} ({@code CompletableFuture.supplyAsync}). */
     public static <V> SupplierTask<V> supplier(Name name, Supplier<V> body) { return new SupplierTask<>(name, null, body); }
 
-    /** Like {@link #supplier(Name, Supplier)}, the name looked up as for {@link #span(String)}. */
+    /** Like {@link #supplier(Name, Supplier)}, the name looked up as for {@link Span#span(String)}. */
     public static <V> SupplierTask<V> supplier(String name, Supplier<V> body) { return new SupplierTask<>(null, name, body); }
 
     /**
-     * An executor over {@code pool} whose every submit is a task of {@code name} ({@link #runnable},
-     * {@link #callable}) under the submitting thread's innermost open span. The task is handed to {@code
+     * An executor over {@code pool} whose every submit is a task of {@code name} ({@link #runnable}, or a
+     * callable's) under the submitting thread's innermost open span. The task is handed to {@code
      * pool.execute} and is itself the {@link java.util.concurrent.Future} that {@code submit} returns.
      * {@code invokeAll} and {@code invokeAny} make one task per element, each recorded once ({@code
      * invokeAny} also hands the pool a small runner per task). {@code Future.cancel} cancels the task
      * first: the body of a task that has not begun never runs. A submit that {@code pool} refuses is
      * recorded as rejected, and the {@link RejectedExecutionException} is thrown on. A task made by {@link
-     * #runnable} or {@link #callable} goes in as it is, under its own name. Shutting down shuts {@code pool}
-     * down.
+     * #runnable} goes in as it is, under its own name. Shutting down shuts {@code pool} down.
      *
      * <pre>{@code
      * ExecutorService match = Tempo.executor(pool, "match");
@@ -432,7 +362,7 @@ public final class Tempo {
          * and 8,388,607: a safety net, not a sampling rate. A span, phase, nested Trace Block or task is a row,
          * a task two (its record at the submit and its run). Past the limit a span, phase, nested Trace Block
          * or task is cut off with everything under it: not drawn, but counted in the totals of its name (a
-         * task with its queue wait) and as cut off ({@link Trace#cutOff()}, {@code x=} on the wire). With
+         * task with its queue wait) and as cut off ({@code x=} on the wire). With
          * {@link #strict} the record past the limit throws instead. Lanes take the limit in batches of {@code
          * min(64, max(1, limit / 1024))} rows and give back what they hold when they go idle, so a trace may
          * record fewer rows than its limit while a lane holds a batch. Attributes are kept while the lane they
@@ -448,8 +378,8 @@ public final class Tempo {
 
         /**
          * Thread CPU time, off by default. With {@code true} it is measured for the trace's root and each
-         * drawn nested Trace Block's, for every drawn task begun on another thread (a lane root), and for the
-         * drawn spans that ask with {@link Span#cpu()}; see {@link SpanView#cpuNanos()}. A record cut off past
+         * drawn nested Trace Block's, and for every drawn task begun on another thread (a lane root); see {@link
+         * SpanView#cpuNanos()}. A record cut off past
          * the limit measures none. The first read in a JVM sets the clock up (it
          * loads the management bean: milliseconds); a trace that measures CPU pays it on the thread that
          * starts it, in the root's time, so no task's queue wait or run time ever includes it.
@@ -484,13 +414,11 @@ public final class Tempo {
          * Lanes of one trace, the root's included; default 256, at least 1. A lane is one thread's record of
          * the trace, so a pool of platform threads stays far below the limit; with a thread per task (virtual
          * threads) a task begun or cancelled on a thread past it is cut off, like a record past the {@link
-         * #limit(int) limit}: not drawn, but counted as cut off ({@link Trace#cutOff()}, {@code x=}) and in the
-         * totals of its name with its queue wait and, if it has a body, the body's run. The body runs outside
-         * any trace, so what opens in it is neither drawn nor counted, also on a thread inside another trace;
-         * the run of a task begun with {@link Task#tryBegin()} is not counted, and what the worker opens before
-         * it closes the task's span stays in whatever trace the thread is in. With {@link #strict} the begin or
-         * cancel throws instead, after completing a task's future: with the throwable at a begin, as cancelled
-         * at a cancel.
+         * #limit(int) limit}: not drawn, but counted as cut off ({@code x=}) and in the totals of its name with
+         * its queue wait and its body's run. The body runs outside any trace, so what opens in it is neither
+         * drawn nor counted, also on a thread inside another trace. With {@link #strict} the begin or cancel
+         * throws instead, after completing a task's future: with the throwable at a begin, as cancelled at a
+         * cancel.
          */
         public Options lanes(int max) {
             return new Options(limit, headerBytes, Math.max(1, max), cpu, strict, clock, cpuClock, wallClock, set, onClose, fresh);
@@ -2376,13 +2304,6 @@ public final class Tempo {
             return d < depth ? Math.max(0, ctx.now() - at[d]) : dur[d];
         }
 
-        /** Start of the frame of stamp {@code s} at depth {@code d} while it is open; 0 once it ended. Best effort off the owner. */
-        long frameStart(int d, long s) {
-            long[] at = startAt;
-            if (retired() || at == null || stampAt(d) != s || d >= depth) return 0;
-            return at[d];
-        }
-
         /** Name of the frame of stamp {@code s} at depth {@code d}, until the depth opens again (then null). Best effort off the owner. */
         Name frameName(int d, long s) {
             Name[] n = frameName;
@@ -2935,26 +2856,6 @@ public final class Tempo {
             return dur != OPEN ? dur : Math.max(0, ctx.now() - start);
         }
 
-        /** Name id of row {@code r}, or -1 once retired or past the commit. Safe from any thread. */
-        int nameIn(int r) {
-            int st = state;
-            Rows k = chunkIn(r, st);
-            if (k == null) return -1;
-            int id = k.name[r & MASK];
-            VarHandle.acquireFence();
-            return state != st ? -1 : id;
-        }
-
-        /** Start of row {@code r} from the trace's start, or 0 once retired or past the commit. Safe from any thread. */
-        long startIn(int r) {
-            int st = state;
-            Rows k = chunkIn(r, st);
-            if (k == null) return 0;
-            long start = k.start[r & MASK];
-            VarHandle.acquireFence();
-            return state != st ? 0 : start;
-        }
-
         /** The chunk of row {@code r} for any thread, the lane in state {@code st}, or null once retired; the caller checks again after. */
         private Rows chunkIn(int r, int st) {
             if ((st & KIND) == RETIRED) return null;
@@ -3483,9 +3384,6 @@ public final class Tempo {
         /** Like {@link Trace#toLink(String)}. */
         String toLink(String base) { return Link.of(Link.base(base), toHeader()); }
 
-        /** Like {@link Trace#forEachTop}. */
-        void forEachTop(TopVisitor visitor) { tops(new Tops()).forEach(visitor); }
-
         /** Like {@link Trace#toRuntime(int)}. */
         String toRuntime(int digits) { return tops(new Tops()).runtime(digits); }
 
@@ -3496,7 +3394,7 @@ public final class Tempo {
         String toServerTiming() { return tops(new Tops()).serverTiming(); }
 
         /** The root's phases and wall time, into {@code t}. */
-        private Tops tops(Tops t) {
+        Tops tops(Tops t) {
             t.clear();
             Shape s = top();
             if (s == null && !cut()) return t;
@@ -3544,8 +3442,6 @@ public final class Tempo {
             n = 0;
             total = 0;
         }
-
-        void forEach(TopVisitor visitor) { for (int i = 0; i < n; i++) visitor.visit(Name.byId(name[i]), start[i], dur[i]); }
 
         String runtime(int digits) { return runtime(digits, total); }
 
@@ -4506,10 +4402,10 @@ public final class Tempo {
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * One request's recording, and its outermost span: {@code t.span(n)} opens a child as {@code
-     * Tempo.span(n)} does. It is read (rendered, totalled) on its own thread while it is open, or in its
-     * {@link Options#onClose} consumer as it closes; its close hands it back to the thread's pools, and its
-     * handle is stale from then on. A render ends the spans still open at one instant.
+     * One request's recording, and its outermost span: {@code t.span(n)} opens a child of it. It is read
+     * (rendered, totalled) on its own thread while it is open, or in its {@link Options#onClose} consumer as
+     * it closes; its close hands it back to the thread's pools, and its handle is stale from then on. A render
+     * ends the spans still open at one instant.
      *
      * <p><b>Nested Trace Blocks.</b> A trace started on a thread inside another trace joins it as a
      * subtree, a nested Trace Block, a stop-point which works for that subtree as if it were top-level: its
@@ -4523,7 +4419,7 @@ public final class Tempo {
      * on its thread, until a span or nested Trace Block opens at its depth again or the trace closes.
      *
      * <p>While a nested Trace Block is open, a handle of a span outside it records nothing: a span opened on
-     * it is {@link Tempo#NOOP}, and {@code set}, {@code fail} and {@code phase} on it are ignored, each counted
+     * it records nothing, and {@code set}, {@code fail} and {@code phase} on it are ignored, each counted
      * as misuse. Closing it closes the nested Trace Blocks left open above it first, each counted as misuse.
      *
      * <pre>{@code
@@ -4645,8 +4541,8 @@ public final class Tempo {
          * Count, sum, mean and extremes of every timed occurrence of {@code name} that ended (spans and
          * tasks, drawn or cut off, phases and {@link Span#add}), and the queue waits of its tasks, begun or
          * cancelled: the same whatever the trace drew. A task past the {@link Options#lanes(int) lane limit} is
-         * one exception: it counts only with its queue wait and its body's run (none for {@link Task#tryBegin()}),
-         * and nothing that opens in it counts. The depth cap is the other: a span, task or nested Trace Block
+         * one exception: it counts only with its queue wait and its body's run, and nothing that opens in it
+         * counts. The depth cap is the other: a span, task or nested Trace Block
          * opened while 35 records of the trace are open on its thread is dropped and counts not at all but for
          * a task's queue wait. Exact once the contributing threads are done, best effort while they run. Reads
          * the lanes in place, in time linear in the trace's rows and events; a nested Trace Block's read is as
@@ -4766,20 +4662,9 @@ public final class Tempo {
             }
         }
 
-        /** Visits the phases of the trace's root in start order. */
-        public void forEachTop(TopVisitor visitor) {
-            ThreadSlot slot = SLOT.get();
-            Scratch x = slot.borrow();
-            try {
-                tops(x.tops).forEach(visitor);
-            } finally {
-                slot.giveBack(x);
-            }
-        }
-
         /**
          * The {@code Runtime} text {@code <total>s = <d1>s (<name1>) + ... + <dn>s (<namen>)}, or {@code
-         * <total>s} without phases (see {@link #forEachTop}). The total is the trace's wall time,
+         * <total>s} without phases (the phases of the trace's root, in start order). The total is the trace's wall time,
          * up to now while it is open. Durations are seconds with {@code digits} fixed decimals, rounded half
          * up, or with {@code digits = -1} as {@code Double.toString(nanos / 1e9)} prints them.
          */
@@ -4833,42 +4718,6 @@ public final class Tempo {
         }
 
         /**
-         * Passes {@code <label>: } and the {@link #toRuntime(int) toRuntime(-1)} text to {@code out} as one
-         * line when the trace closes, or at once if it has closed; no prefix for a {@code null} label. If
-         * records were cut off past the limit of rows, the line ends in {@code ; 1,234 spans cut off at the
-         * limit of 100,000} (spans, phases, nested Trace Blocks and tasks alike); if tasks were cut off past the
-         * lane limit, then in {@code ; 3 tasks cut off at the limit of 256 lanes}; the two add up to {@link
-         * #cutOff()}. The numbers are grouped by commas whatever the locale. Owner thread only; a throwable from
-         * {@code out} is misuse, thrown in strict mode once the trace has closed.
-         */
-        public Trace printOnClose(Consumer<String> out, String label) {
-            Lane l = lane;
-            if (l == null) return this;
-            if (out == null) {
-                misuse("null printer");
-                return this;
-            }
-            if (Thread.currentThread() != l.owner) {
-                misuse("printer added on a foreign thread");
-                return this;
-            }
-            Scope r = stop();
-            if (r == null) return this;
-            Printer p = new Printer(out, -1, Printer.Form.RUNTIME, label, false);
-            if (open()) {
-                r.onClose = p;
-                return this;
-            }
-            try {
-                p.accept(this);
-            } catch (Throwable t) {
-                l.ctx.misused(l.gen, 1);
-                if (l.strict) throw Context.printerThrew(t);
-            }
-            return this;
-        }
-
-        /**
          * The {@link #toRuntime(int)} text with {@code digits}, then, if records were cut off past the limit of
          * rows, {@code ; 1,234 spans cut off at the limit of 100,000}, and if tasks were cut off past the lane
          * limit, {@code ; 3 tasks cut off at the limit of 256 lanes}: the line of {@link Printer}'s RUNTIME form.
@@ -4917,15 +4766,13 @@ public final class Tempo {
         }
 
         /**
-         * The records cut off so far, open ones included: spans, phases, nested Trace Blocks and tasks (at
-         * their submit) past the {@link Options#limit(int) limit} or under a record cut off, and tasks begun
+         * Tests: the records cut off so far, open ones included: spans, phases, nested Trace Blocks and tasks
+         * (at their submit) past the {@link Options#limit(int) limit} or under a record cut off, and tasks begun
          * or cancelled on a thread past the {@link Options#lanes(int) lane limit}; of a nested Trace Block,
-         * those in it, past its sub-cap too. They are counted as dropped ({@code x=}), not drawn, and in the
-         * totals, a task past the lane limit only with its queue wait and its body's run ({@link
-         * #total(Name)}). A record past the depth cap is dropped, not cut off, and not counted here. 0 once
-         * the trace has closed.
+         * those in it, past its sub-cap too. They are counted as dropped ({@code x=}). A record past the depth
+         * cap is dropped, not cut off, and not counted here. 0 once the trace has closed.
          */
-        public int cutOff() {
+        int cutOff() {
             Scope r = stop();
             return r == null ? 0 : r.root ? lane.ctx.cutOff() : r.cutOff();
         }
@@ -4969,30 +4816,26 @@ public final class Tempo {
         }
 
         /** {@code <trace name>: <toRuntime(-1)>} to {@code System.err}, as it is when the trace closes. */
-        public static final Printer DEFAULT = new Printer(null, -1, Form.RUNTIME, null, true);
+        public static final Printer DEFAULT = new Printer(null, -1, Form.RUNTIME);
 
         private final Consumer<String> out; // null: System.err, read at each line
         private final int digits;
         private final Form form;
-        private final String label;         // in place of the trace's name, if not null
-        private final boolean named;        // the line starts with the label or the trace's name
 
-        Printer(Consumer<String> out, int digits, Form form, String label, boolean named) {
+        private Printer(Consumer<String> out, int digits, Form form) {
             this.out = out;
             this.digits = digits;
             this.form = form;
-            this.label = label;
-            this.named = named || label != null;
         }
 
         /** A printer that writes its lines to {@code out}; null for {@code System.err}. */
-        public Printer to(Consumer<String> out) { return new Printer(out, digits, form, label, named); }
+        public Printer to(Consumer<String> out) { return new Printer(out, digits, form); }
 
         /** A printer of {@link Form#RUNTIME} times with {@code digits} decimals; -1 as {@code Double.toString} prints them (the default). */
-        public Printer digits(int digits) { return new Printer(out, Math.max(-1, digits), form, label, named); }
+        public Printer digits(int digits) { return new Printer(out, Math.max(-1, digits), form); }
 
         /** A printer of {@code form}; null for {@link Form#RUNTIME}. */
-        public Printer form(Form form) { return new Printer(out, digits, form == null ? Form.RUNTIME : form, label, named); }
+        public Printer form(Form form) { return new Printer(out, digits, form == null ? Form.RUNTIME : form); }
 
         /** Writes the line of {@code trace}, which must be readable: open, or closing. */
         @Override
@@ -5005,7 +4848,7 @@ public final class Tempo {
                 case HEADER: body = trace.toHeader(); break;
                 default: body = trace.runtimeLine(digits);
             }
-            String line = named ? (label != null ? label : trace.label()) + ": " + body : body;
+            String line = trace.label() + ": " + body;
             if (out != null) out.accept(line);
             else System.err.println(line);
         }
@@ -5013,45 +4856,30 @@ public final class Tempo {
 
     // ---------------------------------------------------------------------------------------------
 
-    /**
-     * Anything timed: a {@link Span} or a {@link Task}. Its reads work on any thread, best
-     * effort off the owner, and are 0 or null on a no-op and once the trace has closed.
-     */
-    public abstract static class Timing {
+    /** Anything timed that takes attributes and a failure: a {@link Span} or a {@link Task}. */
+    abstract static class Timing {
         Timing() {}
 
-        /** The name. */
-        public abstract Name name();
+        /** Attaches a number. */
+        abstract Timing set(Name key, long value);
 
-        /** The start, in nanoseconds from the trace's start. */
-        public abstract long startNanos();
+        /** Like {@link #set(Name, long)}, the key looked up as for {@link Span#span(String)}. */
+        abstract Timing set(String key, long value);
 
         /** Attaches a number. */
-        public abstract Timing set(Name key, long value);
+        abstract Timing set(Name key, double value);
 
-        /** Like {@link #set(Name, long)}, the key looked up as for {@link Tempo#span(String)}. */
-        public abstract Timing set(String key, long value);
-
-        /** Attaches a number. */
-        public abstract Timing set(Name key, double value);
-
-        /** Like {@link #set(Name, double)}, the key looked up as for {@link Tempo#span(String)}. */
-        public abstract Timing set(String key, double value);
+        /** Like {@link #set(Name, double)}, the key looked up as for {@link Span#span(String)}. */
+        abstract Timing set(String key, double value);
 
         /** Marks it failed. */
-        public abstract Timing fail();
-
-        /** Marks it failed; only the flag is recorded, not the throwable. */
-        public abstract Timing fail(Throwable cause);
-
-        /** Running time while open, the duration once ended; of a task, its queue wait. */
-        public abstract long elapsedNanos();
+        abstract Timing fail();
     }
 
     /**
      * Same-thread handle to a span (see {@link Tempo}, "Handles"). Only {@link #add} and {@link #elapsedNanos}
-     * work after close, and on any thread; every other call after close is misuse, ignored, and the methods
-     * that open spans then return {@link #NOOP}. A call through a handle kept past its close acts on the
+     * work after close, and on any thread; every other call after close is misuse, ignored, and the spans
+     * opened through it then record nothing. A call through a handle kept past its close acts on the
      * span opened at its depth since, undetected outside strict mode: keep a handle inside the code block
      * that opened it.
      *
@@ -5110,20 +4938,20 @@ public final class Tempo {
             return l != null && Thread.currentThread() == l.owner && d < l.depth && l.stampAt[d] == stamp;
         }
 
-        /** Opens a child span, as {@link Tempo#span(Name)} does. */
+        /**
+         * Opens a child span. It must be the innermost open span of its thread: opening one under a span with
+         * others open above it closes those first, healed (misuse).
+         */
         public Span span(Name name) {
             Lane l = top();
             return l == null ? NOOP : l.openSpan(name, 0);
         }
 
-        /** Like {@link #span(Name)}, the name looked up as for {@link Tempo#span(String)}. */
+        /** Like {@link #span(Name)}, the name looked up (and added, up to 4,096, then {@code <other>}) globally. */
         public Span span(String name) {
             Lane l = top();
             return l == null ? NOOP : l.openSpan(name);
         }
-
-        /** An unnamed child span, labelled only by its phases. */
-        public Span span() { return span(Name.EMPTY); }
 
         /**
          * The lane, for a child to open on top: null unless {@link #live()}; spans open above closed, healed.
@@ -5149,17 +4977,51 @@ public final class Tempo {
         /** {@link #live()}, and no nested Trace Block open above it ({@link #blocked()}). */
         private boolean writable() { return live() && !blocked(); }
 
-        /** Runs {@code body} inside a child span; a throwable flags the span failed and is rethrown unwrapped. */
-        public <E extends Exception> void run(Name name, ThrowingRunnable<E> body) throws E { Tempo.run(span(name), body); }
+        /**
+         * Runs {@code body} inside a child span {@code name}: a throwable flags the span failed and is rethrown
+         * unwrapped. A block without a value takes this form, a value takes {@link #span(Name,
+         * ThrowingSupplier)}:
+         *
+         * <pre>{@code
+         * t.span("parse", () -> { parse(in); });
+         * Rows rows = t.span("query", () -> db.query(q));
+         * t.span("render", this::render); // a void method
+         * }</pre>
+         */
+        public <E extends Exception> void span(Name name, ThrowingRunnable<E> body) throws E { run(span(name), body); }
 
-        /** Like {@link #run(Name, ThrowingRunnable)}, the name looked up as for {@link Tempo#span(String)}. */
-        public <E extends Exception> void run(String name, ThrowingRunnable<E> body) throws E { Tempo.run(span(name), body); }
+        /** Like {@link #span(Name, ThrowingRunnable)}, the name looked up as for {@link #span(String)}. */
+        public <E extends Exception> void span(String name, ThrowingRunnable<E> body) throws E { run(span(name), body); }
 
-        /** Like {@link #run(Name, ThrowingRunnable)} for a body with a result. */
-        public <T, E extends Exception> T call(Name name, ThrowingSupplier<T, E> body) throws E { return Tempo.call(span(name), body); }
+        /** Like {@link #span(Name, ThrowingRunnable)} for a body with a value, which it returns. */
+        public <T, E extends Exception> T span(Name name, ThrowingSupplier<T, E> body) throws E { return call(span(name), body); }
 
-        /** Like {@link #call(Name, ThrowingSupplier)}, the name looked up as for {@link Tempo#span(String)}. */
-        public <T, E extends Exception> T call(String name, ThrowingSupplier<T, E> body) throws E { return Tempo.call(span(name), body); }
+        /** Like {@link #span(Name, ThrowingSupplier)}, the name looked up as for {@link #span(String)}. */
+        public <T, E extends Exception> T span(String name, ThrowingSupplier<T, E> body) throws E { return call(span(name), body); }
+
+        /** The body of {@link #span(Name, ThrowingRunnable)} and its overload, on the span {@code s} they opened. */
+        private static <E extends Exception> void run(Span s, ThrowingRunnable<E> body) throws E {
+            try {
+                body.run();
+            } catch (Throwable t) {
+                s.fail();
+                throw t;
+            } finally {
+                s.close();
+            }
+        }
+
+        /** The body of {@link #span(Name, ThrowingSupplier)} and its overload, on the span {@code s} they opened. */
+        private static <T, E extends Exception> T call(Span s, ThrowingSupplier<T, E> body) throws E {
+            try {
+                return body.get();
+            } catch (Throwable t) {
+                s.fail();
+                throw t;
+            } finally {
+                s.close();
+            }
+        }
 
         /**
          * Starts a phase of this span: a section of its timeline, not a parent of anything. It ends the open
@@ -5170,7 +5032,7 @@ public final class Tempo {
          */
         public Span phase(Name name) { return phase(name, 0); }
 
-        /** Like {@link #phase(Name)}, the name looked up as for {@link Tempo#span(String)}. */
+        /** Like {@link #phase(Name)}, the name looked up as for {@link Span#span(String)}. */
         public Span phase(String name) {
             if (lane == null) return this;
             Name n = lane.ctx.nameOf(name, lane.gen);
@@ -5190,9 +5052,6 @@ public final class Tempo {
             return this;
         }
 
-        /** Like {@link #done()}. */
-        public Span lap() { return done(); }
-
         /**
          * Ends the open phase, which must be {@code name}: another one open ends under its own name, flagged
          * (misuse). With none open, it names the time since the last boundary (a phase start or end, or the
@@ -5206,7 +5065,7 @@ public final class Tempo {
             return this;
         }
 
-        /** Like {@link #done(Name)}, the name looked up as for {@link Tempo#span(String)}. */
+        /** Like {@link #done(Name)}, the name looked up as for {@link Span#span(String)}. */
         public Span done(String name) {
             if (lane == null) return this;
             Name n = lane.ctx.nameOf(name, lane.gen);
@@ -5215,29 +5074,17 @@ public final class Tempo {
             return this;
         }
 
-        /** Like {@link #done(Name)}. */
-        public Span lap(Name name) { return done(name); }
-
-        /** Like {@link #done(String)}. */
-        public Span lap(String name) { return done(name); }
-
-        /** Measures the thread's CPU time until the span closes, if the trace measures CPU ({@link Options#cpu}). */
-        public Span cpu() {
-            if (writable() && row != Lane.FRAME && lane.cpu(scope, scopeStamp)) lane.sampleCpu(depth); // a span cut off draws none
-            return this;
-        }
-
         private Name nullName() { return lane.ctx.unnamed(lane.gen); }
 
         /** Attaches a number to this open span; ignored on a span cut off, dropped past the {@link Options#limit(int) room}. */
         public Span set(Name key, long value) { return event(key, ATTR_LONG, value); }
 
-        /** Like {@link #set(Name, long)}, the key looked up as for {@link Tempo#span(String)}. */
+        /** Like {@link #set(Name, long)}, the key looked up as for {@link Span#span(String)}. */
         public Span set(String key, long value) { return lane == null ? this : set(lane.ctx.nameOf(key, lane.gen), value); }
 
         public Span set(Name key, double value) { return event(key, ATTR_DOUBLE, Double.doubleToRawLongBits(value)); }
 
-        /** Like {@link #set(Name, double)}, the key looked up as for {@link Tempo#span(String)}. */
+        /** Like {@link #set(Name, double)}, the key looked up as for {@link Span#span(String)}. */
         public Span set(String key, double value) { return lane == null ? this : set(lane.ctx.nameOf(key, lane.gen), value); }
 
         /** An attribute of kind {@code kind} with value bits {@code bits} on this span's row: {@link #set(Name, long)}. */
@@ -5274,7 +5121,7 @@ public final class Tempo {
             return this;
         }
 
-        /** Like {@link #add(Name, long)}, the name looked up as for {@link Tempo#span(String)}. */
+        /** Like {@link #add(Name, long)}, the name looked up as for {@link Span#span(String)}. */
         public Span add(String name, long nanos) {
             if (lane == null) return this;
             return add(lane.ctx.nameOf(name, lane.gen), nanos);
@@ -5283,16 +5130,11 @@ public final class Tempo {
         /** Marks the open span failed; ignored on a span cut off. */
         public Span fail() { return flag(FAILED); }
 
-        /** Like {@link #fail()}; only the flag is recorded, not the throwable. */
-        public Span fail(Throwable cause) { return flag(FAILED); }
-
-        /** Marks the open span cancelled or rejected, like {@link #fail()}. */
-        public Span cancel() { return flag(CANCELLED); }
-
         /** Marks the open span as a blocking wait (join, take, get). */
         public Span waiting() { return flag(WAIT); }
 
-        private Span flag(int bits) {
+        /** Flags the open span with {@code bits}: {@link #fail()}, {@link #waiting()}, and CANCELLED for a task's span. */
+        Span flag(int bits) {
             if (writable() && row != Lane.FRAME) lane.flag(row, bits);
             return this;
         }
@@ -5305,36 +5147,6 @@ public final class Tempo {
             VarHandle.loadLoadFence();
             if (l == null || s != (long) STAMP.getOpaque(this)) return 0;
             return r == Lane.FRAME ? l.frameElapsed(d, s) : l.elapsed(r);
-        }
-
-        /** The span's name; of a span cut off, null once its depth opened again. */
-        @Override
-        public Name name() {
-            long s = (long) STAMP.getAcquire(this);
-            Lane l = lane;
-            int r = row, d = depth;
-            VarHandle.loadLoadFence();
-            if (l == null || s != (long) STAMP.getOpaque(this)) return null;
-            if (r == Lane.FRAME) return l.frameName(d, s);
-            int id = l.nameIn(r);
-            return id < 0 ? null : Name.byId(id);
-        }
-
-        /** The span's start, in nanoseconds from the trace's start; 0 for a span cut off once it closed. */
-        @Override
-        public long startNanos() {
-            long s = (long) STAMP.getAcquire(this);
-            Lane l = lane;
-            int r = row, d = depth;
-            VarHandle.loadLoadFence();
-            if (l == null || s != (long) STAMP.getOpaque(this)) return 0;
-            return r == Lane.FRAME ? l.frameStart(d, s) : l.startIn(r);
-        }
-
-        /** Whether this span records into a trace: not {@link #NOOP}, and its trace not closed. */
-        public boolean recording() {
-            Lane l = lane;
-            return l != null && !l.retired();
         }
 
         /**
@@ -5362,12 +5174,6 @@ public final class Tempo {
     @FunctionalInterface
     public interface SpanVisitor {
         void visit(SpanView span);
-    }
-
-    /** Receives the phases of a trace's root, see {@link Trace#forEachTop}. */
-    @FunctionalInterface
-    public interface TopVisitor {
-        void visit(Name name, long startNanos, long durationNanos);
     }
 
     /** Read-only view of one recorded span, reused across {@link SpanVisitor#visit} calls. */
@@ -5472,8 +5278,8 @@ public final class Tempo {
     }
 
     /**
-     * Work submitted on one thread to run on another, made by {@link Tempo#task}, {@link Tempo#runnable},
-     * {@link Tempo#callable}, {@link Tempo#supplier} or a {@link Tempo#executor}. Its parent is the
+     * Work submitted on one thread to run on another, made by {@link Tempo#runnable}, {@link
+     * Tempo#supplier} or a {@link Tempo#executor}. Its parent is the
      * innermost open span of the thread that made it, and its queue wait runs from then until it begins.
      * A task runs at most once and is never reused, so a straggler cannot record into another request.
      * Like a span, it is counted in the totals of its name, with its queue wait, and drawn within the
@@ -5490,9 +5296,8 @@ public final class Tempo {
      * for (Tempo.RunnableTask t : pending) t.cancel(); // true: it will not run, and is recorded cancelled
      * }</pre>
      *
-     * A task made by {@link Tempo#task} has no body: a hand-written worker begins it with {@link #tryBegin()}.
-     * {@link #set} and {@link #fail()} apply to its record at the submit, on the submitting thread, unless
-     * the task was cut off.
+     * A hand-written worker queues {@link RunnableTask}s and runs them. {@link #set} and {@link #fail()} apply
+     * to its record at the submit, on the submitting thread, unless the task was cut off.
      */
     public static class Task extends Timing {
         // state: row << ROW | flag bits | NEW, BEGUN or ENDED (cancelled or rejected), with the state of the
@@ -5517,7 +5322,7 @@ public final class Tempo {
         long scopeStamp;
         long wait;  // the queue wait, once it began or was cancelled; best effort off that thread
 
-        /** A task of {@code name}, or of {@code text} looked up as for {@link Tempo#span(String)}. */
+        /** A task of {@code name}, or of {@code text} looked up as for {@link Span#span(String)}. */
         Task(Name name, String text, int bits) { this(SLOT.get().current, name, text, bits); }
 
         /** A task submitted under the innermost open span of {@code l}, the calling thread's current lane. */
@@ -5543,8 +5348,6 @@ public final class Tempo {
 
         int row() { return state >> ROW; }
 
-        boolean hasBody() { return false; }
-
         /** Neither begun nor cancelled (nor rejected) yet; any thread. */
         boolean waiting() { return (state & STATES) == NEW; }
 
@@ -5556,29 +5359,10 @@ public final class Tempo {
         /**
          * Begins the task on the calling thread and returns its span, which the caller closes; {@code null}
          * if it was cancelled or rejected first, or began before (misuse), so the work is skipped; {@link
-         * Tempo#NOOP} when nothing is recorded, as on a thread past the {@link Options#lanes(int) lane limit},
-         * where the task is cut off and its run not counted. On a thread already inside the trace (caller runs)
-         * the span is a child of that thread's innermost open span, otherwise the root of the thread's lane.
-         *
-         * <pre>{@code
-         * Tempo.Span s = task.tryBegin();
-         * if (s == null) return; // cancelled before it began: recorded so, nothing to do
-         * try (s) {
-         *     work();
-         * }
-         * }</pre>
-         *
-         * A task with a body begins when it runs; calling this on it is misuse.
+         * #NOOP} when nothing is recorded, as on a thread past the {@link Options#lanes(int) lane limit}, where
+         * the task is cut off and its run not counted. On a thread already inside the trace (caller runs) the
+         * span is a child of that thread's innermost open span, otherwise the root of the thread's lane.
          */
-        public Span tryBegin() {
-            if (hasBody()) {
-                misuse("tryBegin on a task with a body");
-                return null;
-            }
-            return begin();
-        }
-
-        /** {@link #tryBegin()} without the body check: null unless this call won the task. */
         final Span begin() {
             int s;
             do {
@@ -5600,7 +5384,7 @@ public final class Tempo {
         public boolean cancel() { return end(); }
 
         /** Marks the task rejected by its executor; returns, and is recorded, like {@link #cancel()}. */
-        public boolean reject() { return end(); }
+        final boolean reject() { return end(); }
 
         private boolean end() {
             int s;
@@ -5698,12 +5482,12 @@ public final class Tempo {
         /** Attaches a number to the task's record at the submit, dropped past the {@link Options#limit(int) room}; see {@link Task}. */
         public Task set(Name key, long value) { return event(key, ATTR_LONG, value); }
 
-        /** Like {@link #set(Name, long)}, the key looked up as for {@link Tempo#span(String)}. */
+        /** Like {@link #set(Name, long)}, the key looked up as for {@link Span#span(String)}. */
         public Task set(String key, long value) { return ctx == null ? this : set(ctx.nameOf(key, gen), value); }
 
         public Task set(Name key, double value) { return event(key, ATTR_DOUBLE, Double.doubleToRawLongBits(value)); }
 
-        /** Like {@link #set(Name, double)}, the key looked up as for {@link Tempo#span(String)}. */
+        /** Like {@link #set(Name, double)}, the key looked up as for {@link Span#span(String)}. */
         public Task set(String key, double value) { return ctx == null ? this : set(ctx.nameOf(key, gen), value); }
 
         private Task event(Name key, int kind, long value) {
@@ -5733,21 +5517,8 @@ public final class Tempo {
             return false;
         }
 
-        /** Like {@link #fail()}; only the flag is recorded, not the throwable. */
-        public Task fail(Throwable cause) { return fail(); }
-
-        /** The task's name; any thread. */
-        @Override public Name name() { return name; }
-
-        /** The submit, in nanoseconds from the trace's start. */
-        @Override
-        public long startNanos() { return live() ? submit : 0; }
-
-        /** The queue wait, {@link #waitNanos()}; the run is timed by the task's span. */
-        @Override public long elapsedNanos() { return waitNanos(); }
-
-        /** The queue wait: from the submit until now while waiting, until the begin or cancel once it came. */
-        public long waitNanos() {
+        /** Tests: the queue wait, from the submit until now while waiting, until the begin or cancel once it came. */
+        long waitNanos() {
             if (!live()) return 0;
             return waiting() ? Math.max(0, ctx.now() - submit) : wait;
         }
@@ -5789,8 +5560,6 @@ public final class Tempo {
         /** The result of an executor's {@code submit(task, result)}, kept in the outcome before the task begins. */
         final void preset(Object result) { if (waiting() && future() == PENDING) outcome = result; }
 
-        @Override final boolean hasBody() { return true; }
-
         /** Begins the task and runs the body, unless it was cancelled or rejected first, or began before. */
         final void exec() {
             Span s = begin();
@@ -5818,7 +5587,7 @@ public final class Tempo {
          */
         final void finish(Span s, long lost, Lane outer, int f, Object o) {
             try {
-                if (future() >= CANCELLED) s.cancel(); // the future was cancelled while the body ran
+                if (future() >= CANCELLED) s.flag(Tempo.CANCELLED); // the future was cancelled while the body ran
                 s.close();
                 lostRan(lost, outer);
             } finally {
@@ -5961,49 +5730,6 @@ public final class Tempo {
         @Override public void run() { exec(); }
     }
 
-    /**
-     * A {@link Callable} task from {@link Tempo#callable}, and its {@link Future} (see {@link Task}): hand it
-     * to an executor's {@code submit}, which calls {@link #call()}, or to a {@link Tempo#executor}.
-     */
-    public abstract static class CallableTask<V> extends TaskFuture<V> implements Callable<V> {
-        private final Callable<V> body;
-
-        CallableTask(Name name, String text, Callable<V> body, int bits) {
-            super(name, text, bits);
-            this.body = body;
-            checkBody(body);
-        }
-
-        @Override V body() throws Exception { return body == null ? null : body.call(); }
-
-        /**
-         * Begins the task and calls the body; a throwable marks the span failed and is rethrown. Throws
-         * {@link CancellationException} if the task was cancelled or rejected first. A second call is misuse:
-         * it calls the body again, unrecorded.
-         */
-        @Override
-        public V call() throws Exception {
-            Span s = begin();
-            if (s == null) {
-                if (!begunBefore()) throw cancelled();
-                return body();
-            }
-            runner = Thread.currentThread();
-            long lost = lostAt();
-            Lane outer = outside(lost);
-            V v;
-            try {
-                v = body();
-            } catch (Throwable t) {
-                s.fail();
-                finish(s, lost, outer, EXCEPTIONAL, t);
-                throw t;
-            }
-            finish(s, lost, outer, NORMAL, v);
-            return v;
-        }
-    }
-
     /** A {@link Supplier} task from {@link Tempo#supplier}, e.g. for {@code CompletableFuture.supplyAsync}. */
     public static final class SupplierTask<V> extends Task implements Supplier<V> {
         private final Supplier<V> body;
@@ -6013,8 +5739,6 @@ public final class Tempo {
             this.body = body;
             checkBody(body);
         }
-
-        @Override boolean hasBody() { return true; }
 
         /**
          * Begins the task and gets the body's value; a throwable marks the span failed and is rethrown. Throws
@@ -6042,9 +5766,17 @@ public final class Tempo {
         }
     }
 
-    /** The class of every {@link CallableTask}: a {@link RunnableFuture} whose static type is no {@code Runnable}. */
-    static final class CallTask<V> extends CallableTask<V> implements RunnableFuture<V> {
-        CallTask(Name name, String text, Callable<V> body, int bits) { super(name, text, body, bits); }
+    /** The task of an executor's {@code submit(Callable)}: a callable body. */
+    static final class CallTask<V> extends TaskFuture<V> implements RunnableFuture<V> {
+        private final Callable<V> body;
+
+        CallTask(Name name, Callable<V> body) {
+            super(name, null, QUIET);
+            this.body = body;
+            checkBody(body);
+        }
+
+        @Override V body() throws Exception { return body == null ? null : body.call(); }
 
         @Override public void run() { exec(); }
     }
@@ -6090,7 +5822,7 @@ public final class Tempo {
 
         @Override public <T> Future<T> submit(Callable<T> c) { return start(task(c)); }
 
-        /** A task that is its own future and runnable: one made by {@link Tempo#runnable}, {@link Tempo#callable}, or this executor. */
+        /** A task that is its own future and runnable: one made by {@link Tempo#runnable}, or by this executor. */
         private static boolean ours(Object r) { return r instanceof TaskFuture && r instanceof RunnableFuture; }
 
         /** {@code r} itself if it is a task (its throwable kept in the future, {@code result} its result), else a new task. */
@@ -6104,13 +5836,8 @@ public final class Tempo {
             return (RunnableFuture<T>) r;
         }
 
-        /** {@code c} itself if it is a task (its throwable kept in the future), else a new task. */
-        @SuppressWarnings("unchecked")
-        private <T> RunnableFuture<T> task(Callable<T> c) {
-            if (!ours(c)) return new CallTask<>(name, null, c, Task.QUIET);
-            ((TaskFuture<?>) c).quiet();
-            return (RunnableFuture<T>) c;
-        }
+        /** A new task of {@code c}, its throwable kept in the future. */
+        private <T> RunnableFuture<T> task(Callable<T> c) { return new CallTask<>(name, c); }
 
         private <F extends Runnable> F start(F t) {
             try {

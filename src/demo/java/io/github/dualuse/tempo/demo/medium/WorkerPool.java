@@ -70,7 +70,7 @@ public final class WorkerPool {
             Demo.respond(x);
         }));
         try (t) {
-            Outcome o = out[0] = match(matcher, writer, notifier);
+            Outcome o = out[0] = match(t, matcher, writer, notifier);
             t.set(HIT, o.hit).set(CANCELLED, o.cancelled).set(REFUSED, o.refused);
             // A service would render right away, and the matches still running would show open (o). The demo
             // waits for the pools first, before the trace closes, so that they have ended and show how they
@@ -85,7 +85,7 @@ public final class WorkerPool {
     }
 
     /** The request handler. */
-    static Outcome match(ExecutorService matcher, ExecutorService writer, ExecutorService notifier) throws Exception {
+    static Outcome match(Tempo.Trace t, ExecutorService matcher, ExecutorService writer, ExecutorService notifier) throws Exception {
         Outcome o = new Outcome();
         // Scatter. Each submit makes a match task here, under the request: its queue wait runs from now to
         // the moment a pool thread begins it. The task is the one object Tempo allocates for it, and it is
@@ -93,12 +93,14 @@ public final class WorkerPool {
         List<Future<Boolean>> matches = new ArrayList<>();
         for (int shard = 0; shard < SHARDS; shard++) {
             int n = shard;
-            matches.add(matcher.submit(() -> matchShard(n)));
+            Future<Boolean> f = matcher.submit(() -> matchShard(n));
+            ((Tempo.Task) f).set(SHARD, n); // the future is the task itself: a number on it, set at the submit
+            matches.add(f);
         }
 
         // Gather. The request thread blocks here; waiting() tells the viewers so: they draw the join as
         // a wait, not as work of main, and follow the critical path across into the task it waits for.
-        try (Tempo.Span join = Tempo.span(JOIN).waiting()) {
+        try (Tempo.Span join = t.span(JOIN).waiting()) {
             for (int n = 0; n < SHARDS && o.hit < 0; n++) {
                 if (matches.get(n).get()) o.hit = n;
             }
@@ -133,22 +135,21 @@ public final class WorkerPool {
             }
         }
 
-        try (Tempo.Span flush = Tempo.span(FLUSH).waiting()) {
+        try (Tempo.Span flush = t.span(FLUSH).waiting()) {
             for (Future<?> f : pending) f.get();
         }
         return o;
     }
 
     /**
-     * One shard, on a pool thread. Inside a task, Tempo.current() is the task's span: the explicit way to
-     * put a number on it from code that was handed no span. The load span nests under it.
+     * One shard, on a pool thread. It is handed no handle: the load opens a trace of its own, which inside
+     * the task is a nested Trace Block under the task's span.
      */
     static boolean matchShard(int shard) {
-        Tempo.current().set(SHARD, shard);
         if (shard % 2 == 0) {
             Demo.cpu(TimeUnit.MILLISECONDS.toMicros(TASK_MS));          // in memory: compute only
         } else {
-            try (Tempo.Span load = Tempo.span(LOAD)) {
+            try (Tempo.Trace load = Tempo.trace(LOAD)) {
                 Demo.io(LOAD_MS);                                       // cold: blocks, off CPU
             }
             Demo.cpu(TimeUnit.MILLISECONDS.toMicros(TASK_MS - LOAD_MS));
@@ -224,7 +225,7 @@ public final class WorkerPool {
         Demo.say("store: the writer was full, so one write ran on " + request + " itself; notify: the full pool refused one (c).");
     }
 
-    /** The shard a match ran for (set by the task's body), or -1 for a match that never ran. */
+    /** The shard a match ran for (set on the task at its submit). */
     static long shard(Tempo.SpanView v) {
         return Demo.attribute(v, SHARD);
     }

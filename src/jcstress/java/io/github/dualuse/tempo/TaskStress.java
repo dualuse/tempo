@@ -68,7 +68,7 @@ public final class TaskStress {
 
         @Actor
         public void worker(II_Result r) {
-            Tempo.Span s = task.tryBegin();
+            Tempo.Span s = task.begin();
             r.r1 = s == null ? 0 : 1;
             if (s != null) s.close();
         }

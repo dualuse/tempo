@@ -9,8 +9,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -34,9 +36,8 @@ import java.util.concurrent.ThreadPoolExecutor;
  * each trace twice. {@link Tempo.Trace#total} gives the queue wait of all loads and of all matches in one
  * call each; {@link Tempo.Trace#forEachSpan} walks every task and sums what a {@link Tempo.SpanView} says
  * about it: its run time, its CPU time and the thread it ran on. A table and a verdict close the output.
- * The tasks are made with {@code Tempo.callable} and {@code Tempo.runnable} rather than through an
- * executor, so that each carries the pool's load at its submit. It builds on {@code WorkerPool} (tasks,
- * queue wait, CPU per task).
+ * The tasks are made with {@code Tempo.runnable} rather than through an executor, so that each carries
+ * the pool's load at its submit. It builds on {@code WorkerPool} (tasks, queue wait, CPU per task).
  * Save the output once, so every view below reads the same run:
  *
  * <pre>
@@ -154,25 +155,27 @@ public final class PoolDiagnosis {
         }));
         try (t) {
             t.set(POOLS, pools);     // tells the layouts apart in a viewer
-            List<Future<Future<?>>> pending = new ArrayList<>();
+            List<Future<?>> pending = new ArrayList<>();
+            Queue<Future<?>> matched = new ConcurrentLinkedQueue<>();
             for (int c = 0; c < CANDIDATES; c++) {
                 // The pool's busy threads and queue depth at submit: tools/tempo --pools draws them as
                 // pool-wide gauges, so one trace shows how full the pool was for everyone.
-                Tempo.CallableTask<Future<?>> load = Tempo.callable(LOAD, () -> {
+                Tempo.RunnableTask load = Tempo.runnable(LOAD, () -> {
                     Demo.io(LOAD_MS);
                     // Still inside the load task: the match it submits nests under this load.
                     Tempo.RunnableTask m = Tempo.runnable(MATCH, () -> Demo.cpu(MATCH_MICROS));
                     m.set(ACTIVE, matches.getActiveCount()).set(QUEUED, matches.getQueue().size());
+                    matched.add(m); // the task is its own future, kept before its load's future completes
                     matches.execute(m);
-                    return m; // the task is its own future
                 });
                 load.set(ACTIVE, loads.getActiveCount()).set(QUEUED, loads.getQueue().size());
-                loads.submit(load);
+                loads.execute(load);
                 pending.add(load);
             }
             // A future completes only after its task's span closed, so the trace closes with no task open.
-            try (Tempo.Span join = Tempo.span(JOIN).waiting()) {
-                for (Future<Future<?>> f : pending) f.get().get();
+            try (Tempo.Span join = t.span(JOIN).waiting()) {
+                for (Future<?> f : pending) f.get();
+                for (Future<?> f : matched) f.get();
             }
         }
         return headers[0];

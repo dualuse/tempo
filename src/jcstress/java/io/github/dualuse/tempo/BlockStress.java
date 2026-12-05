@@ -19,6 +19,12 @@ import static org.openjdk.jcstress.annotations.Expect.FORBIDDEN;
  */
 public final class BlockStress {
 
+    /** A span under the calling thread's innermost open span, as a task's body opens one deep in its code. */
+    static Tempo.Span here(Tempo.Name n) {
+        Tempo.Lane l = Tempo.SLOT.get().current;
+        return l == null ? Tempo.NOOP : l.openSpan(n, 0);
+    }
+
     static final Tempo.Name N = Tempo.name("stress"), B = Tempo.name("stress-block");
 
     /** An open root lane with a nested Trace Block open on it, of {@code options}: its scope record. */
@@ -133,7 +139,7 @@ public final class BlockStress {
         final Tempo.Context ctx = context(512);
         final Tempo.Lane lane = lane(ctx);
         final Tempo.Scope block = block(lane, new Tempo.Options());
-        final Tempo.RunnableTask task = new Tempo.RunnableTask(lane, N, () -> Tempo.span(S).close());
+        final Tempo.RunnableTask task = new Tempo.RunnableTask(lane, N, () -> here(S).close());
 
         @Actor
         public void worker() {

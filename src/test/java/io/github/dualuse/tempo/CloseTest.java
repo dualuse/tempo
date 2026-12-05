@@ -57,7 +57,7 @@ class CloseTest {
         Trace t = Tempo.trace(SEARCH, opts().onClose(x -> seen.add("root")));
         Trace in = Tempo.trace(RERANK, new Options().onClose(x -> seen.add("rerank " + x.total(LOAD).count())));
         try (Trace inner = Tempo.trace(DECODE)) {   // no onClose of its own
-            Tempo.span(LOAD).close();
+            Here.span(LOAD).close();
         }
         assertEquals(List.of(), seen);
         in.close();
@@ -75,7 +75,7 @@ class CloseTest {
         }));
         Kept k = Kept.of(t);
         t.close();
-        assertSame(NOOP, Tempo.current());
+        assertSame(NOOP, Here.current());
         assertEquals(1, k.misuses());
 
         Trace s = Tempo.trace(SEARCH, opts().strict(true).onClose(x -> {
@@ -83,7 +83,7 @@ class CloseTest {
         }));
         AssertionError e = assertThrows(AssertionError.class, s::close);
         assertTrue(e.getMessage().startsWith("Tempo misuse: a printer threw"), e.getMessage());
-        assertSame(NOOP, Tempo.current());
+        assertSame(NOOP, Here.current());
     }
 
     /** The four forms, the name as the prefix, the digits, and DEFAULT on System.err. */
@@ -133,15 +133,15 @@ class CloseTest {
         assertEquals(List.of("stale"), closed); // its onClose ran as it was closed
         Kept k = Kept.of(t);
         assertEquals(1, t.misuses());
-        assertSame(t, Tempo.current());
+        assertSame(t, Here.current());
         t.close();
         assertEquals(TempoTest.lines("rerank 0+0"), TempoTest.tree(k)); // a root of its own, not nested in the stale one
-        assertSame(NOOP, Tempo.current());
+        assertSame(NOOP, Here.current());
 
         Tempo.trace(SEARCH, opts());
         AssertionError e = assertThrows(AssertionError.class, () -> Tempo.trace(RERANK, opts().strict(true).fresh()));
         assertTrue(e.getMessage().contains("stale trace closed"), e.getMessage());
-        Trace open = (Trace) Tempo.current(); // the new trace is open, and healed
+        Trace open = (Trace) Here.current(); // the new trace is open, and healed
         assertNotSame(NOOP, open);
         open.close();
     }
@@ -223,7 +223,7 @@ class CloseTest {
             a.close(); // its task still runs
             Trace b = Tempo.trace(RERANK, opts());
             assertSame(ctx, b.ctx());
-            two.submit(Tempo.runnable(JOIN, () -> Tempo.current().span(TempoTest.MATCH).close())).get(); // b's lane 1
+            two.submit(Tempo.runnable(JOIN, () -> Here.current().span(TempoTest.MATCH).close())).get(); // b's lane 1
             reused.countDown();
             f.get();
             assertEquals(List.of("", "", "0"), read);
@@ -247,7 +247,7 @@ class CloseTest {
             List<Throwable> thrown = new ArrayList<>();
             Trace a = Tempo.trace(SEARCH, opts());
             Future<?> f = one.submit(Tempo.runnable(LOAD, () -> {
-                Span task = Tempo.current(), x = task.span(TempoTest.MATCH);
+                Span task = Here.current(), x = task.span(TempoTest.MATCH);
                 x.close();
                 begun.countDown();
                 await(reused);
@@ -297,7 +297,7 @@ class CloseTest {
             }
             t.phase(LOAD);
             Trace in = Tempo.trace(RERANK);
-            Tempo.span(LOAD).close();
+            Here.span(LOAD).close();
             in.close();
             for (int i = 0; i < 3; i++) { // warms the scratch and the code
                 t.toHeader();

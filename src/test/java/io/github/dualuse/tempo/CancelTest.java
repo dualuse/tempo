@@ -1,6 +1,5 @@
 package io.github.dualuse.tempo;
 
-import io.github.dualuse.tempo.Tempo.CallableTask;
 import io.github.dualuse.tempo.Tempo.Name;
 import io.github.dualuse.tempo.Tempo.Options;
 import io.github.dualuse.tempo.Tempo.RunnableTask;
@@ -60,17 +59,17 @@ class CancelTest {
     void cancelReturnsWhetherItWon() {
         Trace t = traced();
         Kept tKept = Kept.of(t);
-        Task a = Tempo.task(MATCH), b = Tempo.task(LOAD), c = Tempo.task(DECODE);
+        Task a = Here.task(MATCH), b = Here.task(LOAD), c = Here.task(DECODE);
         clock.add(3);
         assertTrue(a.cancel());               // won: recorded as cancelled before it began
         assertFalse(a.cancel());              // ended already
         assertFalse(a.reject());
         assertTrue(b.reject());
-        Span s = c.tryBegin();
+        Span s = c.begin();
         assertFalse(c.cancel());              // lost: the task began, and runs
         s.close();
         assertFalse(c.cancel());
-        Task late = Tempo.task(MATCH), released = Tempo.task(MATCH);
+        Task late = Here.task(MATCH), released = Here.task(MATCH);
         t.close();
         assertEquals(0, tKept.misuses());
         assertEquals(lines(
@@ -81,8 +80,8 @@ class CancelTest {
                 "  match 3+0 handoff~0 unstarted",
                 "  match 3+0 handoff~0 unstarted"), tree(tKept));
         assertTrue(late.cancel());            // released: nothing recorded, and still the cancel wins
-        assertNull(late.tryBegin());
-        assertSame(NOOP, released.tryBegin()); // begun after release: recorded nowhere
+        assertNull(late.begin());
+        assertSame(NOOP, released.begin()); // begun after release: recorded nowhere
         assertFalse(released.cancel());
         assertEquals(0, tKept.misuses());
     }
@@ -91,16 +90,16 @@ class CancelTest {
     void beginAfterCancelIsTheCancelsWinNotMisuseAndBeginTwiceIsMisuse() {
         Trace t = traced();
         Kept tKept = Kept.of(t);
-        Task h = Tempo.task(MATCH);
+        Task h = Here.task(MATCH);
         assertTrue(h.cancel());
-        assertNull(h.tryBegin());             // the hand-written early return; no AssertionError under strict
-        assertNull(h.tryBegin());
+        assertNull(h.begin());             // the hand-written early return; no AssertionError under strict
+        assertNull(h.begin());
 
-        Task g = Tempo.task(LOAD);
-        Span s = g.tryBegin();
-        assertTrue(s.recording());
+        Task g = Here.task(LOAD);
+        Span s = g.begin();
+        assertTrue(Here.recording(s));
         s.close();
-        assertEquals("Tempo misuse: task begun twice", assertThrows(AssertionError.class, g::tryBegin).getMessage());
+        assertEquals("Tempo misuse: task begun twice", assertThrows(AssertionError.class, g::begin).getMessage());
         t.close();
         assertEquals(1, tKept.misuses());
         assertEquals(lines(
@@ -110,13 +109,11 @@ class CancelTest {
 
         Trace u = Tempo.trace(SEARCH, new Options().clock(clock));
         Kept uKept = Kept.of(u);
-        Task twice = Tempo.task(LOAD);
-        twice.tryBegin().close();
-        assertNull(twice.tryBegin());         // not strict: counted, and the work is not done twice
-        RunnableTask r = Tempo.runnable(MATCH, () -> { });
-        assertNull(r.tryBegin());             // a task with a body begins when it runs
+        Task twice = Here.task(LOAD);
+        twice.begin().close();
+        assertNull(twice.begin());         // not strict: counted, and the work is not done twice
         u.close();
-        assertEquals(2, uKept.misuses());
+        assertEquals(1, uKept.misuses());
     }
 
     @Test
@@ -125,7 +122,7 @@ class CancelTest {
         Kept tKept = Kept.of(t);
         AtomicInteger ran = new AtomicInteger();
         RunnableTask r = Tempo.runnable(MATCH, ran::incrementAndGet);
-        CallableTask<Integer> c = Tempo.callable(LOAD, ran::incrementAndGet);
+        Tempo.CallTask<Integer> c = Here.callable(LOAD, ran::incrementAndGet);
         SupplierTask<Integer> s = Tempo.supplier(DECODE, ran::incrementAndGet);
         clock.add(4);
         assertTrue(r.cancel());
@@ -134,9 +131,9 @@ class CancelTest {
         assertTrue(r.isCancelled() && r.isDone() && c.isCancelled());
         assertNull(onThread("worker", () -> {
             r.run();                          // returns at once
-            CancellationException e = assertThrows(CancellationException.class, c::call);
+            c.run();
+            CancellationException e = assertThrows(CancellationException.class, s::get);
             assertEquals("Tempo task cancelled before it began", e.getMessage());
-            assertThrows(CancellationException.class, s::get);
         }));
         assertEquals(0, ran.get());
         assertThrows(CancellationException.class, r::get);
@@ -171,10 +168,10 @@ class CancelTest {
             Kept tKept = Kept.of(t);
             CountDownLatch running = new CountDownLatch(1), finish = new CountDownLatch(1);
             AtomicInteger ran = new AtomicInteger();
-            List<CallableTask<Integer>> tasks = new ArrayList<>();
+            List<Tempo.CallTask<Integer>> tasks = new ArrayList<>();
             for (int i = 0; i < 4; i++) {
                 int n = i;
-                CallableTask<Integer> task = Tempo.callable(MATCH, () -> {
+                Tempo.CallTask<Integer> task = Here.callable(MATCH, () -> {
                     if (n == 0) {
                         running.countDown();
                         finish.await();
@@ -215,19 +212,19 @@ class CancelTest {
      */
     @Test
     void theEarlyExitStopsTheWorkWithoutATraceToo() throws Exception {
-        assertSame(NOOP, Tempo.current());
+        assertSame(NOOP, Here.current());
         ThreadPoolExecutor pool = pool(1);
         try {
             CountDownLatch busy = new CountDownLatch(1), finish = new CountDownLatch(1);
             AtomicInteger ran = new AtomicInteger();
-            CallableTask<Integer> running = Tempo.callable(MATCH, () -> {
+            Tempo.CallTask<Integer> running = Here.callable(MATCH, () -> {
                 busy.countDown();
                 finish.await();
                 return ran.incrementAndGet();
             });
             pool.submit(running);
             assertTrue(busy.await(10, TimeUnit.SECONDS));
-            CallableTask<Integer> queued = Tempo.callable(MATCH, ran::incrementAndGet);
+            Tempo.CallTask<Integer> queued = Here.callable(MATCH, ran::incrementAndGet);
             RunnableTask viaFuture = Tempo.runnable(MATCH, ran::incrementAndGet);
             pool.submit(queued);
             Future<?> f = pool.submit((Runnable) viaFuture); // the pool's own future around the task
@@ -277,7 +274,7 @@ class CancelTest {
                         pool.execute(r);
                         task = r;
                     } else {
-                        CallableTask<Integer> c = Tempo.callable(MATCH, () -> {
+                        Tempo.CallTask<Integer> c = Here.callable(MATCH, () -> {
                             body.run();
                             return n;
                         });

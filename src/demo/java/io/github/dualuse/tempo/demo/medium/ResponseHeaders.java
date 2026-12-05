@@ -23,7 +23,7 @@ import java.util.concurrent.ThreadPoolExecutor;
  * <li>the ladder: one large trace at three limits, and {@code x=folded.dropped} counting what was left out;</li>
  * <li>{@code toLink(base)}: a link to a viewer given per call, here a self-hosted one;</li>
  * <li>a response built in the trace's {@code Options.onClose}, from the trace as it closes, while it still reads;</li>
- * <li>reading a trace in code: {@code forEachSpan} for the tree, {@code forEachTop} for the root's phases.</li>
+ * <li>reading a trace in code: {@code forEachSpan} for the tree, and among it the root's phases.</li>
  * </ul>
  *
  * <pre>
@@ -111,7 +111,7 @@ public final class ResponseHeaders {
             t.phase(DECODE);
             Demo.cpu(2_000); // parse the query
             t.phase(RERANK);
-            try (Tempo.Span load = Tempo.span(LOAD)) {
+            try (Tempo.Span load = t.span(LOAD)) {
                 Demo.io(3); // read the candidates
                 load.set(BYTES, 48_213);
             }
@@ -123,7 +123,7 @@ public final class ResponseHeaders {
                     return doc;
                 }));
             }
-            try (Tempo.Span join = Tempo.span(JOIN).waiting()) {
+            try (Tempo.Span join = t.span(JOIN).waiting()) {
                 for (Future<String> f : matches) hits.add(f.get());
                 join.set(HITS, hits.size());
             }
@@ -185,9 +185,10 @@ public final class ResponseHeaders {
 
         // The root's phases are what Runtime and Server-Timing print: a log line can use them too.
         List<String> phases = new ArrayList<>();
-        tempo.forEachTop((name, start, duration) -> {
-            phases.add(name.toString());
-            Demo.say(String.format(Locale.ROOT, "  phase %-22s %7.3f ms", name, ms(duration)));
+        tempo.forEachSpan(v -> {
+            if (!v.phase() || v.parent() != 0) return;
+            phases.add(v.name().toString());
+            Demo.say(String.format(Locale.ROOT, "  phase %-22s %7.3f ms", v.name(), ms(v.durationNanos())));
         });
 
         Demo.check(matches[0] == 4 && onPool[0] == 4, "the four match tasks ran on cpu-* threads, each after its queue wait");
@@ -206,14 +207,15 @@ public final class ResponseHeaders {
             for (int i = 0; i < SHARDS; i++) {
                 shards.add(indexer.submit(() -> {
                     for (int d = 0; d < DOCS_PER_SHARD; d++) {
-                        try (Tempo.Span tokenize = Tempo.span(TOKENIZE)) {   // under the shard task
+                        // The task's body has no handle: each tokenize is a nested Trace Block under the task's span.
+                        try (Tempo.Trace tokenize = Tempo.trace(TOKENIZE)) {
                             Demo.cpu(5);
                             tokenize.set(TERMS, 40 + d);
                         }
                     }
                 }));
             }
-            try (Tempo.Span join = Tempo.span(JOIN).waiting()) {
+            try (Tempo.Span join = t.span(JOIN).waiting()) {
                 for (Future<?> f : shards) f.get();
                 join.set(DOCS, SHARDS * DOCS_PER_SHARD);
             }

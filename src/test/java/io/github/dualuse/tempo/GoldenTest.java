@@ -246,16 +246,16 @@ class GoldenTest {
             Trace t = s.cpu(-1).on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(true)));
             Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span root = t;
-            Span describe = s.cpu(0).on(0, 50, () -> root.span(DESCRIBE).cpu());
-            Task infer1 = s.on(0, 100, () -> Tempo.task(INFER)), infer2 = s.on(0, 140, () -> Tempo.task(INFER));
+            Span describe = s.cpu(0).on(0, 50, () -> Tempo.trace(DESCRIBE)); // measured: a nested Trace Block
+            Task infer1 = s.on(0, 100, () -> Here.task(INFER)), infer2 = s.on(0, 140, () -> Here.task(INFER));
 
             Span i1 = s.cpu(0).on(1, 220, infer1::begin);
-            Span encode = s.cpu(0).on(1, 230, () -> i1.span(ENCODE).cpu());
+            Span encode = s.cpu(0).on(1, 230, () -> Tempo.trace(ENCODE));
             s.cpu(990).run(1, 1230, encode::close);
-            Task load = s.on(1, 1300, () -> Tempo.task(LOAD));
+            Task load = s.on(1, 1300, () -> Here.task(LOAD));
             Span l = s.cpu(0).on(2, 1330, load::begin);
             s.cpu(50).run(2, 2130, l::close);
-            Task match = s.on(1, 2200, () -> Tempo.task(MATCH));
+            Task match = s.on(1, 2200, () -> Here.task(MATCH));
             s.cpu(4800).run(1, 5220, i1::close);
             Span m = s.cpu(0).on(1, 5300, match::begin); // its own thread again: a child that ends after its parent
             s.cpu(880).run(1, 6200, m::close);
@@ -266,10 +266,10 @@ class GoldenTest {
             s.run(0, 14000, fingerprint::close);
             s.cpu(1200).run(0, 30050, describe::close);
             Span rerank = s.on(0, 30100, () -> root.span(RERANK));
-            Task load2 = s.on(0, 30110, () -> Tempo.task(LOAD));
+            Task load2 = s.on(0, 30110, () -> Here.task(LOAD));
             Span l2 = s.cpu(0).on(2, 30110, load2::begin);
             s.cpu(300).run(2, 34110, l2::close);
-            Task match2 = s.on(0, 34200, () -> Tempo.task(MATCH));
+            Task match2 = s.on(0, 34200, () -> Here.task(MATCH));
             Span m2 = s.cpu(0).on(1, 34207, match2::begin);
             s.cpu(2950).run(1, 37207, m2::close);
             s.run(0, 39100, rerank::close);
@@ -284,18 +284,18 @@ class GoldenTest {
             Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(true)));
             Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span rerank = s.on(0, 1000, () -> t.span(RERANK));
-            Task a = s.on(0, 1010, () -> Tempo.task(LOAD)), b = s.on(0, 1020, () -> Tempo.task(LOAD)),
-                    c = s.on(0, 1030, () -> Tempo.task(LOAD)), d = s.on(0, 1040, () -> Tempo.task(LOAD));
+            Task a = s.on(0, 1010, () -> Here.task(LOAD)), b = s.on(0, 1020, () -> Here.task(LOAD)),
+                    c = s.on(0, 1030, () -> Here.task(LOAD)), d = s.on(0, 1040, () -> Here.task(LOAD));
             Span la = s.cpu(0).on(1, 1025, a::begin);
             Span lb = s.cpu(0).on(2, 1040, b::begin);
             s.cpu(150).run(2, 4040, lb::close);
             s.cpu(200).run(1, 5025, la::close);
-            Span ld = s.cpu(0).on(1, 5040, () -> d.tryBegin().cancel()); // cancelled while running
+            Span ld = s.cpu(0).on(1, 5040, () -> d.begin().flag(Tempo.CANCELLED)); // cancelled while running, as a cancelled future marks it
             s.cpu(100).run(1, 7540, ld::close);
-            Task e = s.on(0, 5100, () -> Tempo.task(MATCH));
+            Task e = s.on(0, 5100, () -> Here.task(MATCH));
             Span me = s.cpu(0).on(3, 5140, e::begin);
             s.cpu(5900).run(3, 11140, me::close);
-            s.on(0, 8100, () -> Tempo.task(MATCH)); // never started
+            s.on(0, 8100, () -> Here.task(MATCH)); // never started
             s.cpu(-1).run(0, 9030, c::cancel);           // cancelled before it started
             s.run(0, 28000, rerank::close);
             Span encode = s.on(0, 28100, () -> t.span(ENCODE));
@@ -319,10 +319,10 @@ class GoldenTest {
             s.run(0, 0, () -> root.set(Tempo.name("bytes read"), 512).set(snake, 1));
             Span grosse = s.on(0, 10, () -> root.span(Tempo.name("Größe")));
             s.run(0, 1010, grosse::close);
-            Task h1 = s.on(0, 1100, () -> Tempo.task(Tempo.name("日本語")));
+            Task h1 = s.on(0, 1100, () -> Here.task(Tempo.name("日本語")));
             Span w1 = s.on(1, 1100, h1::begin);
             s.run(1, 2100, w1::close);
-            Task h2 = s.on(0, 2200, () -> Tempo.task(Tempo.name("🚀 launch")));
+            Task h2 = s.on(0, 2200, () -> Here.task(Tempo.name("🚀 launch")));
             Span w2 = s.on(2, 2200, h2::begin);
             s.run(2, 3200, w2::close);
             String[] small = {"?", "a.b-c", "100%", "x:y;z/w=v", "snake_case"};
@@ -352,14 +352,14 @@ class GoldenTest {
             Span root = t;
             Span decode = s.on(0, 10, () -> root.span(DECODE));
             s.run(0, 4010, decode::close);
-            Task hd = s.on(0, 4100, () -> Tempo.task(DESCRIBE));
+            Task hd = s.on(0, 4100, () -> Here.task(DESCRIBE));
             Span d = s.on(1, 4100, hd::begin);
-            Task hi = s.on(1, 4150, () -> Tempo.task(INFER));
+            Task hi = s.on(1, 4150, () -> Here.task(INFER));
             Span i1 = s.on(1, 4200, () -> d.span(INFER));
             Span i2 = s.on(2, 4250, hi::begin);
-            Task he = s.on(1, 4300, () -> Tempo.task(ENCODE));
+            Task he = s.on(1, 4300, () -> Here.task(ENCODE));
             Span e = s.on(0, 4300, he::begin); // back on the request thread, which is inside the trace
-            Task hl = s.on(2, 4400, () -> Tempo.task(LOAD));
+            Task hl = s.on(2, 4400, () -> Here.task(LOAD));
             Span l = s.on(3, 4400, hl::begin);
             s.run(3, 5300, l::close);
             s.run(0, 6300, e::close);
@@ -367,7 +367,7 @@ class GoldenTest {
             s.run(2, 20250, i2::close);
             s.run(1, 24100, d::close);
             Span index = s.on(0, 24200, () -> root.span(INDEX));
-            Task hl2 = s.on(0, 24300, () -> Tempo.task(LOAD));
+            Task hl2 = s.on(0, 24300, () -> Here.task(LOAD));
             Span l2 = s.on(3, 24300, hl2::begin);
             s.run(3, 34300, l2::close);
             Span match = s.on(0, 34400, () -> index.span(MATCH));
@@ -383,8 +383,9 @@ class GoldenTest {
      * boundary; phases of a task on a pool thread; an unnamed span labelled only by its phases (the empty
      * name); a phase named after the fact; a span with two phases between two other phases of the root; and
      * a phase that a {@code done} naming another one ended ({@code ^mp}). The vector {@code phases} also has
-     * an attribute and a failure on a phase, which the API no longer writes: {@code phase} returns its span,
-     * so here they land on the root and on the unnamed span, and the value differs from the vector there.
+     * an attribute ({@code rows}) and a failure on a phase, which the API no longer writes ({@code phase}
+     * returns its span, and there is no phase handle): this test leaves those two out and checks the rest of
+     * the vector, which stays the format's contract as it is (the decoders still read all of it).
      */
     @Test
     void phases() {
@@ -392,24 +393,23 @@ class GoldenTest {
                 store = Tempo.name("store"), flush = Tempo.name("flush"), compress = Tempo.name("compress"),
                 write = Tempo.name("write"), open = Tempo.name("open"), copy = Tempo.name("copy"),
                 verify = Tempo.name("verify"), replay = Tempo.name("replay"), fetch = Tempo.name("fetch"),
-                apply = Tempo.name("apply"), check = Tempo.name("check"), seal = Tempo.name("seal"),
-                rows = Tempo.name("rows");
+                apply = Tempo.name("apply"), check = Tempo.name("check"), seal = Tempo.name("seal");
         try (Script s = new Script("phases")) {
             Trace t = s.on(0, 0, () -> Tempo.trace(batch, s.options().cpu(false)));
             Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span root = t;
-            s.run(0, 100, () -> root.phase(parse).set(rows, 1200));
+            s.run(0, 100, () -> root.phase(parse));                    // the vector's phase attribute: left out
             Span r = s.on(0, 150, () -> root.span(read));
             s.run(0, 600, () -> root.phase(store));                     // read crosses this boundary
             s.run(0, 900, r::close);
-            Task h = s.on(0, 950, () -> Tempo.task(flush));
+            Task h = s.on(0, 950, () -> Here.task(flush));
             Span w = s.on(1, 1000, h::begin);
             s.run(1, 1000, () -> w.phase(compress));
             s.run(1, 1500, () -> w.phase(write));
             s.run(0, 1800, root::done);
-            Span u = s.on(0, 1900, () -> root.span());
+            Span u = s.on(0, 1900, () -> root.span(""));
             s.run(0, 1900, () -> u.phase(open));
-            s.run(0, 2000, () -> u.phase(copy).fail());
+            s.run(0, 2000, () -> u.phase(copy));                       // the vector's failed phase: left out
             s.run(0, 2400, u::close);
             s.run(1, 2600, w::close);
             s.run(0, 2700, () -> root.done(verify));                    // from the last boundary, 1800
@@ -421,11 +421,11 @@ class GoldenTest {
             s.run(0, 2900, () -> root.done(seal));                      // another phase is open: misuse
             s.run(0, 3000, t::close);
             String phases = "v1;w=mwevdy54;T=http-3:pool-1;N=PUT_%2Fbatch:parse:read:store:flush:compress:write:verify::"
-                    + "open:copy:replay:fetch:apply:check:rows;S=00.0.2bc:f=1200/11.2s.dw^p/12.1e.ku/13.ci.xc^p/14.9q.18g@1~1e"
-                    + "/25.1e.dw^p/26.dw.uk^p/17.nm.p0^p/18.2s.dw^f/29.0.2s^p/2a.2s.b4^p/1b.nm.14/2c.0.u^p/2d.u.a^p/1e.2s.1e^mp;e=f";
+                    + "open:copy:replay:fetch:apply:check;S=00.0.2bc/11.2s.dw^p/12.1e.ku/13.ci.xc^p/14.9q.18g@1~1e"
+                    + "/25.1e.dw^p/26.dw.uk^p/17.nm.p0^p/18.2s.dw/29.0.2s^p/2a.2s.b4^p/1b.nm.14/2c.0.u^p/2d.u.a^p/1e.2s.1e^mp;e=f";
             assertHeader("phases", phases, s.render(3000, kept));
-            assertEquals(golden("phases").replace("00.0.2bc/11.2s.dw^p:f=1200", "00.0.2bc:f=1200/11.2s.dw^p")
-                    .replace("18.2s.dw/", "18.2s.dw^f/").replace("2a.2s.b4^fp", "2a.2s.b4^p"), phases); // the vector, but for those two
+            assertEquals(golden("phases").replace(":rows;S=", ";S=").replace("^p:f=1200/", "^p/").replace("^fp/", "^p/"),
+                    phases); // the vector, its phase attribute (and the name of its key) and its failed phase left out
             WireDecoder.decode(phases);
             assertEquals(1, s.on(0, 3000, t::misuses));
         }
@@ -499,7 +499,7 @@ class GoldenTest {
             s.run(0, 14200, () -> root.span(DESCRIBE));
             s.run(0, 14200, () -> root.span(DECODE).fail()); // heals describe
             Span rerank = s.on(0, 14200, () -> root.span(RERANK)); // heals decode
-            Task h = s.on(0, 14300, () -> Tempo.task(LOAD));
+            Task h = s.on(0, 14300, () -> Here.task(LOAD));
             Span load = s.on(1, 14360, h::begin);
             s.run(0, 14400, () -> rerank.span(JOIN).waiting());
             assertHeader("failed-open", closest, s.render(61000, t));
@@ -527,24 +527,24 @@ class GoldenTest {
             Span root = t;
             Span decode = s.on(0, 120, () -> root.span(DECODE));
             s.run(0, 8420, decode::close);
-            Span describe = s.cpu(0).on(0, 8450, () -> root.span(DESCRIBE).cpu());
+            Span describe = s.cpu(0).on(0, 8450, () -> Tempo.trace(DESCRIBE)); // measured: a nested Trace Block
             s.cpu(40100).run(0, 49650, describe::close);
-            Task fingerprint = s.on(0, 8460, () -> Tempo.task(FINGERPRINT));
+            Task fingerprint = s.on(0, 8460, () -> Here.task(FINGERPRINT));
             Span f = s.cpu(0).on(1, 8770, fingerprint::begin);
             s.cpu(22000).run(1, 31670, f::close);
             Span index = s.cpu(-1).on(0, 49700, () -> root.span(INDEX).set(K, 40));
             s.run(0, 80200, index::close);
             Span rerank = s.on(0, 80250, () -> root.span(RERANK));
-            Task load1 = s.on(0, 80300, () -> Tempo.task(LOAD)), load2 = s.on(0, 80310, () -> Tempo.task(LOAD)),
-                    match1 = s.on(0, 86500, () -> Tempo.task(MATCH)), match2 = s.on(0, 94000, () -> Tempo.task(MATCH));
+            Task load1 = s.on(0, 80300, () -> Here.task(LOAD)), load2 = s.on(0, 80310, () -> Here.task(LOAD)),
+                    match1 = s.on(0, 86500, () -> Here.task(MATCH)), match2 = s.on(0, 94000, () -> Here.task(MATCH));
             // cpu-2 begins before io-1, so the thread table reads http-7, cpu-1, cpu-2, io-1
-            Span m1 = s.cpu(0).on(1, 86520, () -> match1.tryBegin().set(SCORE, 0.83));
+            Span m1 = s.cpu(0).on(1, 86520, () -> match1.begin().set(SCORE, 0.83));
             s.cpu(9350).run(1, 95920, m1::close);
-            Span m2 = s.cpu(0).on(2, 94015, () -> match2.tryBegin().set(SCORE, 0.41));
+            Span m2 = s.cpu(0).on(2, 94015, () -> match2.begin().set(SCORE, 0.41));
             s.cpu(8700).run(2, 102815, m2::close);
-            Span l1 = s.cpu(-1).on(3, 80345, () -> load1.tryBegin().set(BYTES, 48213));
+            Span l1 = s.cpu(-1).on(3, 80345, () -> load1.begin().set(BYTES, 48213));
             s.run(3, 86445, l1::close);
-            Span l2 = s.on(3, 86510, () -> load2.tryBegin().fail());
+            Span l2 = s.on(3, 86510, () -> load2.begin().fail());
             s.run(3, 93910, l2::close);
 
             // load: begins every 1500 from 94440 to the slowest (4100) submitted at 124400, then every 1850
@@ -552,7 +552,7 @@ class GoldenTest {
             for (int i = 0; i < 36; i++) {
                 long begin = i <= 20 ? 94440 + 1500 * i : 128900 + 1850 * (i - 21), wait = i == 35 ? 400 : 40;
                 long dur = i == 20 ? 4100 : i == 35 ? 600 : 1450;
-                Task h = s.on(0, begin - wait, () -> Tempo.task(LOAD));
+                Task h = s.on(0, begin - wait, () -> Here.task(LOAD));
                 Span l = s.cpu(i == 0 ? 0 : -1).on(3, begin, h::begin);
                 s.cpu(i == 0 ? 2100 : -1).run(3, begin + dur, l::close);
             }
@@ -565,7 +565,7 @@ class GoldenTest {
                 long begin = thread == 1 ? cpu1[k] : k == 0 ? 102860 : 107000 + 4100 * (k - 1);
                 long wait = thread == 2 && k == 0 ? 60 : 24;
                 long dur = thread == 1 ? (k == 13 ? 9400 : k == 17 ? 2100 : 4000) : k == 0 ? 4100 : 4000;
-                Task h = s.on(0, begin - wait, () -> Tempo.task(MATCH));
+                Task h = s.on(0, begin - wait, () -> Here.task(MATCH));
                 Span m = s.cpu(0).on(thread, begin, h::begin);
                 s.cpu(thread == 2 && k == 0 ? dur - 700 : dur).run(thread, begin + dur, m::close);
             }

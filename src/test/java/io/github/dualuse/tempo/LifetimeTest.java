@@ -60,10 +60,10 @@ class LifetimeTest {
         clock.add(2);
         s.span(LOAD).close(); // cut off
         s.done();
-        Task h = Tempo.task(MATCH).set(SCORE, 3);
+        Task h = Here.task(MATCH).set(SCORE, 3);
         clock.add(1);
         assertNull(onThread("worker-1", () -> {
-            try (Span w = h.tryBegin()) {
+            try (Span w = h.begin()) {
                 w.set(BYTES, 9);
                 clock.add(4);
             }
@@ -102,9 +102,9 @@ class LifetimeTest {
     void releaseReturnsEveryChunkAndKeepsOnlyLaneShells() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE));
         for (int i = 0; i < 2_000; i++) t.span(LOAD).set(BYTES, i).close();
-        Task h = Tempo.task(MATCH);
+        Task h = Here.task(MATCH);
         assertNull(onThread("worker-1", () -> {
-            try (Span w = h.tryBegin()) {
+            try (Span w = h.begin()) {
                 for (int i = 0; i < 1_000; i++) w.span(LOAD).set(BYTES, i).close();
             }
         }));
@@ -132,7 +132,7 @@ class LifetimeTest {
                 List<Future<?>> fs = new ArrayList<>();
                 for (int i = 0; i < 8; i++) {
                     fs.add(pool.submit(Tempo.runnable(MATCH, () -> {
-                        for (int j = 0; j < 4; j++) Tempo.current().span(LOAD).set(BYTES, j).close();
+                        for (int j = 0; j < 4; j++) Here.current().span(LOAD).set(BYTES, j).close();
                     })));
                 }
                 for (Future<?> f : fs) f.get();
@@ -287,9 +287,9 @@ class LifetimeTest {
                 recent.set(k % recent.length(), t);
                 List<Future<?>> fs = new ArrayList<>();
                 for (int i = 0; i < tasks; i++) {
-                    Task h = Tempo.task(MATCH).set(STAMP, stamp);
+                    Task h = Here.task(MATCH).set(STAMP, stamp);
                     fs.add(pool.submit(() -> {
-                        Span w = h.tryBegin();
+                        Span w = h.begin();
                         w.set(STAMP, stamp);
                         for (int j = 0; j < spans; j++) w.span(LOAD).set(STAMP, stamp).close();
                         w.close();
@@ -297,8 +297,8 @@ class LifetimeTest {
                     }));
                 }
                 RunnableTask late = Tempo.runnable(MATCH, () -> {
-                    if (Tempo.current() != NOOP) throw new AssertionError("a task began after release");
-                    Tempo.current().span(LOAD).set(STAMP, -1).close();
+                    if (Here.current() != NOOP) throw new AssertionError("a task began after release");
+                    Here.current().span(LOAD).set(STAMP, -1).close();
                 });
                 fs.get(0).get(); // the rest straggle past the release
                 t.close();
@@ -361,21 +361,21 @@ class LifetimeTest {
             Kept tKept = Kept.of(t);
             int n = 3_000;
             Task[] hs = new Task[n];
-            for (int i = 0; i < n; i++) hs[i] = Tempo.task(MATCH);
-            Task first = Tempo.task(DECODE);
+            for (int i = 0; i < n; i++) hs[i] = Here.task(MATCH);
+            Task first = Here.task(DECODE);
             AtomicReference<Tempo.Lane> lane = new AtomicReference<>();
             AtomicBoolean done = new AtomicBoolean();
             AtomicReference<Throwable> failed = new AtomicReference<>();
             Thread writer = new Thread(() -> {
-                first.tryBegin().close(); // registers the lane
+                first.begin().close(); // registers the lane
                 lane.set(t.ctx().lanesById()[1]);
                 for (Task h : hs) {
-                    Span w = h.tryBegin();
+                    Span w = h.begin();
                     Span x = w.span(LOAD);
                     x.fail();
                     x.set(BYTES, 1);
                     x.close();
-                    Task late = Tempo.task(DECODE); // its record at the submit is on this lane
+                    Task late = Here.task(DECODE); // its record at the submit is on this lane
                     w.close();
                     late.set(SCORE, 2); // late: an active period of its own
                 }
@@ -421,8 +421,8 @@ class LifetimeTest {
         ExecutorService pool = TempoTest.worker("worker-1");
         try {
             Trace t = Tempo.trace(SEARCH, opts());
-            Task a = Tempo.task(MATCH), b = Tempo.task(MATCH), c = Tempo.task(MATCH);
-            pool.submit(() -> a.tryBegin().close()).get();
+            Task a = Here.task(MATCH), b = Here.task(MATCH), c = Here.task(MATCH);
+            pool.submit(() -> a.begin().close()).get();
             Tempo.Lane l = t.ctx().lanesById()[1];
 
             int idle = l.state();
@@ -434,7 +434,7 @@ class LifetimeTest {
             pool.submit(open::close).get();
 
             idle = l.state();
-            pool.submit(() -> c.tryBegin().close()).get(); // a whole task: IDLE before and after, a new epoch
+            pool.submit(() -> c.begin().close()).get(); // a whole task: IDLE before and after, a new epoch
             assertEquals(idle & Tempo.Lane.KIND, l.state() & Tempo.Lane.KIND);
             assertTrue(Tempo.Shape.of(l, idle).live);
             assertFalse(Tempo.Shape.of(l).live);
@@ -456,12 +456,12 @@ class LifetimeTest {
         try {
             for (int i = 0; i < 5_000; i++) {
                 Trace t = Tempo.trace(SEARCH);
-                Task h = Tempo.task(MATCH);
+                Task h = Here.task(MATCH);
                 t.close();
                 AtomicBoolean go = new AtomicBoolean();
                 Future<Boolean> task = pool.submit(() -> {
                     while (!go.get()) Thread.onSpinWait();
-                    Span s = h.tryBegin();
+                    Span s = h.begin();
                     s.span(LOAD).set(BYTES, 1).close();
                     s.close();
                     s.set(BYTES, 2);

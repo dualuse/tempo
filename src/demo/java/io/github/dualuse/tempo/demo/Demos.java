@@ -39,7 +39,7 @@ public final class Demos {
     static final List<Entry> ALL = Arrays.asList(
             new Entry("simple", "FirstTrace", "a trace, spans opened with static calls, and the four response headers"),
             new Entry("simple", "StopwatchSteps", "phases, times measured elsewhere, an unnamed span, Runtime/Server-Timing"),
-            new Entry("simple", "AttributesAndFailures", "numbers on spans, failed and cancelled work, Tempo.current() in a helper"),
+            new Entry("simple", "AttributesAndFailures", "numbers on spans, failures, shared code with and without a handle"),
 
             new Entry("medium", "LimitAndCutOff", "a limit as a safety net, a runaway loop cut off past it, headers folded at output"),
             new Entry("medium", "WorkerPool", "Tempo.executor: queue wait, CPU time, caller-runs, rejection, Future.cancel"),

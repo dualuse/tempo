@@ -285,33 +285,22 @@ public class TempoBenchmark {
         return System.nanoTime();
     }
 
+    /** A recorded span on the trace's handle, {@code t.span(name)}: cost promise 1 (0 B) and 4 (at most 6.4 times {@link #baselineNanoTime()}). */
     @Benchmark
     public void span(Cycling s) {
         s.cycled().span(CHILD).close();
     }
 
-    /**
-     * A recorded span through the static API, which finds its parent through the ThreadLocal: cost promise
-     * 1 (0 B) and 4 (at most 6.4 times {@link #baselineNanoTime()}).
-     */
-    @Benchmark
-    public void spanStatic(Cycling s) {
-        s.cycled(); // cycles the trace like the others
-        Tempo.span(CHILD).close();
-    }
-
-    /** {@link #spanStatic} in traces of 10,000 and 100,000 spans: a lane that grows allocates nothing per span once warm. */
+    /** {@link #span} in traces of 10,000 and 100,000 spans: a lane that grows allocates nothing per span once warm. */
     @Benchmark
     public void spanLarge(Large s) {
-        s.cycled();
-        Tempo.span(CHILD).close();
+        s.cycled().span(CHILD).close();
     }
 
-    /** The compact form, {@code Tempo.run(name, body)}: a recorded span around a body that does nothing. */
+    /** The body form, {@code t.span(name, body)}: a recorded span around a body that does nothing. */
     @Benchmark
-    public void run(Cycling s) {
-        s.cycled();
-        Tempo.run(CHILD, BODY);
+    public void spanBody(Cycling s) {
+        s.cycled().span(CHILD, BODY);
     }
 
     @Benchmark
@@ -341,11 +330,11 @@ public class TempoBenchmark {
         s.cycled().set(KEY, 42L);
     }
 
-    /** Submit side of a drawn task: its record and the one {@code Task} object (cost promise 2). */
+    /** Submit side of a drawn task: its record and the one {@code RunnableTask} object (cost promise 2). */
     @Benchmark
     public Tempo.Task task(CyclingTwice s) {
         s.cycled();
-        return Tempo.task(CHILD);
+        return Tempo.runnable(CHILD, NOTHING);
     }
 
     /**
@@ -365,13 +354,6 @@ public class TempoBenchmark {
     @Benchmark
     public void taskCutOff(PastLimit s) {
         Tempo.runnable(CHILD, NOTHING).run();
-    }
-
-    /** A drawn callable task called on the submitting thread: one {@code CallableTask}, which is also its future. */
-    @Benchmark
-    public Integer callableInline(CyclingTwice s) throws Exception {
-        s.cycled();
-        return Tempo.callable(CHILD, ANSWER).call();
     }
 
     /** A drawn supplier task got on the submitting thread: one {@code SupplierTask}. */
@@ -398,16 +380,6 @@ public class TempoBenchmark {
         return EXECUTOR.submit(ANSWER);
     }
 
-    /**
-     * A {@code CallableTask} made by {@code Tempo.callable} and submitted to {@code Tempo.executor}: the
-     * executor hands the task itself to the pool, and returns it as the future, so one object (cost promise 2).
-     */
-    @Benchmark
-    public Future<Integer> executorCallableTask(CyclingTwice s) {
-        s.cycled();
-        return EXECUTOR.submit(Tempo.callable(CHILD, ANSWER));
-    }
-
     /** A duration measured elsewhere, added to the totals of its name: {@code s.add(name, nanos)}. */
     @Benchmark
     public Tempo.Span add(OneTrace s) {
@@ -415,13 +387,13 @@ public class TempoBenchmark {
     }
 
     /**
-     * A recorded span through the static API inside an open nested Trace Block: its scope is the
-     * lane's, so it costs what a span outside does, 0 B in steady state.
+     * A recorded span on the handle of an open nested Trace Block: its scope is the lane's, so it costs what a
+     * span outside does, 0 B in steady state.
      */
     @Benchmark
     public void spanInBlock(InBlock s) {
         s.cycle();
-        Tempo.span(CHILD).close();
+        s.block.span(CHILD).close();
     }
 
     /**
@@ -482,29 +454,21 @@ public class TempoBenchmark {
     public Tempo.Total blockTotal(Blocks s) {
         s.cycle();
         Tempo.Trace in = Tempo.trace(BLOCK);
-        Tempo.span(CHILD).close();
+        in.span(CHILD).close();
         in.close();
         return in.total(CHILD);
     }
 
     /**
-     * Cost promise 3: a span through the static API in a trace past its limit, cut off: two clock
-     * reads and an update of the totals of its name, 0 B, at most 6.4 times {@link #baselineNanoTime()}.
+     * Cost promise 3: a span in a trace past its limit, cut off: two clock reads and an update of the totals
+     * of its name, 0 B, at most 6.4 times {@link #baselineNanoTime()}.
      */
     @Benchmark
     public void spanCutOff(PastLimit s) {
-        Tempo.span(CHILD).close();
+        s.trace.span(CHILD).close();
     }
 
-    /** Explicit handle, a trace past its limit: a span cut off (two clock reads, an update of the totals). */
-    @Benchmark
-    public Tempo.Span cutOff(PastLimit s) {
-        Tempo.Span d = s.trace.span(CHILD);
-        d.close();
-        return d;
-    }
-
-    /** One read of the calling thread's CPU time, as taken at lane roots and by {@code Span.cpu()}. */
+    /** One read of the calling thread's CPU time, as taken at lane roots and nested Trace Blocks. */
     @Benchmark
     public long cpuTime() {
         return Tempo.Cpu.now();
@@ -522,7 +486,7 @@ public class TempoBenchmark {
         static final int SIZE = 16;
         @Param({"1000", "8000"})
         int cycle;
-        final AtomicReferenceArray<Tempo.Task> ring = new AtomicReferenceArray<>(SIZE);
+        final AtomicReferenceArray<Tempo.RunnableTask> ring = new AtomicReferenceArray<>(SIZE);
         long put, take; // each used by one side only
         Tempo.Trace trace;
         int used;
@@ -539,16 +503,16 @@ public class TempoBenchmark {
             return trace;
         }
 
-        void put(Tempo.Task h, Control c) {
+        void put(Tempo.RunnableTask h, Control c) {
             int i = (int) (put & (SIZE - 1));
             while (ring.get(i) != null) if (c.stopMeasurement) return;
             ring.lazySet(i, h);
             put++;
         }
 
-        Tempo.Task take(Control c) {
+        Tempo.RunnableTask take(Control c) {
             int i = (int) (take & (SIZE - 1));
-            Tempo.Task h;
+            Tempo.RunnableTask h;
             while ((h = ring.get(i)) == null) if (c.stopMeasurement) return null;
             ring.lazySet(i, null);
             take++;
@@ -557,19 +521,19 @@ public class TempoBenchmark {
 
     }
 
-    /** A drawn bare task, begun by hand on the worker: 64 B, the one {@code Task} (cost promise 2). */
+    /** A drawn task, queued and run on the worker: 80 B, the one {@code RunnableTask} (cost promise 2). */
     @Benchmark
     @Group("across")
     public void submit(Pipe p, Control c) {
         p.cycled();
-        p.put(Tempo.task(CHILD), c);
+        p.put(Tempo.runnable(CHILD, NOTHING), c);
     }
 
     @Benchmark
     @Group("across")
     public void work(Pipe p, Control c) {
-        Tempo.Task h = p.take(c);
-        if (h != null) h.tryBegin().close();
+        Tempo.RunnableTask h = p.take(c);
+        if (h != null) h.run();
     }
 
     /**
@@ -586,7 +550,7 @@ public class TempoBenchmark {
         public void setUp() {
             trace = Tempo.trace(ROOT, new Tempo.Options().headerBytes(1 << 16));
             for (int i = 0; i < 30; i++) {
-                try (Tempo.Span parent = Tempo.span(CHILD)) {
+                try (Tempo.Span parent = trace.span(CHILD)) {
                     for (int j = 0; j < 9; j++) {
                         Tempo.Span c = parent.span(j % 2 == 0 ? CHILD : KEY);
                         if (j % 3 == 0) c.set(KEY, 1000L * i + j);
@@ -640,7 +604,7 @@ public class TempoBenchmark {
         public void setUp() {
             trace = Tempo.trace(ROOT, UNLIMITED);
             for (int i = 0; i < rows / 10; i++) {
-                try (Tempo.Span parent = Tempo.span(CHILD)) {
+                try (Tempo.Span parent = trace.span(CHILD)) {
                     for (int j = 0; j < 9; j++) {
                         Tempo.Span c = parent.span(j % 2 == 0 ? CHILD : KEY);
                         if (j % 3 == 0) c.set(KEY, 1000L * i + j);

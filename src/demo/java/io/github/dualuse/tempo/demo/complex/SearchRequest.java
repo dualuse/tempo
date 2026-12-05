@@ -27,9 +27,10 @@ import java.util.function.Predicate;
  * running when the response goes out.
  *
  * <p>It shows the whole lifecycle in a service: a filter that starts every trace, with CPU time per task
- * on an opt-in ({@code tempo=1}), and times the routing before the handler; a handler that reaches the
- * request's span with {@code Tempo.current()} to mark its phases; tasks from the request thread and from a pool thread (the chain request → {@code io-N} → {@code
- * cpu-N}, with a queue wait on each hop), through {@code Tempo.executor} and as {@code Tempo.runnable}
+ * on an opt-in ({@code tempo=1}), and times the routing before the handler; a handler handed the
+ * trace's handle, which marks its phases on it; tasks from the request thread and from a pool thread (the
+ * chain request → {@code io-N} → {@code cpu-N}, with a queue wait on each hop), numbers set on a task where
+ * it is submitted, through {@code Tempo.executor} and as {@code Tempo.runnable}
  * task objects; blocking waits; a hot loop of spans, all of them rows within the limit; an early exit that takes
  * back every task that has not begun ({@code Task.cancel()} either wins, and the task never runs, or
  * loses to a task already running); a straggler; and the four response headers. It puts together what
@@ -122,7 +123,7 @@ public final class SearchRequest {
         try (t) {
             t.phase(ROUTING); // the time before the handler
             Demo.cpu(1_000); // authenticate, match the route
-            out[0] = handle(query);
+            out[0] = handle(t, query);
         }
         // The cold load still runs: what it records after the close is lost, its trace's lanes retired.
         return out[0];
@@ -131,9 +132,10 @@ public final class SearchRequest {
     /** Renders the four headers of {@code r} from its trace {@code s} as it closes, and keeps what the demo checks. */
     static void render(Response r, Tempo.Trace s) {
         r.scores = s.total(SCORE).count(); // first: tasks still running add to the totals and the rows while it reads
-        r.cutOff = s.cutOff();
         r.rows = Row.all(s);
-        s.forEachTop((name, start, dur) -> r.tops.add(name));
+        s.forEachSpan(v -> {
+            if (v.phase() && v.parent() == 0) r.tops.add(v.name()); // the root's phases, in start order
+        });
         r.runtime = s.toRuntime(3);
         r.serverTiming = s.toServerTiming();
         // Runtime and Server-Timing first, then the Tempo headers from what is left. The two should carry the same
@@ -149,12 +151,9 @@ public final class SearchRequest {
 
     /**
      * The handler. Each of its steps is a phase of the request's span, a part of the {@code Runtime}
-     * header. The filter opened that span and hands the handler nothing: {@code Tempo.current()} is the
-     * explicit way to reach it.
+     * header. The filter opened that span and hands the handler its handle.
      */
-    Response handle(String query) throws Exception {
-        Tempo.Span request = Tempo.current();
-
+    Response handle(Tempo.Trace request, String query) throws Exception {
         request.phase(DECODE);
         Demo.cpu(1_000);
 
@@ -163,7 +162,7 @@ public final class SearchRequest {
         // The task is made where it is submitted, and begins where the pool calls it. The request thread
         // blocks meanwhile, and says so: waiting() sets the join apart from run time.
         Future<Long> signature = fingerprints.submit(() -> Demo.cpu(1_500));
-        try (Tempo.Span w = Tempo.span(AWAIT).waiting()) {
+        try (Tempo.Span w = request.span(AWAIT).waiting()) {
             signature.get();
         }
 
@@ -173,17 +172,22 @@ public final class SearchRequest {
             return candidates();
         });
         int[] ids;
-        try (Tempo.Span w = Tempo.span(AWAIT).waiting()) {
+        try (Tempo.Span w = request.span(AWAIT).waiting()) {
             ids = found.get();
         }
         request.set(CANDIDATES, ids.length); // a number on the request
 
         request.phase(RERANK);
         Rerank rerank = new Rerank();
-        for (int id : ids) rerank.submit(LOAD, io, () -> load(rerank, id));
+        for (int id : ids) {
+            Tempo.RunnableTask load = rerank.submit(LOAD, io, () -> load(rerank, id));
+            if (load == null) continue;
+            load.set(BYTES, 4_096 + id % 512); // numbers on the task, set where it is submitted
+            if (id == COLD_ID) load.set(COLD, 1);
+        }
 
         List<Integer> hits = new ArrayList<>();
-        try (Tempo.Span w = Tempo.span(AWAIT).waiting()) {
+        try (Tempo.Span w = request.span(AWAIT).waiting()) {
             while (hits.size() < WANTED) {
                 Match m = rerank.results.poll(10, TimeUnit.SECONDS);
                 if (m == null) break;
@@ -207,30 +211,28 @@ public final class SearchRequest {
 
     /**
      * On {@code io-N}: reads one candidate, then submits a match of its data to {@code cpu}. It runs only
-     * if the early exit did not take its task back first. Inside a task, {@code Tempo.current()} is the
-     * task's span, the root of io-N's lane.
+     * if the early exit did not take its task back first. Its span, the root of io-N's lane, is the task's.
      */
     void load(Rerank rerank, int id) {
-        if (id == COLD_ID) {
-            Tempo.current().set(COLD, 1);
-            awaitColdStorage();
-        } else {
-            Demo.io(LOAD_MS);
-        }
-        Tempo.current().set(BYTES, 4_096 + id % 512);
-        // Submitted inside the load: the match's parent is this load, on another thread.
-        rerank.submit(MATCH, cpu, () -> match(rerank, id));
+        if (id == COLD_ID) awaitColdStorage();
+        else Demo.io(LOAD_MS);
+        // Submitted inside the load: the match's parent is this load, on another thread. Its similarity is
+        // known from the candidate's data, so it goes on the match's task here, at its submit.
+        double similarity = (id % 10) / 10.0;
+        Tempo.RunnableTask match = rerank.submit(MATCH, cpu, () -> match(rerank, id, similarity));
+        if (match != null) match.set(SIMILARITY, similarity);
     }
 
-    /** On {@code cpu-N}: a hot loop of one span per feature, each a row within the limit. */
-    void match(Rerank rerank, int id) {
+    /**
+     * On {@code cpu-N}: a hot loop of one score per feature, each a row within the limit. The task's body is
+     * handed no handle, so each score is a trace of its own: a nested Trace Block of the match.
+     */
+    void match(Rerank rerank, int id, double similarity) {
         for (int f = 0; f < FEATURES; f++) {
-            try (Tempo.Span s = Tempo.span(SCORE)) {
+            try (Tempo.Trace s = Tempo.trace(SCORE)) {
                 Demo.cpu(SCORE_MICROS);
             }
         }
-        double similarity = (id % 10) / 10.0;
-        Tempo.current().set(SIMILARITY, similarity);
         rerank.results.add(new Match(id, similarity));
     }
 
@@ -245,14 +247,15 @@ public final class SearchRequest {
         private final List<Tempo.RunnableTask> tasks = new ArrayList<>(); // guarded by this
         private boolean stopped;                                          // guarded by this
 
-        /** Submits a task to {@code pool} under the calling thread's innermost span, unless the request has stopped. */
-        synchronized void submit(Tempo.Name name, ThreadPoolExecutor pool, Runnable body) {
-            if (stopped) return;
+        /** Submits a task to {@code pool} under the calling thread's innermost span and returns it; null once the request has stopped. */
+        synchronized Tempo.RunnableTask submit(Tempo.Name name, ThreadPoolExecutor pool, Runnable body) {
+            if (stopped) return null;
             Tempo.RunnableTask task = Tempo.runnable(name, body);
             // The pool's queue length at submit: tools/tempo --pools draws it as the pool-wide signal.
             task.set(QUEUED, pool.getQueue().size());
             pool.execute(task);
             tasks.add(task); // the task is its own future
+            return task;
         }
 
         /**
@@ -297,7 +300,6 @@ public final class SearchRequest {
         int cancelled;
         Rerank leftBehind;
         List<Row> rows;                                  // the trace as it closed, read as SpanViews
-        int cutOff;
         long scores;                                     // its total of score
         final List<Tempo.Name> tops = new ArrayList<>(); // the root's phases
         String runtime, serverTiming, tempoTiming, tempoLink;
@@ -357,7 +359,7 @@ public final class SearchRequest {
 
         // The limit, 100,000 rows by default, is a safety net far above this request: nothing is cut off, and
         // every score span that ended is a row (those still open in a straggler are rows the totals skip).
-        Demo.check(r.cutOff == 0 && count(rows, v -> v.name == SCORE) >= r.scores,
+        Demo.check(count(rows, v -> v.name == SCORE) >= r.scores,
                 "within the limit nothing is cut off: every score span is a row");
         Demo.check(Demo.field(r.tempoTiming, "x") != null, "the header's ladder decides what fits and counts the rest in x=");
         int total = Demo.bytes(r.runtime) + Demo.bytes(r.serverTiming) + Demo.bytes(r.tempoTiming)

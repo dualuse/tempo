@@ -65,8 +65,8 @@ public final class NestedTraceBlocks {
         Rendered[] inside = new Rendered[1];
         Tempo.Trace t = Tempo.trace(GALLERY, Tempo.Options.DEFAULTS.onClose(x -> report(x, alone, inside[0], log)));
         try (t) {
-            try (Tempo.Span s = Tempo.span(INDEX)) {
-                try (Tempo.Span d = Tempo.span(DECODE)) { // the request's own decode, not the renderer's
+            try (Tempo.Span s = t.span(INDEX)) {
+                try (Tempo.Span d = s.span(DECODE)) {     // the request's own decode, not the renderer's
                     d.set("entries", 120);
                     Demo.cpu(200);
                 }
@@ -74,7 +74,7 @@ public final class NestedTraceBlocks {
             }
             inside[0] = Renderer.render(scale, PICTURES, log);
             for (int i = 0; i < PICTURES; i++) {
-                try (Tempo.Span c = Tempo.span(CHECK)) {
+                try (Tempo.Span c = t.span(CHECK)) {
                     c.set("picture", i);
                     Demo.cpu(50);
                 }
@@ -139,7 +139,7 @@ public final class NestedTraceBlocks {
             try (in) {
                 in.phase(READ);
                 for (int i = 0; i < pictures; i++) {
-                    try (Tempo.Span d = Tempo.span(DECODE)) {
+                    try (Tempo.Span d = in.span(DECODE)) {
                         d.set("picture", i);
                         Demo.cpu(100);
                     }
@@ -148,7 +148,7 @@ public final class NestedTraceBlocks {
                 for (int i = 0; i < pictures; i++) scaled.add(scale.submit(() -> Demo.cpu(150)));
                 for (Future<?> f : scaled) f.get();
                 in.phase(WRITE);
-                Tempo.run(STORE, () -> Demo.io(1));
+                in.span(STORE, () -> { Demo.io(1); });
                 r = new Rendered(in.total(DECODE).count(), in.total(SCALE).count()); // its own totals, read before it closes
             }
             return r;

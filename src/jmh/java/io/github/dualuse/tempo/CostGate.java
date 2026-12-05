@@ -40,30 +40,28 @@ import java.util.TreeMap;
  * <ol>
  * <li>0 B per recorded span in steady state. A recorded span takes its depth's handle, which its lane makes
  * once and recycles at every close; a handle allocated per span would grow with the cycle and show in
- * {@code perOp}. Gated: {@code span}, {@code spanStatic}, {@code spanNotInlined},
- * {@code run}, {@code phase}, {@code done}, {@code setLong}; and {@code spanLarge} in traces of 10,000 and
+ * {@code perOp}. Gated: {@code span}, {@code spanNotInlined}, {@code spanBody}, {@code phase},
+ * {@code done}, {@code setLong}; and {@code spanLarge} in traces of 10,000 and
  * 100,000 spans, whose lane grows its chunk directory, which its thread keeps for the next trace.
  * <li>One object per task: the task is the one allocation of its submit, drawn or cut off, and through
  * {@code Tempo.executor}, where it is also the future. Gated at the size of that object
- * (64-bit JVM, compressed oops), which carries the stamp of the scope it was submitted in: a {@code Task}
- * without a body, 64 B, a {@code SupplierTask} 72 B; a {@code RunnableTask} or {@code CallableTask}, which is
- * also its future, 80 B. Gated run on the
+ * (64-bit JVM, compressed oops), which carries the stamp of the scope it was submitted in: a {@code
+ * SupplierTask} 72 B; a {@code RunnableTask}, or the task of an executor's submit, which is also its future,
+ * 80 B. Gated run on the
  * submitting thread and, in the {@code across} groups, on a thread of its own, where a group op is half
- * a task. There the worker sets up its lane of each trace once: that per-trace setup is solved out of the
+ * a task: a {@code RunnableTask} queued and run on the worker. There the worker sets up its lane of each trace once: that per-trace setup is solved out of the
  * per-task figure and held to a ceiling of its own ({@code ACROSS_SETUP}, both threads together).
- * <li>A span past the limit through the static API, cut off and counted in the totals of its name ({@code
- * spanCutOff}: {@code Tempo.span(name).close()} in a trace past its limit), allocates nothing and
- * costs at most 6.4 times one clock read, gated as promise 4 is; {@code cutOff} does the same through a
- * span handle (allocation gated), and {@code taskCutOff} is a task cut off, its one object.
- * <li>A recorded span through the static API, {@code Tempo.span(name).close()}, costs at most 6.4 times
- * one clock read.
+ * <li>A span past the limit, cut off and counted in the totals of its name ({@code spanCutOff}: {@code
+ * t.span(name).close()} in a trace past its limit), allocates nothing and costs at most 6.4 times one
+ * clock read, gated as promise 4 is; {@code taskCutOff} is a task cut off, its one object.
+ * <li>A recorded span, {@code t.span(name).close()}, costs at most 6.4 times one clock read.
  * </ol>
  *
  * <p>Nested Trace Blocks keep the same promises with one open: a recorded span inside an open nested
  * Trace Block ({@code spanInBlock}) allocates nothing in steady state, a task in it ({@code taskInBlock})
  * its one {@code RunnableTask}, and a nested Trace Block opened and closed ({@code nestedTrace}) nothing: its
  * handle is its depth's, and its scope record is its depth's, reset at every push. The time of a span in a
- * nested Trace Block is reported beside {@code spanStatic}. A nested Trace Block called many times in one
+ * nested Trace Block is reported beside {@code span}. A nested Trace Block called many times in one
  * trace: {@code blockCallWithTask} (a call with a drawn task) is held to its task, and {@code addInBlock} (a
  * call with an {@code add}, an event per call) to nothing, both at 100 and 500 calls per trace. Their time
  * is held flat in the calls per trace ({@code
@@ -87,13 +85,13 @@ import java.util.TreeMap;
 public final class CostGate {
 
     static final double NOTHING = 0.01;  // B/op: allocates nothing
-    static final double TASK = 64, SUPPLIER_TASK = 72, RUNNABLE_TASK = 80; // B per task: one object (scope stamp, context, gen)
+    static final double SUPPLIER_TASK = 72, RUNNABLE_TASK = 80; // B per task: one object (scope stamp, context, gen)
     static final double NESTED = 0;      // B per nested Trace Block: its handle and scope record are pooled
     static final double SETUP = 1024;    // B per trace start + close
     static final double ACROSS_SETUP = 1024; // B per trace of the across groups: the submitter's trace and the worker's lane
     static final double ENCODE = 6 * 1024, RENDER = 24 * 1024; // B per render of the 300-span trace
     static final double SNAPSHOT_ROW = 80, HEADER_ROW = 250; // B per row of a large trace, per snapshot and per render
-    static final double SPAN_CUT_OFF = 6.4, SPAN_STATIC = 6.4; // times one clock read
+    static final double SPAN_CUT_OFF = 6.4, SPAN = 6.4; // times one clock read
     static final double FLAT = 1.5;      // times: an operation at the longer cycle to the same at the shorter
     static final double LINEAR = 13;     // times: a render of 100,000 rows to one of 10,000
     static final String BASELINE = "baselineNanoTime";
@@ -116,8 +114,8 @@ public final class CostGate {
 
     static final String P1 = "Promise 1: 0 B per recorded span, steady state",
             P2 = "Promise 2: one object per task",
-            P3 = "Promise 3: a static span past the limit allocates nothing and costs at most 6.4 clock reads",
-            P4 = "Promise 4: a recorded static span costs at most 6.4 clock reads",
+            P3 = "Promise 3: a span past the limit allocates nothing and costs at most 6.4 clock reads",
+            P4 = "Promise 4: a recorded span costs at most 6.4 clock reads",
             BLOCKS = "Nested Trace Blocks: one, and spans and adds in one, allocate nothing, a task itself;"
                     + " its cost flat in the calls",
             REST = "Allocation of the other operations, and the render ceilings",
@@ -125,30 +123,26 @@ public final class CostGate {
 
     static final List<Gate> GATES = List.of(
             new Gate(P1, "span", Unit.PER_OP, NOTHING),
-            new Gate(P1, "spanStatic", Unit.PER_OP, NOTHING),
             new Gate(P1, "spanNotInlined", Unit.PER_OP, NOTHING),
-            new Gate(P1, "run", Unit.PER_OP, NOTHING),
+            new Gate(P1, "spanBody", Unit.PER_OP, NOTHING),
             new Gate(P1, "phase", Unit.PER_OP, NOTHING),
             new Gate(P1, "done", Unit.PER_OP, NOTHING),
             new Gate(P1, "setLong", Unit.PER_OP, NOTHING),
             new Gate(P1, "spanLarge", Unit.PER_OP, NOTHING),
 
-            new Gate(P2, "task", Unit.PER_OP, TASK + NOTHING),
+            new Gate(P2, "task", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "supplierInline", Unit.PER_OP, SUPPLIER_TASK + NOTHING),
             new Gate(P2, "taskInline", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
-            new Gate(P2, "callableInline", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "taskCutOff", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "executorSubmit", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "executorCall", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
-            new Gate(P2, "executorCallableTask", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
-            new Gate(P2, "across", Unit.PER_OP, TASK / 2 + NOTHING),
+            new Gate(P2, "across", Unit.PER_OP, RUNNABLE_TASK / 2 + NOTHING),
             new Gate(P2, "across", Unit.SETUP_PER_TRACE, ACROSS_SETUP),
 
             new Gate(P3, "spanCutOff", Unit.PER_OP, NOTHING),
             new Gate(P3, "spanCutOff", Unit.TIMES_BASELINE, SPAN_CUT_OFF),
 
-            new Gate(P4, "spanStatic", Unit.TIMES_BASELINE, SPAN_STATIC),
-            new Gate(P4, "span", Unit.TIMES_BASELINE, -1),
+            new Gate(P4, "span", Unit.TIMES_BASELINE, SPAN),
 
             new Gate(BLOCKS, "spanInBlock", Unit.PER_OP, NOTHING),
             new Gate(BLOCKS, "spanInBlock", Unit.TIMES_BASELINE, -1),
@@ -160,7 +154,6 @@ public final class CostGate {
             new Gate(BLOCKS, "blockTotal", Unit.GROWTH, FLAT),
             new Gate(BLOCKS, "blockTotal", Unit.PER_OP, -1),
 
-            new Gate(REST, "cutOff", Unit.PER_OP, NOTHING),
             new Gate(REST, "add", Unit.PER_OP, NOTHING),
             new Gate(REST, "traceLifecycle", Unit.PER_TRACE, SETUP),
             new Gate(REST, "snapshotToHeader", Unit.PER_RENDER, ENCODE),

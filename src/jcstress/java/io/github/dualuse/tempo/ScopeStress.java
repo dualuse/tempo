@@ -20,6 +20,12 @@ import static org.openjdk.jcstress.annotations.Expect.FORBIDDEN;
  */
 public final class ScopeStress {
 
+    /** A span under the calling thread's innermost open span, as a task's body opens one deep in its code. */
+    static Tempo.Span here(Tempo.Name n) {
+        Tempo.Lane l = Tempo.SLOT.get().current;
+        return l == null ? Tempo.NOOP : l.openSpan(n, 0);
+    }
+
     static final Tempo.Name N = Tempo.name("stress"), B = Tempo.name("stress-block"), C = Tempo.name("stress-next"),
             X = Tempo.name("stress-x"), M = Tempo.name("stress-add");
 
@@ -52,7 +58,7 @@ public final class ScopeStress {
         {
             lane.openRoot(N, 0, -1);
             n = lane.nest(B, 0, Tempo.Options.DEFAULTS).stop();
-            task = new Tempo.RunnableTask(lane, N, () -> Tempo.span(X).close());
+            task = new Tempo.RunnableTask(lane, N, () -> here(X).close());
         }
 
         @Actor
@@ -184,10 +190,10 @@ public final class ScopeStress {
             ctx.scope.lane = root;
             root.openRoot(N, 0, -1);
             task = new Tempo.RunnableTask(root, N, () -> { // a span, then misuse: closed again, and a null name
-                Tempo.Span x = Tempo.span(X);
+                Tempo.Span x = here(X);
                 x.close();
                 x.close();
-                Tempo.span((String) null).close();
+                here((Tempo.Name) null).close(); // a null name: misuse
             });
         }
 

@@ -18,7 +18,7 @@ import java.util.Locale;
  * <p>It shows {@code Options.limit} as a safety net, {@code Options.headerBytes}, a hot loop of {@code
  * score} spans, all of them rows within the limit, the ladder folding them into the header at output, a
  * runaway loop of 20,000 scores of which those past the limit are cut off, {@code encode}, opened after
- * that, cut off too, {@code Trace.cutOff()}, and {@code t.total(score)}, which counts every score whatever
+ * that, cut off too, what was cut off as {@code x=} in the header, and {@code t.total(score)}, which counts every score whatever
  * the trace drew. The hot loop uses a {@code Tempo.name} constant, which needs no lookup per span.
  *
  * <pre>
@@ -97,38 +97,38 @@ public final class LimitAndCutOff {
         Tempo.Options options = Tempo.Options.DEFAULTS.limit(LIMIT).headerBytes(detail ? DETAILED_BYTES : COARSE_BYTES)
                 .onClose(t -> served[0] = new Served(t, thread));
         try (Tempo.Trace t = Tempo.trace(SEARCH, options)) {
-            search(query, detail);
+            search(t, query, detail);
         }
         return served[0];
     }
 
     /** The handler. Nothing in it depends on the options except the p99, which only a request that opted in pays for. */
-    static void search(String query, boolean detail) {
+    static void search(Tempo.Trace t, String query, boolean detail) {
         String[] terms = param(query, "q").split("\\+");
-        try (Tempo.Span p = Tempo.span(PARSE)) {
+        try (Tempo.Span p = t.span(PARSE)) {
             Demo.cpu(200);
             p.set(TERMS, terms.length);
         }
 
-        Tempo.run(LOAD, () -> {
+        try (Tempo.Span load = t.span(LOAD)) {
             for (int shard = 0; shard < SHARDS; shard++) {
-                try (Tempo.Span f = Tempo.span(FETCH)) {
+                try (Tempo.Span f = load.span(FETCH)) {
                     f.set(SHARD, shard);
                     Demo.io(2);
-                    try (Tempo.Span d = Tempo.span(DECODE)) {
+                    try (Tempo.Span d = f.span(DECODE)) {
                         Demo.cpu(100);
                     }
                 }
             }
-        });
+        }
 
         int candidates = "*".equals(terms[0]) ? ALL_DOCUMENTS : terms.length * CANDIDATES_PER_TERM;
         int[] scores = new int[candidates];
-        try (Tempo.Span r = Tempo.span(RANK)) {
+        try (Tempo.Span r = t.span(RANK)) {
             for (int i = 0; i < candidates; i++) {
                 // A hot loop: each score is a row while the trace is within its limit; past it, in the totals only.
                 // SCORE is a Tempo.name constant, so the loop looks nothing up.
-                try (Tempo.Span sc = Tempo.span(SCORE)) {
+                try (Tempo.Span sc = r.span(SCORE)) {
                     scores[i] = (int) Long.remainderUnsigned(Demo.cpu(1), 1000);
                 }
             }
@@ -137,7 +137,7 @@ public final class LimitAndCutOff {
             if (detail) r.set(P99, p99(scores));
         }
 
-        Tempo.run(ENCODE, () -> Demo.cpu(150));
+        t.span(ENCODE, () -> Demo.cpu(150));
     }
 
     // ------------------------------------------------------------------ reading the traces back
@@ -158,7 +158,7 @@ public final class LimitAndCutOff {
             spans = Demo.count(t, v -> true);
             scoreRows = Demo.count(t, SCORE);
             encodeRows = Demo.count(t, ENCODE);
-            cutOff = t.cutOff();
+            cutOff = (int) Demo.dropped(header);
             misused = Demo.count(t, v -> !thread.equals(v.thread()) || v.misuse() || v.healed());
             candidates = Demo.attribute(t, RANK, CANDIDATES);
             score = t.total(SCORE);
@@ -174,8 +174,8 @@ public final class LimitAndCutOff {
         Demo.check(t.score.count() == ALL_DOCUMENTS && t.scoreRows < ALL_DOCUMENTS,
                 "runaway: the totals count all " + ALL_DOCUMENTS + " scores, the rows fewer");
         Demo.check(t.encodeRows == 0 && t.encode.count() == 1, "runaway: encode, past the limit, is cut off and counted");
-        Demo.check(t.cutOff == cutOff(t) && Demo.dropped(t.header) == cutOff(t),
-                "runaway: Trace.cutOff() counts every span cut off, as x= in its header does as dropped");
+        Demo.check(t.cutOff == cutOff(t),
+                "runaway: x= in the header counts every span cut off as dropped");
     }
 
     /** Spans cut off past the limit: the scores and encodes the totals count but the trace does not draw. */

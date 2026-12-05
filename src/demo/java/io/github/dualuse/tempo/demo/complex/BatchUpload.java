@@ -32,7 +32,9 @@ import java.util.concurrent.TimeoutException;
  * the I/O thread, and items that had not started by the deadline ({@code Task.cancel()}): an I/O thread
  * that takes one too late drops it, and at the deadline the request thread cancels the rest. Both cancel
  * the same task, and only one of them wins, so the two never both handle an item. Each item is a {@code
- * Tempo.callable} task, which is also the item's {@code Future}. The body carries the per-item results.
+ * Tempo.runnable} task, which is also the item's {@code Future}. The task's body has no handle of its span:
+ * the code it runs opens traces of its own, nested Trace Blocks of the item. The response body carries the
+ * per-item results.
  * It builds on {@code WorkerPool} (tasks, rejection, cancel) and {@code
  * AttributesAndFailures} (failures).
  *
@@ -83,13 +85,14 @@ public final class BatchUpload {
             for (int i = 0; i < ITEMS; i++) {
                 final int index = i;
                 // The task is made here, under the request, and is the item's Future too.
-                Tempo.CallableTask<String> task = Tempo.callable(ITEM, () -> process(index, tiles, describer));
-                task.set(INDEX, index);
-                items.add(new Item(index, task));
-                io.execute(() -> take(task, deadline));
+                Item it = new Item(index);
+                it.task = Tempo.runnable(ITEM, () -> it.result = process(index, tiles, describer));
+                it.task.set(INDEX, index);
+                items.add(it);
+                io.execute(() -> take(it.task, deadline));
             }
 
-            try (Tempo.Span w = Tempo.span(AWAIT).waiting()) {
+            try (Tempo.Span w = t.span(AWAIT).waiting()) {
                 for (Item it : items) {
                     long left = deadline - System.nanoTime();
                     if (left <= 0) break;
@@ -112,10 +115,11 @@ public final class BatchUpload {
             for (Item it : items) it.task.cancel();
 
             int ok = 0, failed = 0, cancelled = 0;
-            try (Tempo.Span d = Tempo.span(DRAIN).waiting()) {
+            try (Tempo.Span d = t.span(DRAIN).waiting()) {
                 for (Item it : items) {
                     try {
-                        it.descriptor = it.task.get();
+                        it.task.get();
+                        it.descriptor = it.result;
                         ok++;
                     } catch (CancellationException e) {
                         it.error = "not started by the deadline"; // by this thread or by the worker that took it
@@ -155,12 +159,12 @@ public final class BatchUpload {
     /** One item of the batch, as the request thread tracks it. */
     static final class Item {
         final int index;
-        final Tempo.CallableTask<String> task; // the item's task and its future
+        Tempo.RunnableTask task;   // the item's task and its future
+        volatile String result;    // set by the task's body, read once its future completed
         String descriptor, error;
 
-        Item(int index, Tempo.CallableTask<String> task) {
+        Item(int index) {
             this.index = index;
-            this.task = task;
         }
 
         boolean cancelled() {
@@ -175,21 +179,34 @@ public final class BatchUpload {
      * late is cancelled, however late the request thread itself wakes up. Each item keeps an io thread for at
      * least 16 ms (11 ms for the corrupt one), so no thread starts a fourth item before 43 ms: at most 12
      * items start before the 40 ms deadline. If the request thread cancelled the item first, this cancel
-     * loses, and call() then skips the body too. The race is the same in an untraced request.
+     * loses, and run() then skips the body too. The race is the same in an untraced request.
      */
-    static void take(Tempo.CallableTask<String> item, long deadline) {
+    static void take(Tempo.RunnableTask item, long deadline) {
         if (System.nanoTime() - deadline > 0 && item.cancel()) return; // too late: it never runs
         try {
-            item.call();
-        } catch (Exception outcome) {
-            // a failure or a cancel: the item's future holds it, and the request reads it from there
+            item.run();
+        } catch (RuntimeException outcome) {
+            // a failure: the item's future holds it, and the request reads it from there
         }
     }
 
-    /** Fetches, decodes and describes one item; runs inside the item's task on an {@code io} thread. */
-    static String process(int index, ExecutorService tiles, ExecutorService describer) throws Exception {
+    /**
+     * Fetches, decodes and describes one item; runs inside the item's task on an {@code io} thread. It is
+     * handed no handle, so each step opens a trace of its own: a nested Trace Block of the item.
+     */
+    static String process(int index, ExecutorService tiles, ExecutorService describer) {
+        try {
+            return steps(index, tiles, describer);
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException(e.getMessage(), e);
+        }
+    }
+
+    private static String steps(int index, ExecutorService tiles, ExecutorService describer) throws Exception {
         int bytes = sizeOf(index), count = (bytes + TILE_BYTES - 1) / TILE_BYTES;
-        try (Tempo.Span f = Tempo.span(FETCH)) {
+        try (Tempo.Trace f = Tempo.trace(FETCH)) {
             Demo.io(FETCH_MS);
             f.set(BYTES, bytes);
         }
@@ -198,13 +215,14 @@ public final class BatchUpload {
         // failed: the item must not end while its tiles still run on the compute pool. The tiles are
         // tasks under decode, the innermost open span when they are submitted.
         Throwable failure = null;
-        try (Tempo.Span decode = Tempo.span(DECODE).set(TILES, count)) {
+        try (Tempo.Trace decode = Tempo.trace(DECODE)) {
+            decode.set(TILES, count);
             List<Future<Long>> parts = new ArrayList<>();
             for (int k = 0; k < count; k++) {
                 final int tile = k;
                 parts.add(compute(tiles, TILE, () -> decodeTile(index, tile)));
             }
-            try (Tempo.Span j = Tempo.span(JOIN).waiting()) {
+            try (Tempo.Span j = decode.span(JOIN).waiting()) {
                 for (Future<Long> p : parts) {
                     try {
                         p.get();
@@ -213,12 +231,13 @@ public final class BatchUpload {
                     }
                 }
             }
-            if (failure != null) decode.fail(failure);
+            if (failure != null) decode.fail(); // while it is open: after its close a call through it is stale
         }
         if (failure != null) throw new IllegalStateException("decode failed: " + failure.getMessage(), failure);
 
         Future<Long> descriptor = compute(describer, DESCRIBE, () -> Demo.cpu(DESCRIBE_MICROS));
-        try (Tempo.Span j = Tempo.span(JOIN).waiting()) {
+        try (Tempo.Trace j = Tempo.trace(JOIN)) {
+            j.waiting();
             return Long.toHexString(descriptor.get());
         }
     }
@@ -234,7 +253,17 @@ public final class BatchUpload {
         try {
             return pool.submit(work);
         } catch (RejectedExecutionException full) {
-            FutureTask<T> inline = new FutureTask<>(() -> Tempo.call(name, work::call));
+            FutureTask<T> inline = new FutureTask<>(() -> {
+                Tempo.Trace here = Tempo.trace(name); // no handle here either: a nested Trace Block, a plain child
+                try {
+                    return work.call();
+                } catch (Exception e) {
+                    here.fail();
+                    throw e;
+                } finally {
+                    here.close();
+                }
+            });
             inline.run(); // a failure stays in the future, as it would on the pool
             return inline;
         }
