@@ -483,13 +483,11 @@ class TaskTest {
         clock.add(5);
         Span s = Tempo.span(LOAD);
         clock.add(2);
-        Tempo.Phase p = s.phase(DECODE);
+        assertSame(s, s.phase(DECODE));
         Task k = Tempo.task(MATCH);
         clock.add(3);
         assertEquals(LOAD, s.name());
         assertEquals(5, s.startNanos());
-        assertEquals(DECODE, p.name());
-        assertEquals(7, p.startNanos());
         assertEquals(MATCH, k.name());
         assertEquals(7, k.startNanos());
         assertEquals(3, k.waitNanos());
@@ -509,7 +507,6 @@ class TaskTest {
         assertEquals(0, NOOP.startNanos());
         t.release();
         assertNull(s.name());
-        assertNull(p.name());
         assertEquals(0, s.startNanos());
         assertEquals(0, k.startNanos());
         assertEquals(MATCH, k.name());

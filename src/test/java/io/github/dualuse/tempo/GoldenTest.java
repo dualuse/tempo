@@ -365,11 +365,12 @@ class GoldenTest {
     }
 
     /**
-     * Phases on the wire, records with {@code ^p}: label-first phases of the root, one with an attribute,
-     * and a child that crosses their boundary; phases of a task on a pool thread; an unnamed span labelled
-     * only by its phases (the empty name), one of them failed; a phase named after the fact; a span with two
-     * phases between two other phases of the root; and a phase that a {@code done} naming another one ended
-     * ({@code ^mp}).
+     * Phases on the wire, records with {@code ^p}: phases of the root and a child that crosses their
+     * boundary; phases of a task on a pool thread; an unnamed span labelled only by its phases (the empty
+     * name); a phase named after the fact; a span with two phases between two other phases of the root; and
+     * a phase that a {@code done} naming another one ended ({@code ^mp}). The vector {@code phases} also has
+     * an attribute and a failure on a phase, which the API no longer writes: {@code phase} returns its span,
+     * so here they land on the root and on the unnamed span, and the value differs from the vector there.
      */
     @Test
     void phases() {
@@ -404,7 +405,13 @@ class GoldenTest {
             s.run(0, 2850, () -> root.phase(check));
             s.run(0, 2900, () -> root.done(seal));                      // another phase is open: misuse
             s.run(0, 3000, t::close);
-            assertHeader("phases", golden("phases"), s.render(3000, t));
+            String phases = "v1;w=mwevdy54;T=http-3:pool-1;N=PUT_%2Fbatch:parse:read:store:flush:compress:write:verify::"
+                    + "open:copy:replay:fetch:apply:check:rows;S=00.0.2bc:f=1200/11.2s.dw^p/12.1e.ku/13.ci.xc^p/14.9q.18g@1~1e"
+                    + "/25.1e.dw^p/26.dw.uk^p/17.nm.p0^p/18.2s.dw^f/29.0.2s^p/2a.2s.b4^p/1b.nm.14/2c.0.u^p/2d.u.a^p/1e.2s.1e^mp;e=f";
+            assertHeader("phases", phases, s.render(3000, t));
+            assertEquals(golden("phases").replace("00.0.2bc/11.2s.dw^p:f=1200", "00.0.2bc:f=1200/11.2s.dw^p")
+                    .replace("18.2s.dw/", "18.2s.dw^f/").replace("2a.2s.b4^fp", "2a.2s.b4^p"), phases); // the vector, but for those two
+            WireDecoder.decode(phases);
             assertEquals(1, s.on(0, 3000, t::misuses));
         }
     }

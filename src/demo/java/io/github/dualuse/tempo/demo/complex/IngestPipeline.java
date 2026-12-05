@@ -151,16 +151,19 @@ public final class IngestPipeline {
                 job.done.cancel(false);
                 return;
             }
-            int frames;
+            int frames = 0;
+            Exception failed = null;
             try (stage) {
-                frames = job.stage.run();
-                stage.set(FRAMES, frames);
-            } catch (Exception e) {
-                stage.fail(e); // still this stage's span right after it closed
-                job.done.completeExceptionally(e);
-                return;
+                try {
+                    frames = job.stage.run();
+                    stage.set(FRAMES, frames);
+                } catch (Exception e) {
+                    stage.fail(e); // while the span is open: after its close a call through it is stale
+                    failed = e;
+                }
             }
-            job.done.complete(frames);
+            if (failed != null) job.done.completeExceptionally(failed);
+            else job.done.complete(frames);
         }
     }
 

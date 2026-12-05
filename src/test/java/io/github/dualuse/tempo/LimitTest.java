@@ -962,7 +962,7 @@ class LimitTest {
     }
 
     /**
-     * Attributes and labels are written while a lane has room for them (eight events per row and 8,192
+     * Attributes are written while a lane has room for them (eight events per row and 8,192
      * besides, twice what events for the totals only may take, so a hot loop cut off never takes their
      * room); past it they are dropped and counted, while what a task's record needs is still written.
      */
@@ -976,23 +976,6 @@ class LimitTest {
         String tree = tree(t);
         assertTrue(tree.contains(" bytes=4103\n  load 0+0") && !tree.contains("bytes=4104"), tree);
         assertEquals(5_000, t.total(LOAD).count());
-        assertEquals(0, t.misuses());
-    }
-
-    /** A label past the lane's room is dropped and counted: the phase stays unlabeled, out of the Runtime header. */
-    @Test
-    void aLabelPastTheLanesRoomIsDroppedAndLeavesThePhaseUnlabeled() {
-        Trace t = Tempo.trace(SEARCH, opts(1).cpu(false));
-        Tempo.Phase d = t.phase(DECODE); // the one row of the limit
-        clock.add(4);
-        t.done();
-        for (int i = 0; i < 100_000 && t.dropped() == 0; i++) t.set(BYTES, i);
-        assertEquals(1, t.dropped());
-        d.label("Decode");
-        assertEquals(2, t.dropped());
-        t.close();
-        assertEquals("0.000000004s", t.toRuntime(9));
-        assertFalse(tree(t).contains("'Decode'"), tree(t));
         assertEquals(0, t.misuses());
     }
 

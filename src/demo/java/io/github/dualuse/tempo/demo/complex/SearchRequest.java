@@ -48,7 +48,7 @@ import java.util.function.Predicate;
  * the tasks cancelled by the early exit ({@code ⊘}, flag {@code c}); the cold load still open
  * ({@code ▶}, flag {@code o}) on a live lane ({@code ●}). In {@code --tree}, CPU against wall time:
  * {@code match} is on CPU nearly all of its time, {@code load} hardly at all. {@code Runtime} and
- * {@code Server-Timing} list the labelled phases, {@code Routing} to {@code Rerank}, which the lanes
+ * {@code Server-Timing} list the root's phases, {@code routing} to {@code rerank}, which the lanes
  * draw on the bar of {@code GET /search}. Or open the printed {@code Tempo-Link} in a browser.
  */
 @SuppressWarnings("try") // a span opened only to time its block is never named inside it; see src/demo/README.md
@@ -121,7 +121,7 @@ public final class SearchRequest {
         Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true).headerBytes(TEMPO_BYTES).cpu(detail));
         Response r;
         try (t) {
-            t.phase(ROUTING).label("Routing"); // the time before the handler
+            t.phase(ROUTING); // the time before the handler
             Demo.cpu(1_000); // authenticate, match the route
             r = handle(query);
         }
@@ -146,17 +146,17 @@ public final class SearchRequest {
     }
 
     /**
-     * The handler. Each of its steps is a phase of the request's span, labelled for the {@code Runtime}
+     * The handler. Each of its steps is a phase of the request's span, a part of the {@code Runtime}
      * header. The filter opened that span and hands the handler nothing: {@code Tempo.current()} is the
      * explicit way to reach it.
      */
     Response handle(String query) throws Exception {
         Tempo.Span request = Tempo.current();
 
-        request.phase(DECODE).label("Decode");
+        request.phase(DECODE);
         Demo.cpu(1_000);
 
-        request.phase(DESCRIBE).label("Describe");
+        request.phase(DESCRIBE);
 
         // The task is made where it is submitted, and begins where the pool calls it. The request thread
         // blocks meanwhile, and says so: waiting() sets the join apart from run time.
@@ -165,7 +165,7 @@ public final class SearchRequest {
             signature.get();
         }
 
-        Tempo.Phase lookup = request.phase(LOOKUP).label("Index Lookup");
+        request.phase(LOOKUP);
         Future<int[]> found = index.submit(() -> {
             Demo.io(3);
             return candidates();
@@ -174,9 +174,9 @@ public final class SearchRequest {
         try (Tempo.Span w = Tempo.span(AWAIT).waiting()) {
             ids = found.get();
         }
-        lookup.set(CANDIDATES, ids.length); // a number on the phase
+        request.set(CANDIDATES, ids.length); // a number on the request
 
-        Tempo.Phase reranking = request.phase(RERANK).label("Rerank");
+        request.phase(RERANK);
         Rerank rerank = new Rerank();
         for (int id : ids) rerank.submit(LOAD, io, () -> load(rerank, id));
 
@@ -190,7 +190,7 @@ public final class SearchRequest {
             w.set(HITS, hits.size());
         }
         int cancelled = rerank.stop(); // enough hits: take back whatever has not begun
-        reranking.set(HITS, hits.size()).set(CANCELLED, cancelled);
+        request.set(HITS, hits.size()).set(CANCELLED, cancelled);
         request.done();
         Demo.say("early exit at " + hits.size() + " good hits: " + cancelled + " loads and matches cancelled before they began");
 
@@ -375,12 +375,12 @@ public final class SearchRequest {
         Demo.check(count(rows, v -> v.open && requestThread.equals(v.thread)) == 0,
                 "only pool threads had spans open at render: the request itself had ended");
 
-        // The labelled phases of the root, in order, routing first.
+        // The phases of the root, in order, routing first.
         List<Tempo.Name> tops = new ArrayList<>();
-        r.snapshot.forEachTop((name, label, start, dur) -> tops.add(name));
-        Demo.check(tops.equals(List.of(ROUTING, DECODE, DESCRIBE, LOOKUP, RERANK)), "the labelled phases are " + tops);
-        Demo.check(inOrder(r.runtime, "(Routing)", "(Decode)", "(Describe)", "(Index Lookup)", "(Rerank)"),
-                "Runtime lists the labels in order: " + r.runtime);
+        r.snapshot.forEachTop((name, start, dur) -> tops.add(name));
+        Demo.check(tops.equals(List.of(ROUTING, DECODE, DESCRIBE, LOOKUP, RERANK)), "the phases are " + tops);
+        Demo.check(inOrder(r.runtime, "(routing)", "(decode)", "(describe)", "(lookup)", "(rerank)"),
+                "Runtime lists the phases in order: " + r.runtime);
         Demo.check(inOrder(r.serverTiming, "routing;", "decode;", "describe;", "lookup;", "rerank;", "total;"),
                 "Server-Timing lists the phases in order, then the total");
 

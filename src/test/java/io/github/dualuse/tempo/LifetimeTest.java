@@ -54,7 +54,7 @@ class LifetimeTest {
     void aSnapshotStaysCompleteAfterReleaseAndTheReuseOfItsChunks() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts().limit(2));
         Span s = t.set(BYTES, 7);
-        s.phase(DECODE).label("Decode #1");
+        s.phase(DECODE);
         s.span(LOAD).close();
         clock.add(2);
         s.span(LOAD).close(); // cut off
@@ -75,12 +75,12 @@ class LifetimeTest {
         Snapshot snap = t.snapshot();
         String expected = lines(
                 "search 0+12 bytes=7",
-                "  decode 0+2 phase 'Decode #1'",
+                "  decode 0+2 phase",
                 "  load 0+0"); // the second load, the match task and the nested Trace Block past the limit: cut off
         assertEquals(expected, tree(snap));
         assertEquals(lines(
                 "search 0+7 open bytes=7",
-                "  decode 0+2 phase 'Decode #1'",
+                "  decode 0+2 phase",
                 "  load 0+0"), tree(early));
         t.release();
         t.release();
@@ -341,8 +341,9 @@ class LifetimeTest {
                     x.fail();
                     x.set(BYTES, 1);
                     x.close();
+                    Task late = Tempo.task(DECODE); // its record at the submit is on this lane
                     w.close();
-                    w.set(SCORE, 2); // late: an active period of its own
+                    late.set(SCORE, 2); // late: an active period of its own
                 }
                 done.set(true);
             }, "writer");

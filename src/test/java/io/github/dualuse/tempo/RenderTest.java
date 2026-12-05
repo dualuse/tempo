@@ -21,7 +21,7 @@ import static io.github.dualuse.tempo.TempoTest.onOtherThread;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * The renderers of the labelled phases: {@code Runtime} text, generic {@code Server-Timing}, {@code
+ * The renderers of the root's phases: {@code Runtime} text, generic {@code Server-Timing}, {@code
  * forEachTop}, {@code printOnClose}.
  */
 class RenderTest {
@@ -41,13 +41,13 @@ class RenderTest {
         TempoTest.assertNothingLeftOpen();
     }
 
-    /** Three labelled phases of the root, back to back from its start; 1,751,234,572 ns in all. */
+    /** Three phases of the root, back to back from its start; 1,751,234,572 ns in all. */
     private Trace threePhases(Trace t) {
-        t.phase(DECODE).label("Decode Input #3");
+        t.phase(DECODE);
         clock.add(1_234_567);
-        t.phase(RERANK).label("Rerank & Filter = v2(a:b)");
+        t.phase(RERANK);
         clock.add(250_000_000);
-        t.phase(MATCH).label("match");
+        t.phase(MATCH);
         clock.add(1_500_000_000);
         t.done(MATCH);
         clock.add(5);
@@ -58,15 +58,15 @@ class RenderTest {
     @Test
     void runtimeIsByteExact() {
         Trace t = threePhases(Tempo.trace(SEARCH, opts()));
-        assertEquals("1.751s = 0.001s (Decode Input #3) + 0.250s (Rerank & Filter = v2(a:b)) + 1.500s (match)", t.toRuntime(3));
-        assertEquals("1.751234572s = 0.001234567s (Decode Input #3) + 0.25s (Rerank & Filter = v2(a:b)) + 1.5s (match)",
+        assertEquals("1.751s = 0.001s (Decode Input) + 0.250s (Rerank & Filter=Top(10)) + 1.500s (match)", t.toRuntime(3));
+        assertEquals("1.751234572s = 0.001234567s (Decode Input) + 0.25s (Rerank & Filter=Top(10)) + 1.5s (match)",
                 t.toRuntime(-1));
-        assertEquals("2s = 0s (Decode Input #3) + 0s (Rerank & Filter = v2(a:b)) + 2s (match)", t.toRuntime(0));
-        assertEquals("1.7512345720000s = 0.0012345670000s (Decode Input #3) + 0.2500000000000s (Rerank & Filter = v2(a:b))"
+        assertEquals("2s = 0s (Decode Input) + 0s (Rerank & Filter=Top(10)) + 2s (match)", t.toRuntime(0));
+        assertEquals("1.7512345720000s = 0.0012345670000s (Decode Input) + 0.2500000000000s (Rerank & Filter=Top(10))"
                 + " + 1.5000000000000s (match)", t.toRuntime(13));
-        assertEquals("9.0s = 0.001234567s (Decode Input #3) + 0.25s (Rerank & Filter = v2(a:b)) + 1.5s (match)",
+        assertEquals("9.0s = 0.001234567s (Decode Input) + 0.25s (Rerank & Filter=Top(10)) + 1.5s (match)",
                 t.toRuntime(-1, 9_000_000_000L));
-        assertEquals("0.000s = 0.001s (Decode Input #3) + 0.250s (Rerank & Filter = v2(a:b)) + 1.500s (match)",
+        assertEquals("0.000s = 0.001s (Decode Input) + 0.250s (Rerank & Filter=Top(10)) + 1.500s (match)",
                 t.toRuntime(3, 499_999));
         assertEquals(0, t.misuses());
     }
@@ -78,7 +78,7 @@ class RenderTest {
                 t.toServerTiming());
 
         Trace u = Tempo.trace(SEARCH, opts());
-        u.phase(SCORE).label("Score");
+        u.phase(SCORE);
         clock.add(7);
         u.done();
         clock.add(493);
@@ -87,65 +87,67 @@ class RenderTest {
     }
 
     @Test
-    void forEachTopVisitsTheLabelledPhasesInStartOrder() {
+    void forEachTopVisitsThePhasesInStartOrder() {
         Trace t = threePhases(Tempo.trace(SEARCH, opts()));
         List<String> got = new ArrayList<>();
-        t.forEachTop((name, label, start, dur) -> got.add(name + "|" + label + "|" + start + "+" + dur));
-        assertEquals(List.of("Decode Input|Decode Input #3|0+1234567",
-                "Rerank & Filter=Top(10)|Rerank & Filter = v2(a:b)|1234567+250000000",
-                "match|match|251234567+1500000000"), got);
+        t.forEachTop((name, start, dur) -> got.add(name + "|" + start + "+" + dur));
+        assertEquals(List.of("Decode Input|0+1234567",
+                "Rerank & Filter=Top(10)|1234567+250000000",
+                "match|251234567+1500000000"), got);
     }
 
     @Test
-    void aTraceWithoutLabelledPhasesPrintsTheTotalOnly() {
+    void aPhaseEndedByAMismatchedDoneKeepsItsName() {
         Trace t = Tempo.trace(SEARCH, opts());
         t.phase(MATCH);
         clock.add(250_000_000);
-        t.done(LOAD); // a phase without a label, and one named after the fact
+        t.done(LOAD); // ends match under its own name: misuse
         t.close();
-        assertEquals("0.250s", t.toRuntime(3));
-        assertEquals("0.25s", t.toRuntime(-1));
-        assertEquals("total;dur=250.000", t.toServerTiming());
-        t.forEachTop((name, label, start, dur) -> fail("no labelled phase"));
+        assertEquals("0.250s = 0.250s (match)", t.toRuntime(3));
+        assertEquals("0.25s = 0.25s (match)", t.toRuntime(-1));
+        assertEquals("match;dur=250.000, total;dur=250.000", t.toServerTiming());
+        assertEquals(1, t.misuses());
     }
 
     @Test
-    void phasesWithoutALabelDoNotChangeTheRuntimeText() throws Exception {
+    void aTraceWithoutPhasesPrintsTheTotalOnly() {
+        Trace t = Tempo.trace(SEARCH, opts());
+        clock.add(250_000_000);
+        t.close();
+        assertEquals("0.250s", t.toRuntime(3));
+        assertEquals("total;dur=250.000", t.toServerTiming());
+        t.forEachTop((name, start, dur) -> fail("no phase"));
+    }
+
+    @Test
+    void onlyThePhasesOfTheRootArePrinted() throws Exception {
         Trace plain = threePhases(Tempo.trace(SEARCH, opts()));
 
         Trace t = Tempo.trace(SEARCH, opts());
         Span s = t;
-        s.phase(ROUTING);                                   // a phase without a label
-        clock.add(3_000);
-        s.phase(DECODE).label("Decode Input #3");
+        s.phase(DECODE);
         try (Span x = s.span(LOAD)) {                       // a child of the root, which no phase adopts
-            x.phase(SCORE).label("Nested phase");           // labelled, but not a phase of the root
+            x.phase(SCORE);                                 // a phase, but not of the root
             clock.add(1_234_567);
         }
-        s.phase(RERANK).label("Rerank & Filter = v2(a:b)");
+        s.phase(RERANK);
         try (Span d = s.span(SCORE)) {
             clock.add(100);
         }
-        Tempo.task(LOAD).tryBegin().close();                    // inline task
+        Tempo.task(LOAD).tryBegin().close();                // inline task
         clock.add(250_000_000 - 100);
-        s.phase(MATCH).label("match");
+        s.phase(MATCH);
         clock.add(1_500_000_000);
-        s.done();
-        s.phase(LOAD).fail();                               // a failed phase without a label, no time
-        s.phase(ROUTING);                                   // still open at close
-        clock.add(77);
+        s.done(MATCH);
+        clock.add(5);
         t.close();
 
-        long total = plain.elapsedNanos();
         for (int digits = -1; digits <= 9; digits++) {
-            assertEquals(plain.toRuntime(digits), t.toRuntime(digits, total));
-            assertEquals(plain.toRuntime(digits), t.snapshot().toRuntime(digits, total));
+            assertEquals(plain.toRuntime(digits), t.toRuntime(digits));
+            assertEquals(plain.toRuntime(digits), t.snapshot().toRuntime(digits));
         }
-        assertEquals("1.751s = 0.001s (Decode Input #3) + 0.250s (Rerank & Filter = v2(a:b)) + 1.500s (match)",
-                t.toRuntime(3, total));
-        assertEquals("1.751237644s = 0.001234567s (Decode Input #3) + 0.25s (Rerank & Filter = v2(a:b)) + 1.5s (match)",
-                t.toRuntime(-1));
-        assertTrue(TempoTest.tree(t).contains("phase 'Nested phase'"), TempoTest.tree(t));
+        assertEquals(plain.toServerTiming(), t.toServerTiming());
+        assertTrue(TempoTest.tree(t).contains("#Score: v2 0+1234567 phase"), TempoTest.tree(t));
         assertEquals(0, t.misuses());
     }
 
@@ -153,37 +155,22 @@ class RenderTest {
     void anOpenTraceRendersUpToNow() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts());
         Span s = t;
-        s.phase(DECODE).label("Decode");
+        s.phase(DECODE);
         clock.add(100_000_000);
-        s.phase(RERANK).label("Rerank & Filter=Top(10)");   // open and labelled
+        s.phase(RERANK);   // open
         clock.add(20_000_000);
-        assertEquals("0.120s = 0.100s (Decode) + 0.020s (Rerank & Filter=Top(10))", t.toRuntime(3));
+        assertEquals("0.120s = 0.100s (Decode Input) + 0.020s (Rerank & Filter=Top(10))", t.toRuntime(3));
         assertEquals("decode-input;dur=100.000, rerank-filter-top-10-;dur=20.000, total;dur=120.000", t.toServerTiming());
         clock.add(5_000_000);
-        assertEquals("0.125s = 0.1s (Decode) + 0.025s (Rerank & Filter=Top(10))", t.toRuntime(-1));
-        assertEquals("0.125s = 0.1s (Decode) + 0.025s (Rerank & Filter=Top(10))", t.snapshot().toRuntime(-1));
+        assertEquals("0.125s = 0.1s (Decode Input) + 0.025s (Rerank & Filter=Top(10))", t.toRuntime(-1));
+        assertEquals("0.125s = 0.1s (Decode Input) + 0.025s (Rerank & Filter=Top(10))", t.snapshot().toRuntime(-1));
         String[] seen = new String[1];
         assertNull(onOtherThread(() -> seen[0] = t.toRuntime(3)));
-        assertEquals("0.125s = 0.100s (Decode) + 0.025s (Rerank & Filter=Top(10))", seen[0]);
+        assertEquals("0.125s = 0.100s (Decode Input) + 0.025s (Rerank & Filter=Top(10))", seen[0]);
         t.close();
         clock.add(1_000_000);
-        assertEquals("0.125s = 0.100s (Decode) + 0.025s (Rerank & Filter=Top(10))", t.toRuntime(3));
+        assertEquals("0.125s = 0.100s (Decode Input) + 0.025s (Rerank & Filter=Top(10))", t.toRuntime(3));
         assertEquals(0, t.misuses());
-    }
-
-    @Test
-    void labelsPastTheFirstLabelTableAreRead() {
-        Trace t = Tempo.trace(SEARCH, opts());
-        StringBuilder expected = new StringBuilder("0.020s");
-        for (int i = 0; i < 20; i++) {
-            t.phase(LOAD).label("Load #" + i);
-            clock.add(1_000_000);
-            expected.append(i == 0 ? " = " : " + ").append("0.001s (Load #").append(i).append(')');
-        }
-        t.done();
-        t.close();
-        assertEquals(expected.toString(), t.toRuntime(3));
-        assertEquals(expected.toString(), t.snapshot().toRuntime(3));
     }
 
     @Test
@@ -194,12 +181,12 @@ class RenderTest {
         assertEquals("0.000s", t.toRuntime(3));
         assertEquals("0.0s", t.toRuntime(-1));
         assertEquals("total;dur=0.000", t.toServerTiming());
-        t.forEachTop((name, label, start, dur) -> fail("released"));
-        assertEquals("1.751s = 0.001s (Decode Input #3) + 0.250s (Rerank & Filter = v2(a:b)) + 1.500s (match)", before.toRuntime(3));
+        t.forEachTop((name, start, dur) -> fail("released"));
+        assertEquals("1.751s = 0.001s (Decode Input) + 0.250s (Rerank & Filter=Top(10)) + 1.500s (match)", before.toRuntime(3));
         assertEquals("decode-input;dur=1.235, rerank-filter-top-10-;dur=250.000, match;dur=1500.000, total;dur=1751.235",
                 before.toServerTiming());
         List<String> got = new ArrayList<>();
-        before.forEachTop((name, label, start, dur) -> got.add(name + "|" + label + "|" + start + "+" + dur));
+        before.forEachTop((name, start, dur) -> got.add(name + "|" + start + "+" + dur));
         assertEquals(3, got.size());
         assertEquals("0.000s", t.snapshot().toRuntime(3));
     }
@@ -208,14 +195,14 @@ class RenderTest {
     void printOnCloseWritesOneLine() {
         List<String> out = new ArrayList<>();
         Trace t = Tempo.trace(SEARCH, opts()).printOnClose(out::add, "Batch #1: x=(a&b)");
-        t.phase(DECODE).label("Decode");
+        t.phase(DECODE);
         clock.add(500_000_000);
-        t.phase(RERANK).label("Rerank & Filter=Top(10)");
+        t.phase(RERANK);
         clock.add(1_000_000_000);
         assertEquals(List.of(), out);
         t.close();                                   // the root's close prints, not just Trace.close
         t.close();
-        assertEquals(List.of("Batch #1: x=(a&b): 1.5s = 0.5s (Decode) + 1.0s (Rerank & Filter=Top(10))"), out);
+        assertEquals(List.of("Batch #1: x=(a&b): 1.5s = 0.5s (Decode Input) + 1.0s (Rerank & Filter=Top(10))"), out);
 
         out.clear();
         try (Trace u = Tempo.trace(SEARCH, opts()).printOnClose(out::add, "Job")) {
@@ -260,8 +247,8 @@ class RenderTest {
         Trace t = Tempo.trace(SEARCH, opts());
         Span s = t;
         for (int i = 0; i < 5_000; i++) s.span(LOAD).set(SCORE, i).close();
-        s.phase(DECODE).label("Decode Input #3");
-        s.phase(MATCH).label("match");
+        s.phase(DECODE);
+        s.phase(MATCH);
         t.close();
         int calls = 1_000;
         Runnable reads = () -> {
@@ -271,7 +258,7 @@ class RenderTest {
         long bytes = TempoTest.allocatedBy(reads);
         // measured 648 B: the phase arrays and the text; a copy of the 5,002 rows would be over 200 KB
         assertTrue(bytes <= 1_024L * calls, bytes + " B for " + calls + " calls");
-        assertEquals("0.000s = 0.000s (Decode Input #3) + 0.000s (match)", t.toRuntime(3));
+        assertEquals("0.000s = 0.000s (Decode Input) + 0.000s (match)", t.toRuntime(3));
     }
 
     // Property tests ---------------------------------------------------------------------------------

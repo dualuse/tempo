@@ -29,7 +29,7 @@ final class Retained {
         while (!todo.isEmpty()) {
             Object o = todo.pop();
             if (seen.put(o, Boolean.TRUE) != null || o instanceof Thread || o instanceof Tempo.Name || o instanceof Class
-                    || o == Tempo.Lane.POOLED || o == Tempo.Context.NONE || o instanceof Tempo.ThreadSlot && o != root) continue;
+                    || o == Tempo.Context.NONE || o instanceof Tempo.ThreadSlot && o != root) continue;
             Class<?> c = o.getClass();
             r.instances.merge(c.getSimpleName(), 1, Integer::sum);
             if (c.isArray()) {

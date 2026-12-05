@@ -38,9 +38,9 @@ import java.util.TreeMap;
  * benchmark gated against the baseline), so one slow iteration on a busy machine does not decide the gate.
  *
  * <ol>
- * <li>0 B per recorded span in steady state. A recorded span takes a handle from its thread's pool, which
- * a released trace refills; a handle allocated per span, in one trace or in every trace, grows with the
- * cycle and shows in {@code perOp}. Gated: {@code span}, {@code spanStatic}, {@code spanNotInlined},
+ * <li>0 B per recorded span in steady state. A recorded span takes its depth's handle, which its lane makes
+ * once and recycles at every close; a handle allocated per span would grow with the cycle and show in
+ * {@code perOp}. Gated: {@code span}, {@code spanStatic}, {@code spanNotInlined},
  * {@code run}, {@code phase}, {@code done}, {@code setLong}; and {@code spanLarge} in traces of 10,000 and
  * 100,000 spans, whose lane grows its chunk directory, which its thread keeps for the next trace.
  * <li>One object per task: the task is the one allocation of its submit, drawn or cut off, and through

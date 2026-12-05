@@ -53,7 +53,7 @@ public final class FirstTrace {
         Demo.check(Demo.count(t, v -> v.failed() || v.open()) == 0, "no span failed or was left open");
         Demo.check(Tempo.current() == Tempo.NOOP, "outside the trace a span opens nothing: Tempo.current() is NOOP");
 
-        Demo.say("Runtime: the total in seconds, plus the labelled phases (none here; see StopwatchSteps).");
+        Demo.say("Runtime: the total in seconds, plus the root's phases (none here; see StopwatchSteps).");
         Demo.say("Server-Timing: the same in milliseconds, W3C format, shown by the browser's dev tools.");
         Demo.say("Tempo-Timing: the whole tree in one line (FORMAT.md); pipe this output into tools/tempo.");
         Demo.say("Tempo-Link: the same tree as a link that opens Tempo Timeline in the browser;");

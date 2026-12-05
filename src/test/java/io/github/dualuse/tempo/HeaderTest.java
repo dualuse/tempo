@@ -452,11 +452,10 @@ class HeaderTest {
                             return null;
                         case 6: // a phase, which opens nothing, so the stack stays
                             if (!phases) return null;
-                            Tempo.Phase p = h.phase(n);
+                            Tempo.Span p = h.phase(n);
                             int w = rnd.nextInt(4);
                             if (w == 0) p.set(key, rnd.nextInt(100));
                             else if (w == 1) p.fail();
-                            else if (w == 2) p.label("label");
                             return null;
                         case 7:
                             if (!phases) return null;

@@ -40,7 +40,7 @@ public final class NestedTraceBlocks {
     static final Tempo.Name GALLERY = Tempo.name("GET /gallery"), NIGHTLY = Tempo.name("nightly"),
             RENDER = Tempo.name("render"), DECODE = Tempo.name("decode"), SCALE = Tempo.name("scale"),
             STORE = Tempo.name("store"), INDEX = Tempo.name("index"), CHECK = Tempo.name("check"),
-            // The renderer's phases: sections of its own span, labelled for its runtime line.
+            // The renderer's phases: sections of its own span, the parts of its runtime line.
             READ = Tempo.name("read"), RESIZE = Tempo.name("resize"), WRITE = Tempo.name("write");
 
     /**
@@ -133,17 +133,17 @@ public final class NestedTraceBlocks {
             in.printOnClose(log::add, "render");
             List<Future<?>> scaled = new ArrayList<>();
             try (in) {
-                in.phase(READ).label("Read");
+                in.phase(READ);
                 for (int i = 0; i < pictures; i++) {
                     try (Tempo.Span d = Tempo.span(DECODE)) {
                         d.set("picture", i);
                         Demo.cpu(100);
                     }
                 }
-                in.phase(RESIZE).label("Resize");
+                in.phase(RESIZE);
                 for (int i = 0; i < pictures; i++) scaled.add(scale.submit(() -> Demo.cpu(150)));
                 for (Future<?> f : scaled) f.get();
-                in.phase(WRITE).label("Write");
+                in.phase(WRITE);
                 Tempo.run(STORE, () -> Demo.io(1));
             }
             Rendered r = new Rendered(in.total(DECODE).count(), in.total(SCALE).count());

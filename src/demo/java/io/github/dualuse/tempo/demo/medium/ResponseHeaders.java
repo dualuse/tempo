@@ -23,7 +23,7 @@ import java.util.concurrent.ThreadPoolExecutor;
  * <li>the ladder: one large trace at three limits, and {@code x=folded.dropped} counting what was left out;</li>
  * <li>{@code toLink(base)}: a link to a viewer given per call, here a self-hosted one;</li>
  * <li>a response object that holds a {@code Snapshot}, which still renders and reads after the trace is released;</li>
- * <li>reading a trace in code: {@code forEachSpan} for the tree, {@code forEachTop} for the labelled phases.</li>
+ * <li>reading a trace in code: {@code forEachSpan} for the tree, {@code forEachTop} for the root's phases.</li>
  * </ul>
  *
  * <pre>
@@ -109,10 +109,10 @@ public final class ResponseHeaders {
         Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true));
         List<String> hits = new ArrayList<>();
         try (t) {
-            // Labelled phases of the root are what Runtime and Server-Timing print.
-            t.phase(DECODE).label("Decode Query");
+            // The root's phases are what Runtime and Server-Timing print.
+            t.phase(DECODE);
             Demo.cpu(2_000); // parse the query
-            t.phase(RERANK).label("rerank");
+            t.phase(RERANK);
             try (Tempo.Span load = Tempo.span(LOAD)) {
                 Demo.io(3); // read the candidates
                 load.set(BYTES, 48_213);
@@ -136,7 +136,7 @@ public final class ResponseHeaders {
         Tempo.Snapshot snap = t.snapshot();
 
         // One limit for the timing headers: Runtime and Server-Timing are short and come first, the whole tree
-        // gets what is left. Count UTF-8 bytes, not chars: a label may hold any character.
+        // gets what is left. Count UTF-8 bytes, not chars: a name may hold any character.
         String runtime = snap.toRuntime(3), serverTiming = snap.toServerTiming();
         int left = HEADER_LIMIT - Demo.bytes(runtime) - Demo.bytes(serverTiming);
         String tempoTiming = snap.toHeader(left);
@@ -189,17 +189,16 @@ public final class ResponseHeaders {
             if (v.name() == JOIN && v.waiting()) waits[0]++;
         });
 
-        // The labelled phases are what Runtime and Server-Timing print: a log line can use them too.
+        // The root's phases are what Runtime and Server-Timing print: a log line can use them too.
         List<String> phases = new ArrayList<>();
-        tempo.forEachTop((name, label, start, duration) -> {
-            phases.add(name + (label == null ? "" : " \"" + label + "\""));
-            Demo.say(String.format(Locale.ROOT, "  labelled phase %-22s %7.3f ms", phases.get(phases.size() - 1), ms(duration)));
+        tempo.forEachTop((name, start, duration) -> {
+            phases.add(name.toString());
+            Demo.say(String.format(Locale.ROOT, "  phase %-22s %7.3f ms", name, ms(duration)));
         });
 
         Demo.check(matches[0] == 4 && onPool[0] == 4, "the four match tasks ran on cpu-* threads, each after its queue wait");
         Demo.check(waits[0] == 1, "join is marked as a blocking wait");
-        Demo.check(phases.equals(List.of("decode \"Decode Query\"", "rerank \"rerank\"")),
-                "the labelled phases are decode and rerank, in that order");
+        Demo.check(phases.equals(List.of("decode", "rerank")), "the phases are decode and rerank, in that order");
     }
 
     // ------------------------------------------------------------------ 3. a trace too large for its limit

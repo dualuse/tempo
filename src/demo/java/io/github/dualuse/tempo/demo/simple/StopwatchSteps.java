@@ -13,13 +13,13 @@ import java.util.Locale;
  * There is no request here, just a job with consecutive steps, and Tempo takes the stopwatch's place.
  *
  * <p>Each step is a phase of the job's span, a section of its timeline: {@code phase(name)} names it
- * before it runs, {@code done(name)} names the time since the last boundary after it ran. A label
- * ({@code phase(name).label("Text")}) picks a step for the {@code Runtime} and {@code Server-Timing}
- * headers. Spans opened during a step stay children of the job. A checksum library that times itself
+ * before it runs, {@code done(name)} names the time since the last boundary after it ran. The job's
+ * phases are the parts of the {@code Runtime} and {@code Server-Timing} headers, under their names.
+ * Spans opened during a step stay children of the job. A checksum library that times itself
  * hands over its {@code System.nanoTime()} readings, and {@code add} puts what they measured into the
  * job's totals. The archive
  * step is an unnamed span ({@code Tempo.span()}), labelled only by its phases. {@code printOnClose}
- * writes the old log line, {@code forEachTop} reads the picked steps back.
+ * writes the old log line, {@code forEachTop} reads the steps back.
  *
  * <pre>
  * ./gradlew -q demo -Pdemo=StopwatchSteps                    the log line, a table of the steps, the headers
@@ -27,12 +27,11 @@ import java.util.Locale;
  * ./gradlew -q demo -Pdemo=StopwatchSteps | tools/tempo --tree    the phases as :name under their span
  * </pre>
  *
- * Look for: the log line {@code import: <total>s = ...s (fetch) + ...s (Parse Rows) + ...s (store)};
- * {@code validate} on the job's bar but not in {@code Runtime} or {@code Server-Timing}, because it has
- * no label; {@code download}, {@code unpack} and the {@code write} spans as children of the job, under
+ * Look for: the log line {@code import: <total>s = ...s (fetch) + ...s (parse) + ...s (validate) + ...s
+ * (store)}; {@code download}, {@code unpack} and the {@code write} spans as children of the job, under
  * its phases; {@code checksum}, whose {@code read} and {@code hash} times from the library's readings are
  * in the totals only; an unnamed bar with the phases {@code compress} and {@code copy}; and {@code rows=1200} on
- * {@code store}. Or open the printed {@code Tempo-Link} in a browser.
+ * the job. Or open the printed {@code Tempo-Link} in a browser.
  */
 public final class StopwatchSteps {
     private StopwatchSteps() {
@@ -56,18 +55,18 @@ public final class StopwatchSteps {
         }, "import");
 
         try (t) {
-            // Fetch runs from here to done(FETCH); its label picks it for the headers. The trace is the
-            // job's span, so its phases are the job's steps.
-            t.phase(FETCH).label("fetch");
+            // Fetch runs from here to done(FETCH). The trace is the job's span, so its phases are the job's
+            // steps, and the parts of the headers.
+            t.phase(FETCH);
             download();                                   // a child of the job, during the fetch phase
             Tempo.run(UNPACK, () -> Demo.cpu(2_000));
             t.done(FETCH);
 
-            t.phase(PARSE).label("Parse Rows");
+            t.phase(PARSE);
             Demo.cpu(4_000);
             t.done();
 
-            // Named after it ran, without a label: on the job's bar, not in the Runtime and Server-Timing headers.
+            // Named after it ran: on the job's bar, and in the headers, in its place.
             Demo.cpu(1_000);
             t.done(VALIDATE);
 
@@ -78,7 +77,7 @@ public final class StopwatchSteps {
                 c.add(READ, checksum.read - checksum.started).add(HASH, checksum.hashed - checksum.read);
             }
 
-            Tempo.Phase store = t.phase(STORE).label("store");
+            t.phase(STORE);
             long stored = 0;
             for (int batch = 0; batch < 3; batch++) {
                 try (Tempo.Span w = Tempo.span(WRITE)) {   // children of the job, during the store phase
@@ -87,7 +86,7 @@ public final class StopwatchSteps {
                     stored += 400;
                 }
             }
-            store.set(ROWS, stored);
+            t.set(ROWS, stored);
             t.done();
 
             // A span without a name: its phases are its label in the viewers ("compress · copy").
@@ -99,17 +98,14 @@ public final class StopwatchSteps {
             }
         } // the root closes here, and the log line is written
 
-        // forEachTop walks the picked steps: the same numbers the Runtime header prints.
+        // forEachTop walks the steps: the same numbers the Runtime header prints.
         List<String> steps = new ArrayList<>();
-        List<String> labels = new ArrayList<>();
         long[] lastStart = {-1};
         boolean[] ordered = {true};
-        Demo.say(String.format(Locale.ROOT, "%-8s %-12s %9s %9s", "step", "label", "start ms", "ms"));
-        t.forEachTop((name, label, startNanos, durationNanos) -> {
-            Demo.say(String.format(Locale.ROOT, "%-8s %-12s %9.3f %9.3f",
-                    name, label == null ? "-" : label, startNanos / 1e6, durationNanos / 1e6));
+        Demo.say(String.format(Locale.ROOT, "%-8s %9s %9s", "step", "start ms", "ms"));
+        t.forEachTop((name, startNanos, durationNanos) -> {
+            Demo.say(String.format(Locale.ROOT, "%-8s %9.3f %9.3f", name, startNanos / 1e6, durationNanos / 1e6));
             steps.add(name.toString());
-            labels.add(label);
             ordered[0] &= startNanos > lastStart[0];
             lastStart[0] = startNanos;
         });
@@ -119,29 +115,27 @@ public final class StopwatchSteps {
         Demo.respond(t);
 
         String runtime = t.toRuntime(3), serverTiming = t.toServerTiming();
-        Demo.check(steps.equals(List.of("fetch", "parse", "store")),
-                "forEachTop visits the picked steps fetch, parse, store, and skips validate: " + steps);
+        Demo.check(steps.equals(List.of("fetch", "parse", "validate", "store")),
+                "forEachTop visits the steps fetch, parse, validate, store: " + steps);
         Demo.check(ordered[0], "forEachTop visits the steps in start order");
-        Demo.check(labels.equals(List.of("fetch", "Parse Rows", "store")), "each picked step has its label: " + labels);
-        Demo.check(runtime.contains("s (fetch)") && runtime.contains("s (Parse Rows)") && runtime.contains("s (store)")
-                        && !runtime.contains("validate"),
-                "Runtime prints each picked step under its label: " + runtime);
+        Demo.check(runtime.contains("s (fetch)") && runtime.contains("s (parse)") && runtime.contains("s (validate)")
+                        && runtime.contains("s (store)"),
+                "Runtime prints each step under its name: " + runtime);
         Demo.check(serverTiming.startsWith("fetch;dur=") && serverTiming.contains(", parse;dur=")
-                        && serverTiming.contains(", store;dur=") && serverTiming.contains(", total;dur=")
-                        && !serverTiming.contains("validate"),
+                        && serverTiming.contains(", validate;dur=") && serverTiming.contains(", store;dur=")
+                        && serverTiming.contains(", total;dur="),
                 "Server-Timing lists the same steps by name, then the total: " + serverTiming);
-        Demo.check(log.size() == 1 && log.get(0).startsWith("import: ") && log.get(0).contains("s (Parse Rows)"),
+        Demo.check(log.size() == 1 && log.get(0).startsWith("import: ") && log.get(0).contains("s (parse)"),
                 "printOnClose logged one line, prefixed import: " + log);
 
         Demo.check(Demo.count(t, v -> (v.name() == DOWNLOAD || v.name() == UNPACK) && v.parent() == 0) == 2,
                 "download and unpack, opened during the fetch phase, are children of the job");
         Demo.check(Demo.count(t, v -> v.name() == WRITE && v.parent() == 0) == 3,
                 "the three write spans, opened during the store phase, are children of the job");
-        Demo.check(Demo.count(t, v -> v.name() == VALIDATE && v.phase() && v.label() == null) == 1,
-                "validate is recorded as a phase, just not picked for the headers");
-        Demo.check(Demo.count(t, v -> v.name() == STORE && v.phase() && v.attributes() == 1
+        Demo.check(Demo.count(t, v -> v.name() == VALIDATE && v.phase()) == 1, "validate is recorded as a phase");
+        Demo.check(Demo.count(t, v -> v.id() == 0 && v.attributes() == 1
                         && v.attributeKey(0) == ROWS && v.longAttribute(0) == 1_200) == 1,
-                "set put rows=1200 on the store phase");
+                "set put rows=1200 on the job");
 
         int check = Demo.id(t, CHECKSUM);
         Demo.check(Demo.count(t, v -> v.id() == check && v.parent() == 0

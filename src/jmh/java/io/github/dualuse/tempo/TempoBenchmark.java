@@ -338,9 +338,9 @@ public class TempoBenchmark {
         return parent.span(CHILD);
     }
 
-    /** One boundary: ends the previous phase and opens the next at a single clock read, with its own handle. */
+    /** One boundary: ends the previous phase and opens the next at a single clock read; returns the span. */
     @Benchmark
-    public Tempo.Phase phase(Cycling s) {
+    public Tempo.Span phase(Cycling s) {
         return s.cycled().phase(CHILD);
     }
 

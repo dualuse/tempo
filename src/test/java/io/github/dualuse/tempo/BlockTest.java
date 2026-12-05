@@ -83,7 +83,7 @@ class BlockTest {
         List<String> totals = new ArrayList<>();
         for (int i = 0; i < 40; i++) {
             Trace in = Tempo.trace(RERANK);
-            in.phase(DECODE).label("Decode");
+            in.phase(DECODE);
             span(LOAD, i + 1);
             in.done();
             in.close();
@@ -386,7 +386,7 @@ class BlockTest {
         RunnableTask r = Tempo.runnable(MATCH, () -> {
             clock.add(1);
             Trace in = Tempo.trace(RERANK);
-            in.phase(DECODE).label("Decode");
+            in.phase(DECODE);
             span(LOAD, 3);
             in.done();
             in.close();
@@ -542,12 +542,12 @@ class BlockTest {
         Trace req = Tempo.trace(SEARCH, opts());
         List<String> out = new ArrayList<>();
         Trace in = Tempo.trace(RERANK).printOnClose(out::add, "rerank");
-        in.phase(LOAD).label("Load");
+        in.phase(LOAD);
         clock.add(2_000_000);
         in.done();
         in.close();
         req.close();
-        assertEquals(List.of("rerank: 0.002s = 0.002s (Load)"), out);
+        assertEquals(List.of("rerank: 0.002s = 0.002s (load)"), out);
         req.release();
     }
 
@@ -602,7 +602,7 @@ class BlockTest {
 
     private String block(Trace outer) {
         Trace in = Tempo.trace(INDEX, outer == null ? opts().limit(2) : new Options().limit(2));
-        in.phase(DECODE).label("Decode");
+        in.phase(DECODE);
         for (int i = 1; i <= 4; i++) span(LOAD, i);
         in.done();
         in.close();
@@ -876,7 +876,8 @@ class BlockTest {
 
     /**
      * A request that calls a nested Trace Block hundreds of times, each with a task, allocates per call its
-     * Trace and the task only.
+     * Trace and the task only. Each loop runs once before it is measured: a depth's handle is made with the
+     * first span there.
      */
     @Test
     void manyBlockCallsWithATaskAllocateTheirTraceAndTaskOnly() {
@@ -884,6 +885,10 @@ class BlockTest {
         Runnable nothing = () -> { };
         for (int round = 0; round < 10; round++) {
             Trace req = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE).cpu(false));
+            Tempo.runnable(MATCH, nothing).run();
+            try (Trace in = Tempo.trace(RERANK)) {
+                Tempo.runnable(MATCH, nothing).run();
+            }
             long tasks = allocatedBy(() -> {
                 for (int i = 0; i < n; i++) Tempo.runnable(MATCH, nothing).run();
             });
@@ -953,13 +958,17 @@ class BlockTest {
 
     /**
      * Spans and phases cut off past the limit in a nested Trace Block allocate nothing past its Trace,
-     * also in a nested Trace Block called hundreds of times: their totals go to the lane, not the Trace.
+     * also in a nested Trace Block called hundreds of times: their totals go to the lane, not the Trace. A
+     * span drawn there first makes its depth's handle, before the measurement.
      */
     @Test
     void spansCutOffInANestedTraceBlockAllocateNothing() {
         int n = 200;
         for (int round = 0; round < 10; round++) {
-            Trace req = Tempo.trace(SEARCH, opts().limit(2 * n)); // a row for each nested Trace Block, none in them
+            Trace req = Tempo.trace(SEARCH, opts().limit(2 * n + 2)); // a row for each nested Trace Block, none in them
+            try (Trace in = Tempo.trace(RERANK)) {
+                Tempo.span(LOAD).close();
+            }
             long blocks = allocatedBy(() -> {
                 for (int i = 0; i < n; i++) Tempo.trace(RERANK).close();
             });
@@ -973,7 +982,7 @@ class BlockTest {
                 }
             });
             req.close();
-            assertEquals(n, req.total(LOAD).count());
+            assertEquals(n + 1, req.total(LOAD).count());
             assertEquals(2 * n, req.cutOff()); // each load and its phase
             req.release();
             if (round >= 3 && cut == blocks && blocks % n == 0) return;

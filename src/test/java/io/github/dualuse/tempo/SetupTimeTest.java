@@ -57,11 +57,11 @@ class SetupTimeTest {
     static String starts(Trace t) {
         StringBuilder b = new StringBuilder();
         t.forEachSpan(v -> b.append(v.name()).append(' ').append(v.startNanos()).append('+').append(v.durationNanos()).append('\n'));
-        t.forEachTop((name, label, start, dur) -> b.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
+        t.forEachTop((name, start, dur) -> b.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
         Tempo.Snapshot s = t.snapshot();
         StringBuilder c = new StringBuilder();
         s.forEachSpan(v -> c.append(v.name()).append(' ').append(v.startNanos()).append('+').append(v.durationNanos()).append('\n'));
-        s.forEachTop((name, label, start, dur) -> c.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
+        s.forEachTop((name, start, dur) -> c.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
         assertEquals(b.toString(), c.toString(), "the snapshot reads as the trace");
         return b.toString();
     }
@@ -71,7 +71,7 @@ class SetupTimeTest {
         Stepping clock = new Stepping(10);
         Trace t = Tempo.trace(SEARCH, new Options().clock(clock).cpu(false));
         Span s = t;
-        s.phase(DECODE).label("Decode"); // the zero point is the first read; the phase starts at 10
+        s.phase(DECODE); // the zero point is the first read; the phase starts at 10
         s.span(LOAD).close();            // from 20 to 30
         s.done();                        // at 40
         clock.add(100);
@@ -83,7 +83,7 @@ class SetupTimeTest {
                 "top decode 10+30"), starts(t));
         assertEquals(150, t.elapsedNanos());
         assertEquals(150, t.snapshot().elapsedNanos());
-        assertEquals("0.000000150s = 0.000000030s (Decode)", t.toRuntime(9));
+        assertEquals("0.000000150s = 0.000000030s (decode)", t.toRuntime(9));
         assertTrue(t.toHeader().contains(";S=00.0.0/"), t.toHeader()); // the root's wire start is 0 too
     }
 
@@ -119,10 +119,10 @@ class SetupTimeTest {
             t.close();
             List<Long> starts = new ArrayList<>();
             t.forEachSpan(v -> starts.add(v.startNanos()));
-            t.forEachTop((name, label, start, dur) -> starts.add(start));
+            t.forEachTop((name, start, dur) -> starts.add(start));
             t.snapshot().forEachSpan(v -> starts.add(v.startNanos()));
-            t.snapshot().forEachTop((name, label, start, dur) -> starts.add(start));
-            assertEquals(List.of(0L, 0L, 0L, 0L), starts, "cpu " + cpu);
+            t.snapshot().forEachTop((name, start, dur) -> starts.add(start));
+            assertEquals(List.of(0L, 0L, 0L, 0L, 0L, 0L), starts, "cpu " + cpu);
         }
     }
 

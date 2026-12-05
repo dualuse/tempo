@@ -73,7 +73,7 @@ totals, headers, nested Trace Blocks), and the complex ones combine them into a 
 | Demo | What it teaches | Tempo API it introduces |
 |---|---|---|
 | `FirstTrace` | One request recorded as a trace: spans opened with static calls, a nested span, a number on a span, the four response headers. | `Tempo.trace`, `Options.strict`, `Tempo.span` / `run` / `call`, `Span.set`, `Trace.forEachSpan`, `release` |
-| `StopwatchSteps` | A job that used to time itself with a stopwatch: phases named before or after they run, times a library measured itself from `System.nanoTime()` readings added to the totals, an unnamed span labelled by its phases, and the `Runtime` and `Server-Timing` headers from the phase labels. | `phase`, `done` / `done(name)`, `label`, `Span.add`, `Tempo.span()`, `printOnClose`, `forEachTop`, `toRuntime`, `toServerTiming` |
+| `StopwatchSteps` | A job that used to time itself with a stopwatch: phases named before or after they run, times a library measured itself from `System.nanoTime()` readings added to the totals, an unnamed span labelled by its phases, and the `Runtime` and `Server-Timing` headers from the phases. | `phase`, `done` / `done(name)`, `Span.add`, `Tempo.span()`, `printOnClose`, `forEachTop`, `toRuntime`, `toServerTiming` |
 | `AttributesAndFailures` | Numbers on spans, failed and cancelled work, shared code that opens its own span or annotates its caller's span, and what happens to a span left open. | long and double attributes, `fail`, `cancel`, `Tempo.current`, `Tempo.NOOP`, healed misuse (`m`) versus `strict` |
 
 ### Medium: one concept each

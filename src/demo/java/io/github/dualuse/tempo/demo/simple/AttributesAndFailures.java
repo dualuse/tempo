@@ -13,7 +13,7 @@ import java.util.concurrent.TimeoutException;
  *
  * <p>It shows numbers on spans (long and double attributes), the three ways a span learns about a
  * failure ({@code Tempo.run}/{@code Tempo.call} on a throw, {@code fail(e)} in a catch, and {@code
- * cancel()} for work given up), a flag set after the span closed, shared code that opens its own span
+ * cancel()} for work given up), a flag set in a catch block while the span is open, shared code that opens its own span
  * without being handed one, shared code that annotates its caller's span through {@code
  * Tempo.current()}, the explicit escape hatch, and what {@code Options.strict} does with a span left
  * open.
@@ -59,9 +59,8 @@ public final class AttributesAndFailures {
 
         // strict(true) is for tests: misuse (opening a child on a span that already closed, a call on a
         // foreign thread, closing a span while a child is still open) throws AssertionError where Tempo
-        // detects it, instead of being healed and counted. set, fail and cancel after close are allowed
-        // until the trace is released (see thumbnails below), and are not misuse. In production leave
-        // it off.
+        // detects it, instead of being healed and counted; so do set, fail and cancel after close (see
+        // thumbnails below). In production leave it off.
         Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.strict(true));
         try (t) {
             upload();
@@ -84,7 +83,7 @@ public final class AttributesAndFailures {
                 "the write to replica 1 succeeded");
         Demo.check(Demo.count(t, v -> v.name() == STORE && !v.failed()) == 1, "store itself did not fail");
         Demo.check(Demo.count(t, v -> v.name() == THUMBNAILS && v.cancelled() && !v.failed()) == 1,
-                "thumbnails is flagged cancelled, not failed, although cancel() came after close");
+                "thumbnails is flagged cancelled, not failed: cancel() came in the catch block, before close");
         long made = Demo.attribute(t, THUMBNAILS, MADE);
         Demo.check(made >= 0 && made < THUMBNAIL_SIZES.length, "thumbnails carries made=, fewer than all sizes");
         Demo.check(Demo.count(t, v -> v.failed()) == 2, "exactly two spans failed: preview and one write");
@@ -137,20 +136,21 @@ public final class AttributesAndFailures {
             }
         });
 
-        // Optional work under a deadline. try-with-resources closes the span before the catch block
-        // runs; set, fail and cancel still apply to it there (the handle stays this span's until the
-        // trace is released). cancel(), not fail(): nothing broke, the work was given up.
+        // Optional work under a deadline. try-with-resources closes the span before its own catch block
+        // runs, and a call through a closed span is stale, so the catch goes inside, where the span is
+        // still open. cancel(), not fail(): nothing broke, the work was given up.
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(4);
         int made = 0;
-        Tempo.Span thumbs = Tempo.span(THUMBNAILS);
-        try (thumbs) {
-            for (int size : THUMBNAIL_SIZES) {
-                if (System.nanoTime() > deadline) throw new TimeoutException("no time left for size " + size);
-                Demo.io(3);
-                made++;
+        try (Tempo.Span thumbs = Tempo.span(THUMBNAILS)) {
+            try {
+                for (int size : THUMBNAIL_SIZES) {
+                    if (System.nanoTime() > deadline) throw new TimeoutException("no time left for size " + size);
+                    Demo.io(3);
+                    made++;
+                }
+            } catch (TimeoutException e) {
+                thumbs.set(MADE, made).cancel();
             }
-        } catch (TimeoutException e) {
-            thumbs.set(MADE, made).cancel();
         }
     }
 
