@@ -57,7 +57,8 @@ class ApiTest {
         assertEquals(set("Name", "Options", "Printer", "RunnableTask", "Span", "SpanView", "SpanVisitor", "SupplierTask", "Task",
                 "ThrowingRunnable", "ThrowingSupplier", "Total", "Trace"),
                 Arrays.stream(Tempo.class.getClasses()).map(Class::getSimpleName).collect(Collectors.toCollection(TreeSet::new)));
-        assertFalse(Modifier.isPublic(Tempo.Timing.class.getModifiers()));
+        assertEquals(Object.class, Span.class.getSuperclass()); // no internal base class
+        assertEquals(Object.class, Tempo.Task.class.getSuperclass());
         assertEquals(set("add", "close", "done", "elapsedNanos", "fail", "phase", "set", "span", "waiting"), methods(Span.class));
         assertEquals(set("forEachSpan", "toHeader", "toLink", "toRuntime", "toServerTiming", "total"), methods(Trace.class));
         assertEquals(set("cancel", "fail", "set"), methods(Tempo.Task.class));
