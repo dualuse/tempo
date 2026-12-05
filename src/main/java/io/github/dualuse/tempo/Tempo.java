@@ -552,7 +552,9 @@ public final class Tempo {
     static final class Context {
         private static final AtomicLong IDS = new AtomicLong();
         private static final VarHandle CREDITS = Handles.field(Context.class, "credits", long.class),
-                MISUSES = Handles.field(Context.class, "misuses", int.class);
+                MISUSES = Handles.field(Context.class, "misuses", long.class),
+                READERS = Handles.field(Context.class, "readers", int.class);
+        private static final long COUNT = 0x7FFF_FFFFL, STRICT = 1L << 31; // of misuses
 
         static final Context NONE = new Context();
 
@@ -565,7 +567,10 @@ public final class Tempo {
         /** The trace's own scope record, where every nested Trace Block's chain ({@link Scope#up}) ends; its stamp is the gen. */
         Scope scope;
         Context link;       // the next context in its slot's pool
-        @SuppressWarnings("unused") private volatile int misuses; // via MISUSES
+        // (int) gen << 32 | STRICT if strict | count, via MISUSES: an add for an earlier trace finds the tag changed
+        @SuppressWarnings("unused") private volatile long misuses;
+        // Readers on threads other than the closer's inside the lanes (Trace#enterRead); the close waits for them
+        @SuppressWarnings("unused") private volatile int readers;
         // Registry, guarded by this: the lanes by id, count of them; a lane registers only under the gen it was taken for
         private volatile Lane[] byId;
         private volatile int count;
@@ -606,7 +611,7 @@ public final class Tempo {
             batch = Math.min(64, Math.max(1, limit / 1024));
             strict = o.strict;
             closing = false;
-            MISUSES.setOpaque(this, 0);
+            MISUSES.setVolatile(this, (long) (int) g << 32 | (o.strict ? STRICT : 0));
             synchronized (this) {
                 Lane[] a = byId;
                 if (a != null) Arrays.fill(a, 0, Math.min(count, a.length), null);
@@ -628,51 +633,91 @@ public final class Tempo {
         /** {@code MISUSE} if {@link #nameOf(Name, String)} of {@code given} and {@code text} healed into {@code n}, else 0. */
         static int nameFlags(Name given, String text, Name n) { return (text != null ? Name.overflowed(n, text) : given == null) ? MISUSE : 0; }
 
-        /** Counts a misuse in this trace; strict mode throws. The owner's, always current. */
+        /** Counts a misuse in whatever trace this context serves now; strict mode throws. {@link #NONE}'s. */
         void misuse(String what) {
-            MISUSES.getAndAdd(this, 1);
+            add(0, true, 1);
             if (strict) throw new AssertionError("Tempo misuse: " + what);
         }
 
-        /** {@link #misuse(String)} of the trace of gen {@code g}, dropped once that trace has closed: a straggler's. */
-        void misuse(long g, String what) {
-            if (gen != g) return;
-            MISUSES.getAndAdd(this, 1);
-            if (strict) throw new AssertionError("Tempo misuse: " + what);
+        /**
+         * Counts a misuse in the trace of gen {@code g}, strict mode throws: on any thread, also once that trace
+         * has closed, until this context starts another one. Then it is dropped: a task still running on another
+         * thread (a straggler), or a handle kept past its trace, never counts or throws in the trace after.
+         */
+        void misuse(long g, String what) { if (misused(g, 1)) throw new AssertionError("Tempo misuse: " + what); }
+
+        /** Counts {@code n} misuses as {@link #misuse(long, String)} does, without throwing; whether they counted in a strict trace. */
+        boolean misused(long g, int n) {
+            long v = add(g, false, n); // one CAS checks the gen's tag and adds: a start in between changes the tag
+            return v != NOT_COUNTED && (v & STRICT) != 0;
         }
 
-        /** Counts {@code n} misuses without throwing. */
-        void misused(int n) { MISUSES.getAndAdd(this, n); }
+        private static final long NOT_COUNTED = -1;
+
+        /**
+         * Adds {@code n} misuses, saturating, to the trace whose gen's tag is {@code g}'s ({@code any}: whatever
+         * trace's); the word before, or {@link #NOT_COUNTED} if the tag differs.
+         */
+        private long add(long g, boolean any, int n) {
+            for (;;) {
+                long v = (long) MISUSES.getVolatile(this);
+                if (!any && (int) (v >>> 32) != (int) g) return NOT_COUNTED;
+                long tag = v & ~COUNT; // never NOT_COUNTED: its COUNT bits are clear
+                if (MISUSES.compareAndSet(this, v, tag | Math.min(COUNT, (v & COUNT) + n))) return tag;
+            }
+        }
+
+        /** Counts {@code n} misuses without throwing, in the trace it serves now. Owner thread. */
+        void misused(int n) { add(0, true, n); }
 
         /** The misuses counted so far. */
-        int misuses() { return (int) MISUSES.getVolatile(this); }
+        int misuses() { return (int) ((long) MISUSES.getVolatile(this) & COUNT); }
 
-        /** The name of a {@code String} parameter, interned; past the cap {@code <other>} (misuse); null stays null. */
-        Name nameOf(String text) {
+        /**
+         * The name of a {@code String} parameter, interned; past the cap {@code <other>} (misuse in the trace of
+         * gen {@code g}, see {@link #misuse(long, String)}); null stays null.
+         */
+        Name nameOf(String text, long g) {
             if (text == null) return null;
             Name n = Name.intern(text, true);
-            if (Name.overflowed(n, text)) misuse("name table full: " + Name.DYNAMIC_CAP + " names from strings");
+            if (Name.overflowed(n, text)) misuse(g, "name table full: " + Name.DYNAMIC_CAP + " names from strings");
             return n;
         }
 
         /** The name given as {@code given} or, if not null, as {@code text}; null is misuse, recorded as {@code ?}. */
-        Name nameOf(Name given, String text) {
-            Name n = text != null ? nameOf(text) : given;
-            return n != null ? n : unnamed();
+        Name nameOf(Name given, String text, long g) {
+            Name n = text != null ? nameOf(text, g) : given;
+            return n != null ? n : unnamed(g);
         }
 
-        /** A null name: misuse, recorded as {@code ?}. */
-        Name unnamed() {
-            misuse("null name");
+        /** A null name: misuse in the trace of gen {@code g}, recorded as {@code ?}. */
+        Name unnamed(long g) {
+            misuse(g, "null name");
             return Name.UNKNOWN;
         }
 
-        /** The id of attribute key {@code key}; null is misuse, recorded as {@code ?}. */
-        int attrKey(Name key) {
+        /** The id of attribute key {@code key}; null is misuse in the trace of gen {@code g}, recorded as {@code ?}. */
+        int attrKey(Name key, long g) {
             if (key != null) return key.id;
-            misuse("null attribute key");
+            misuse(g, "null attribute key");
             return Name.UNKNOWN.id;
         }
+
+        /**
+         * Any thread: enters a read of the lanes of the trace of gen {@code g}, which its close waits for before
+         * it retires them (a nested Trace Block on a task's lane reads lanes its trace's owner closes); false,
+         * and not entered, once that trace has closed. Dekker with {@link #close()}: either the reader sees the
+         * gen gone, or the close sees the reader.
+         */
+        boolean enterRead(long g) {
+            READERS.getAndAdd(this, 1);
+            if (gen == g) return true;
+            READERS.getAndAdd(this, -1);
+            return false;
+        }
+
+        /** Leaves a read entered with {@link #enterRead}. */
+        void exitRead() { READERS.getAndAdd(this, -1); }
 
         static AssertionError printerThrew(Throwable t) { return new AssertionError("Tempo misuse: a printer threw " + t, t); }
 
@@ -741,6 +786,8 @@ public final class Tempo {
                 a = byId;
                 n = count;
             }
+            // A read entered before the gen went 0 ends before any lane retires; it copies, it runs no user code
+            while ((int) READERS.getVolatile(this) != 0) Thread.onSpinWait();
             for (int k = 0; k < n; k++) a[k].requestRetire(g);
         }
 
@@ -763,8 +810,8 @@ public final class Tempo {
         }
 
         /**
-         * {@link Snapshot#total} read in place, allocating only the result. Owner thread, while the trace is
-         * open or closing: no lane retires under the read.
+         * {@link Snapshot#total} read in place, allocating only the result. Inside {@link #enterRead}, while the
+         * trace is open or closing: no lane retires under the read.
          */
         Total total(int id) {
             long count = 0, sum = 0, min = Long.MAX_VALUE, max = 0, waitSum = 0, waitMax = 0;
@@ -1386,8 +1433,9 @@ public final class Tempo {
         @SuppressWarnings("unused") private int capLeft; // via CAP: rows of its sub-cap left
         boolean cpu;                  // CPU time of lane roots and of the spans that ask
         int headerBytes;              // of its own output
-        Consumer<? super Trace> onClose; // its own, never inherited
+        Consumer<? super Trace> onClose; // its own, never inherited; dropped once it ran, so a pooled record keeps no consumer
         List<Consumer<? super Trace>> kept; // tests: run after onClose, see Trace#keep
+        boolean firing;               // owner: its onClose runs, the record off its depth meanwhile (Lane#fireBlocks)
         volatile Totals totals;       // lane-less: Span#add off its lanes, tasks past the lane limit (laneCuts), see Lane#occur
         @SuppressWarnings("unused") private volatile int cuts; // of a nested Trace Block: records cut off in it, see Lane#countCut
         private int before;           // see opened
@@ -1923,7 +1971,7 @@ public final class Tempo {
         void submit(Task t, Name given, String text, int bits) {
             Scope sc = scope;
             long st = scopeStamp;
-            Name n = ctx.nameOf(given, text);
+            Name n = ctx.nameOf(given, text, gen);
             int flags = Context.nameFlags(given, text, n);
             t.name = n;
             if (!sc.root) Scope.each(this, ctx, gen, sc, st, Scope.SHARE, 0, 0); // its chain is seen by a task now
@@ -2107,7 +2155,7 @@ public final class Tempo {
          */
         Trace openSpan(Name n, int flags) {
             if (n == null) {
-                n = ctx.unnamed();
+                n = ctx.unnamed(gen);
                 flags |= MISUSE;
             }
             if (depth == MAX_DEPTH || rowAt[depth - 1] == NO_ROW || !admit(1, scope, scopeStamp)) return cut(n); // cut drops at the cap
@@ -2117,7 +2165,7 @@ public final class Tempo {
         }
 
         Trace openSpan(String text) {
-            Name n = ctx.nameOf(text);
+            Name n = ctx.nameOf(text, gen);
             return openSpan(n, Name.overflowed(n, text) ? MISUSE : 0);
         }
 
@@ -2470,7 +2518,7 @@ public final class Tempo {
             stops &= (1L << d) - 1;
             int misused = stale ? 0 : leaked + (above > leaked ? 1 : 0);
             boolean live = ctx.live(gen), top = d == 0 && id == 0 && live;
-            if (misused > 0 && live) ctx.misused(misused); // before the consumers: they read the count
+            if (misused > 0 && live) ctx.misused(gen, misused); // before the consumers: they read the count
             if (d == 0) exitRoot(); // first: what an onClose opens on this thread is not in this lane, closed
             if (top) { // the trace has ended: idle, so its renders read it whole; it retires at its context's close below
                 ctx.closing = true;
@@ -2480,9 +2528,13 @@ public final class Tempo {
             Throwable thrown = popped == 0 ? null : fireBlocks(d, popped);
             if (top) {
                 Scope root = ctx.scope;
-                Throwable t = root.onClose == null ? null : fire(root.onClose, handles[0]);
+                Consumer<? super Trace> c = root.onClose;
+                List<Consumer<? super Trace>> kept = root.kept;
+                root.onClose = null; // the pooled context keeps no consumer
+                root.kept = null;
+                Throwable t = c == null ? null : fire(c, handles[0]);
                 if (thrown == null) thrown = t;
-                if (root.kept != null) for (Consumer<? super Trace> k : root.kept) k.accept(handles[0]);
+                if (kept != null) for (Consumer<? super Trace> k : kept) k.accept(handles[0]);
                 ctx.closing = false;
             }
             if (d == 0 && !top) idle(); // a task lane: may retire now, if its trace has closed
@@ -2501,31 +2553,38 @@ public final class Tempo {
 
         /**
          * Runs the {@code onClose} of the nested Trace Blocks popped at depths {@code d + k}, for the bits
-         * {@code k} of {@code popped}, the innermost first; what the first one threw. When several were popped
-         * (left open, closed by an enclosing close), each one's record, handle and stamp leave their depth
-         * before any runs, so a trace an {@code onClose} opens on this thread takes new ones there, and come back
-         * just before its own runs, unless its depth is open again: no {@code onClose} resets another's.
+         * {@code k} of {@code popped}, the innermost first; what the first one threw. Each one's record, handle
+         * and stamp leave their depth before any runs, so a trace an {@code onClose} opens on this thread takes
+         * new ones there and resets no record or handle a consumer was handed; the handle reads its record
+         * meanwhile through {@link Scope#firing}. They come back once it ran, unless the depth is open again.
+         * Nothing allocates unless a consumer opens a trace at a depth taken off, or several were popped (left
+         * open, closed by an enclosing close: a misuse healed).
          */
         private Throwable fireBlocks(int d, long popped) {
-            boolean held = (popped & popped - 1) != 0, frames = frameName != null;
-            Scope[] rec = null; // allocated only when held: a misuse healed
-            Trace[] hs = null;
-            long[] st = null, dur = null;
-            Name[] fn = null;
-            if (held) {
-                int n = 64 - Long.numberOfLeadingZeros(popped);
-                rec = new Scope[n];
-                hs = new Trace[n];
-                st = new long[n];
-                dur = new long[n];
-                fn = new Name[n];
+            if ((popped & popped - 1) == 0) { // one, closed as it should be: no arrays
+                int j = d + Long.numberOfTrailingZeros(popped);
+                Scope r = scopes[j];
+                if (r.onClose == null && r.kept == null) return null;
+                Trace h = handles[j];
+                long st = stampAt[j], dur = frameName != null ? frameDur[j] : 0;
+                Name fn = frameName != null ? frameName[j] : null;
+                scopes[j] = null;
+                if (!strict) own[j] = null;
+                Throwable t = fireBlock(r, h);
+                restore(j, r, h, st, dur, fn);
+                return t;
             }
-            for (long b = held ? popped : 0; b != 0; b &= b - 1) {
+            int n = 64 - Long.numberOfLeadingZeros(popped);
+            Scope[] rec = new Scope[n];
+            Trace[] hs = new Trace[n];
+            long[] st = new long[n], dur = new long[n];
+            Name[] fn = new Name[n];
+            for (long b = popped; b != 0; b &= b - 1) {
                 int k = Long.numberOfTrailingZeros(b), j = d + k;
                 rec[k] = scopes[j];
                 hs[k] = handles[j];
                 st[k] = stampAt[j];
-                if (frames) {
+                if (frameName != null) {
                     dur[k] = frameDur[j];
                     fn[k] = frameName[j];
                 }
@@ -2536,25 +2595,41 @@ public final class Tempo {
             for (long b = popped; b != 0; ) {
                 int k = 63 - Long.numberOfLeadingZeros(b), j = d + k;
                 b &= ~(1L << k);
-                if (held && j >= depth) {
-                    scopes[j] = rec[k];
-                    handles[j] = hs[k];
-                    if (!strict) own[j] = hs[k];
-                    stampAt[j] = st[k];
-                    if (frames) {
-                        frameDur[j] = dur[k];
-                        frameName[j] = fn[k];
-                    }
-                }
-                Scope r = held ? rec[k] : scopes[j];
-                Trace h = held ? hs[k] : handles[j];
-                if (r.onClose != null) {
-                    Throwable t = fire(r.onClose, h);
-                    if (thrown == null) thrown = t;
-                }
-                if (r.kept != null) for (Consumer<? super Trace> c : r.kept) c.accept(h);
+                Throwable t = fireBlock(rec[k], hs[k]);
+                if (thrown == null) thrown = t;
+                restore(j, rec[k], hs[k], st[k], dur[k], fn[k]);
             }
             return thrown;
+        }
+
+        /** Runs the {@code onClose} (and a test's kept copies) of record {@code r} with handle {@code h}, dropping it; what it threw. */
+        private Throwable fireBlock(Scope r, Trace h) {
+            Consumer<? super Trace> c = r.onClose;
+            List<Consumer<? super Trace>> kept = r.kept;
+            r.onClose = null;
+            r.kept = null;
+            if (c == null && kept == null) return null;
+            r.firing = true;
+            try {
+                Throwable t = c == null ? null : fire(c, h);
+                if (kept != null) for (Consumer<? super Trace> k : kept) k.accept(h);
+                return t;
+            } finally {
+                r.firing = false;
+            }
+        }
+
+        /** Puts record {@code r}, handle {@code h}, stamp {@code st} (a frame's {@code dur}, {@code fn}) back at depth {@code j} unless open. */
+        private void restore(int j, Scope r, Trace h, long st, long dur, Name fn) {
+            if (j < depth) return;
+            scopes[j] = r;
+            handles[j] = h;
+            if (!strict) own[j] = h;
+            stampAt[j] = st;
+            if (fn != null) {
+                frameDur[j] = dur;
+                frameName[j] = fn;
+            }
         }
 
         /** Runs {@code onClose} consumer {@code c} with handle {@code h}; what it threw, counted as misuse. */
@@ -2563,7 +2638,7 @@ public final class Tempo {
                 c.accept(h);
                 return null;
             } catch (Throwable t) {
-                if (ctx.live(gen)) ctx.misused(1);
+                ctx.misused(gen, 1);
                 return t;
             }
         }
@@ -3155,8 +3230,8 @@ public final class Tempo {
 
         /**
          * Reads the subtree of {@code row} in lane {@code lane}, the row of {@code block} (null: the trace), into
-         * this reader; false if there is nothing to read, as for {@link #EMPTY}. The trace's thread, while it is
-         * open or closing: no lane retires under the read.
+         * this reader; false if there is nothing to read, as for {@link #EMPTY}. Inside {@link Context#enterRead},
+         * while the trace is open or closing: no lane retires under the read.
          */
         boolean read(Context ctx, int lane, int row, Scope block) { return ctx.gen > 0 && load(ctx, lane, row, block); }
 
@@ -4474,7 +4549,7 @@ public final class Tempo {
             }
             Lane cur = slot.current;
             if (cur != null && cur.ctx.live(cur.gen)) {
-                Name n = cur.ctx.nameOf(name, text);
+                Name n = cur.ctx.nameOf(name, text, cur.gen);
                 return cur.nest(n, Context.nameFlags(name, text, n), options);
             }
             Context ctx = slot.takeContext();
@@ -4482,7 +4557,7 @@ public final class Tempo {
             // Right after: CPU covers the root like its wall time, and the first CPU read of a JVM (it loads
             // the management bean, milliseconds) happens here, counted in the root's own time.
             long cpu = ctx.scope.cpu ? ctx.cpuNow() : -1;
-            Name n = ctx.nameOf(name, text);
+            Name n = ctx.nameOf(name, text, ctx.gen);
             Lane lane = slot.takeLane(ctx, ctx.gen);
             ctx.register(lane, lane.gen);
             ctx.scope.lane = lane;
@@ -4499,8 +4574,10 @@ public final class Tempo {
 
         /**
          * The scope record this handle reads: the trace's for its root, or its nested Trace Block's, on its
-         * owner thread until its depth opens again. Null for {@link #NOOP} and once the trace has closed;
+         * owner thread until its depth opens again, and while its {@code onClose} runs. Null for {@link #NOOP}
+         * and once the trace has closed (a nested Trace Block on a task's lane outliving its trace included);
          * null and counted as misuse for a span's handle, after its depth opened again or on a foreign thread.
+         * A read of the lanes it returns goes through {@link #enterRead()}.
          */
         Scope stop() {
             Lane l = lane;
@@ -4511,7 +4588,8 @@ public final class Tempo {
             }
             int d = depth;
             long s = stamp;
-            if (l.retired() || l.stampAt[d] != s) {
+            boolean firing = firing();
+            if (l.retired() || !l.ctx.live(l.gen) || !firing && l.stampAt[d] != s) {
                 misuse("trace read after close");
                 return null;
             }
@@ -4520,12 +4598,22 @@ public final class Tempo {
                 misuse("trace read after close");
                 return null;
             }
+            if (firing) return scope; // its record, off its depth while its onClose runs (Lane#fireBlocks)
             Scope[] a = l.scopes;
             Scope r = a == null ? null : a[d];
             if (r != null && l.stampAt[d] == s && r.stamp == s) return r;
             misuse("not a trace: a span, or a nested Trace Block whose depth opened again");
             return null;
         }
+
+        /**
+         * Enters a read of the lanes of this handle's trace, after {@link #stop()}: the trace's close waits for
+         * it before it retires them, which matters for a nested Trace Block on a task's lane, whose trace closes
+         * on another thread. False if that trace closed meanwhile; then there is nothing to read.
+         */
+        private boolean enterRead() { return lane.ctx.enterRead(lane.gen); }
+
+        private void exitRead() { lane.ctx.exitRead(); }
 
         /**
          * Tests: runs {@code c} as the trace closes, after its {@code onClose}, while it is readable, with this
@@ -4542,7 +4630,9 @@ public final class Tempo {
         /** Tests: whether a read of this trace reads it, as {@link #stop()} without the misuse. */
         boolean readable() {
             Lane l = lane;
-            if (l == null || Thread.currentThread() != l.owner || l.retired() || l.stampAt[depth] != stamp) return false;
+            if (l == null || Thread.currentThread() != l.owner || l.retired() || !l.ctx.live(l.gen)) return false;
+            if (firing()) return true;
+            if (l.stampAt[depth] != stamp) return false;
             if (isRoot()) return depth < l.depth || l.ctx.closing;
             Scope[] a = l.scopes;
             Scope r = a == null ? null : a[depth];
@@ -4564,8 +4654,12 @@ public final class Tempo {
          */
         public Total total(Name name) {
             Scope r = stop();
-            if (r == null || name == null) return Total.EMPTY;
-            return r.root ? lane.ctx.total(name.id) : lane.ctx.total(name.id, r);
+            if (r == null || name == null || !enterRead()) return Total.EMPTY;
+            try {
+                return r.root ? lane.ctx.total(name.id) : lane.ctx.total(name.id, r);
+            } finally {
+                exitRead();
+            }
         }
 
         /** Like {@link #total(Name)}; empty for a name never interned. */
@@ -4617,7 +4711,7 @@ public final class Tempo {
             ThreadSlot slot = SLOT.get();
             Scratch x = slot.borrow();
             try {
-                if (read(x.reader, r)) x.reader.forEachSpan(visitor);
+                if (read(x.reader, r)) x.reader.forEachSpan(visitor); // the visitor walks the copy, outside the read
             } finally {
                 slot.giveBack(x);
             }
@@ -4646,16 +4740,30 @@ public final class Tempo {
             }
         }
 
-        /** Reads the trace, or the subtree of nested Trace Block {@code r}, its record, into reader {@code s}. */
-        private boolean read(Snapshot s, Scope r) { return r.root ? s.read(lane.ctx, lane.id, row, null) : s.read(lane.ctx, lane.id, r.row, r); }
+        /**
+         * Reads the trace, or the subtree of nested Trace Block {@code r}, its record, into reader {@code s}, a
+         * copy the walks read afterwards, so only the copy is inside {@link #enterRead()}.
+         */
+        private boolean read(Snapshot s, Scope r) {
+            if (!enterRead()) return false;
+            try {
+                return r.root ? s.read(lane.ctx, lane.id, row, null) : s.read(lane.ctx, lane.id, r.row, r);
+            } finally {
+                exitRead();
+            }
+        }
 
 
 
         /** Tests: an immutable copy of the trace as it is now, readable after its close; of a nested Trace Block, its subtree. */
         Snapshot snapshot() {
             Scope r = stop();
-            if (r == null) return Snapshot.EMPTY;
-            return r.root ? Snapshot.of(lane.ctx, lane.id, row, null) : Snapshot.of(lane.ctx, lane.id, r.row, r);
+            if (r == null || !enterRead()) return Snapshot.EMPTY;
+            try {
+                return r.root ? Snapshot.of(lane.ctx, lane.id, row, null) : Snapshot.of(lane.ctx, lane.id, r.row, r);
+            } finally {
+                exitRead();
+            }
         }
 
         /** Visits the phases of the trace's root in start order. */
@@ -4712,7 +4820,14 @@ public final class Tempo {
             Scope r = stop();
             t.clear();
             if (r == null) return t;
-            if (r.root || r.row != Lane.FRAME) return lane.tops(r.root ? row : r.row, t);
+            if (r.root || r.row != Lane.FRAME) {
+                if (!enterRead()) return t;
+                try {
+                    return lane.tops(r.root ? row : r.row, t);
+                } finally {
+                    exitRead();
+                }
+            }
             t.total = r.frameNanos();
             return t;
         }
@@ -4747,7 +4862,7 @@ public final class Tempo {
             try {
                 p.accept(this);
             } catch (Throwable t) {
-                l.ctx.misused(1);
+                l.ctx.misused(l.gen, 1);
                 if (l.strict) throw Context.printerThrew(t);
             }
             return this;
@@ -4778,8 +4893,17 @@ public final class Tempo {
         String label() {
             Scope r = stop();
             if (r == null) return "?";
-            Name n = row == Lane.FRAME ? lane.frameName(depth, stamp) : Name.byId(lane.nameOf(row));
-            return n == null ? "?" : n.text;
+            if (row == Lane.FRAME) {
+                Name n = lane.frameName(depth, stamp);
+                return n == null ? "?" : n.text;
+            }
+            if (!enterRead()) return "?";
+            try {
+                Name n = Name.byId(lane.nameOf(row));
+                return n == null ? "?" : n.text;
+            } finally {
+                exitRead();
+            }
         }
 
         int misuses() { return ctx().misuses(); }
@@ -4962,8 +5086,22 @@ public final class Tempo {
             return l == null ? Context.NONE : l.ctx;
         }
 
-        /** Counts a misuse of this handle in its trace; strict mode throws. */
-        void misuse(String what) { ctx().misuse(what); }
+        /**
+         * Counts a misuse of this handle in its lane's trace; strict mode throws. Dropped once the context
+         * serves another trace ({@link Context#misuse(long, String)}).
+         */
+        void misuse(String what) {
+            Lane l = lane;
+            if (l == null) Context.NONE.misuse(what);
+            else l.misuse(what);
+        }
+
+        /** Whether this is a nested Trace Block's handle whose {@code onClose} runs now ({@link Scope#firing}). Owner. */
+        final boolean firing() {
+            Scope r = scope;
+            long s = stamp;
+            return r != null && r.firing && r.stamp == s && scopeStamp == s && r.lane == lane && r.depth == depth;
+        }
 
         /** Owner thread, and open: the record at its depth is still open and still the one it was bound to. */
         final boolean open() {
@@ -5035,7 +5173,7 @@ public final class Tempo {
         /** Like {@link #phase(Name)}, the name looked up as for {@link Tempo#span(String)}. */
         public Span phase(String name) {
             if (lane == null) return this;
-            Name n = lane.ctx.nameOf(name);
+            Name n = lane.ctx.nameOf(name, lane.gen);
             return phase(n, n != null && Name.overflowed(n, name) ? MISUSE : 0);
         }
 
@@ -5071,7 +5209,7 @@ public final class Tempo {
         /** Like {@link #done(Name)}, the name looked up as for {@link Tempo#span(String)}. */
         public Span done(String name) {
             if (lane == null) return this;
-            Name n = lane.ctx.nameOf(name);
+            Name n = lane.ctx.nameOf(name, lane.gen);
             if (n == null) return done((Name) null);
             if (writable()) lane.done(depth, n, Name.overflowed(n, name) ? MISUSE : 0);
             return this;
@@ -5089,22 +5227,22 @@ public final class Tempo {
             return this;
         }
 
-        private Name nullName() { return lane.ctx.unnamed(); }
+        private Name nullName() { return lane.ctx.unnamed(lane.gen); }
 
         /** Attaches a number to this open span; ignored on a span cut off, dropped past the {@link Options#limit(int) room}. */
         public Span set(Name key, long value) { return event(key, ATTR_LONG, value); }
 
         /** Like {@link #set(Name, long)}, the key looked up as for {@link Tempo#span(String)}. */
-        public Span set(String key, long value) { return lane == null ? this : set(lane.ctx.nameOf(key), value); }
+        public Span set(String key, long value) { return lane == null ? this : set(lane.ctx.nameOf(key, lane.gen), value); }
 
         public Span set(Name key, double value) { return event(key, ATTR_DOUBLE, Double.doubleToRawLongBits(value)); }
 
         /** Like {@link #set(Name, double)}, the key looked up as for {@link Tempo#span(String)}. */
-        public Span set(String key, double value) { return lane == null ? this : set(lane.ctx.nameOf(key), value); }
+        public Span set(String key, double value) { return lane == null ? this : set(lane.ctx.nameOf(key, lane.gen), value); }
 
         /** An attribute of kind {@code kind} with value bits {@code bits} on this span's row: {@link #set(Name, long)}. */
         private Span event(Name key, int kind, long bits) {
-            if (writable() && row != Lane.FRAME) lane.event(row, lane.ctx.attrKey(key) << KIND_BITS | kind, bits);
+            if (writable() && row != Lane.FRAME) lane.event(row, lane.ctx.attrKey(key, lane.gen) << KIND_BITS | kind, bits);
             return this;
         }
 
@@ -5126,12 +5264,12 @@ public final class Tempo {
             if (l == null) return this;
             Context c = l.ctx;
             if (s != (long) STAMP.getOpaque(this) || s != l.stampAt(d) || l.retired()) {
-                c.misuse(STALE);
+                l.misuse(STALE);
                 return this;
             }
             if (!c.live(l.gen)) return this; // a task still running after its trace closed
             long v = Math.max(0, nanos);
-            int id = c.attrKey(name);
+            int id = c.attrKey(name, l.gen);
             Lane.add(c, l.gen, sc, st, id, v);
             return this;
         }
@@ -5139,7 +5277,7 @@ public final class Tempo {
         /** Like {@link #add(Name, long)}, the name looked up as for {@link Tempo#span(String)}. */
         public Span add(String name, long nanos) {
             if (lane == null) return this;
-            return add(lane.ctx.nameOf(name), nanos);
+            return add(lane.ctx.nameOf(name, lane.gen), nanos);
         }
 
         /** Marks the open span failed; ignored on a span cut off. */
@@ -5206,7 +5344,7 @@ public final class Tempo {
         @Override
         public void close() {
             if (open()) lane.close(depth);
-            else if (lane != null && (Thread.currentThread() != lane.owner || !lane.stopped(depth, stamp))) live(); // counts the misuse
+            else if (lane != null && (Thread.currentThread() != lane.owner || !lane.stopped(depth, stamp) && !firing())) live(); // the misuse
         }
 
         /** Owner thread and still open; else counts the misuse. */
@@ -5503,7 +5641,7 @@ public final class Tempo {
         private Span pastLanes(Context ctx, boolean run) {
             if (!ctx.live(gen)) return NOOP; // closed meanwhile: no lane for the straggler, and nothing recorded
             if (lane.strict) {
-                ctx.misused(1);
+                ctx.misused(gen, 1);
                 if (row() >= 0) ctx.refund(1, gen);
                 String lanes = ctx.maxLanes + (ctx.maxLanes == 1 ? " lane" : " lanes");
                 AssertionError e = new AssertionError("Tempo misuse: a task past the limit of " + lanes);
@@ -5561,17 +5699,17 @@ public final class Tempo {
         public Task set(Name key, long value) { return event(key, ATTR_LONG, value); }
 
         /** Like {@link #set(Name, long)}, the key looked up as for {@link Tempo#span(String)}. */
-        public Task set(String key, long value) { return ctx == null ? this : set(ctx.nameOf(key), value); }
+        public Task set(String key, long value) { return ctx == null ? this : set(ctx.nameOf(key, gen), value); }
 
         public Task set(Name key, double value) { return event(key, ATTR_DOUBLE, Double.doubleToRawLongBits(value)); }
 
         /** Like {@link #set(Name, double)}, the key looked up as for {@link Tempo#span(String)}. */
-        public Task set(String key, double value) { return ctx == null ? this : set(ctx.nameOf(key), value); }
+        public Task set(String key, double value) { return ctx == null ? this : set(ctx.nameOf(key, gen), value); }
 
         private Task event(Name key, int kind, long value) {
             Lane l = lane;
             int s = state;
-            if (atRecord(l, s) && !l.event(s >> ROW, l.ctx.attrKey(key) << KIND_BITS | kind, value)) misuse(Span.STALE);
+            if (atRecord(l, s) && !l.event(s >> ROW, l.ctx.attrKey(key, gen) << KIND_BITS | kind, value)) misuse(Span.STALE);
             return this;
         }
 

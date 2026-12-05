@@ -880,7 +880,9 @@ class TempoTest {
 
     /**
      * Strict mode lends every span a handle of its own until its trace closes: a stale call through one
-     * always throws, in its trace and after, also once the thread has started more traces.
+     * always throws, in its trace and after its close. The close gives the lent handles back to the pooled
+     * lane, so the thread's next trace lends them again: from then on a call through one kept past its trace
+     * acts on that trace's span, undetected, as a recycled handle does outside strict mode.
      */
     @Test
     void strictModeLendsEachSpanItsOwnHandleAndThrowsOnEveryStaleCall() throws Exception {
@@ -904,7 +906,8 @@ class TempoTest {
                 assertTrue(e.getMessage().contains("closed"), e.getMessage());
             }
             assertEquals(12, tKept.misuses());
-            Trace u = Tempo.trace(RERANK, strict()); // the thread's pooled context, lane and handles: a and b may be lent again
+            assertThrows(AssertionError.class, () -> c.set(BYTES, 1)); // still, before the next trace
+            Trace u = Tempo.trace(RERANK, strict()); // the thread's pooled context, lane and handles: a, b, c lent again
             Kept uKept = Kept.of(u);
             Span x = u.span(DECODE), y = x.span(LOAD);
             assertNotSame(x, y);

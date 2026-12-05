@@ -155,6 +155,45 @@ class LifetimeTest {
         }
     }
 
+    /** A consumer of the test's own class, so that a walk of what a thread keeps finds it by name. */
+    static final class Report implements java.util.function.Consumer<Trace> {
+        final byte[] response = new byte[1 << 16]; // what a per-call consumer captures
+        int runs;
+
+        @Override public void accept(Trace t) { runs += t.toHeader().isEmpty() ? 0 : 1; }
+    }
+
+    /**
+     * A per-call onClose (a lambda holding the response) is dropped as it runs: the thread's pooled context
+     * and lanes keep no consumer of the trace and the nested Trace Blocks they served last.
+     */
+    @Test
+    void anIdleThreadKeepsNoOnCloseConsumer() throws Exception {
+        assertNull(onThread("request", () -> {
+            Report root = new Report(), nested = new Report(), task = new Report();
+            ExecutorService pool = TempoTest.worker("worker-1");
+            try (Trace t = Tempo.trace(SEARCH, opts().onClose(root))) {
+                try (Trace n = Tempo.trace(DECODE, new Options().onClose(nested))) {
+                    n.span(LOAD).close();
+                }
+                pool.submit(Tempo.runnable(MATCH, () -> Tempo.trace(DECODE, new Options().onClose(task)).close())).get();
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+            assertEquals(1, root.runs);
+            assertEquals(1, nested.runs);
+            assertEquals(1, task.runs);
+            assertNull(Retained.of(Tempo.SLOT.get()).instances.get("Report"));
+            try {
+                assertNull(pool.submit(() -> Retained.of(Tempo.SLOT.get()).instances.get("Report")).get());
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            } finally {
+                pool.shutdown();
+            }
+        }));
+    }
+
     // ---- the chunk pool ------------------------------------------------------------------------------
 
     @Test

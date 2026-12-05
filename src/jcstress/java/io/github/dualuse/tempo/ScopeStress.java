@@ -183,7 +183,12 @@ public final class ScopeStress {
             ctx.register(root, root.gen);
             ctx.scope.lane = root;
             root.openRoot(N, 0, -1);
-            task = new Tempo.RunnableTask(root, N, () -> Tempo.span(X).close());
+            task = new Tempo.RunnableTask(root, N, () -> { // a span, then misuse: closed again, and a null name
+                Tempo.Span x = Tempo.span(X);
+                x.close();
+                x.close();
+                Tempo.span((String) null).close();
+            });
         }
 
         @Actor

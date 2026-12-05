@@ -10,13 +10,18 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static io.github.dualuse.tempo.Tempo.NOOP;
 import static org.junit.jupiter.api.Assertions.*;
 
 /** A trace's close: {@code Options.onClose}, {@link Printer}, {@code Options.fresh()}, and the pools a close fills. */
 class CloseTest {
-    static final Name SEARCH = TempoTest.SEARCH, DECODE = TempoTest.DECODE, LOAD = TempoTest.LOAD, RERANK = TempoTest.RERANK;
+    static final Name SEARCH = TempoTest.SEARCH, DECODE = TempoTest.DECODE, LOAD = TempoTest.LOAD, RERANK = TempoTest.RERANK,
+            JOIN = TempoTest.JOIN;
 
     final TempoTest.Clock clock = new TempoTest.Clock();
 
@@ -162,6 +167,118 @@ class CloseTest {
         assertSame(lane, u.lane);
         assertSame(t, u); // the lane's own handle at depth 0: a handle kept past its trace is stale
         u.close();
+    }
+
+    /**
+     * An onClose that opens a trace of its own (an instrumented logger) takes new records and handles at the
+     * depth it opens at: the handle it was handed still reads its nested Trace Block, not the logger's.
+     */
+    @Test
+    void anOnCloseThatOpensATraceStillReadsItsOwnNestedTraceBlock() {
+        List<String> seen = new ArrayList<>();
+        Trace t = Tempo.trace(SEARCH, opts());
+        Trace in = Tempo.trace(DECODE, new Options().onClose(x -> {
+            try (Trace log = Tempo.trace(RERANK)) { // nested at the depth just closed
+                log.span(LOAD).close();
+            }
+            seen.add(TempoTest.tree(x) + x.total(TempoTest.MATCH).count() + "/" + x.total(LOAD).count());
+        }));
+        try (Span m = in.span(TempoTest.MATCH)) {
+            clock.add(2);
+        }
+        in.close();
+        assertEquals(List.of(TempoTest.lines("decode 0+2", "  match 0+2") + "1/0"), seen);
+        assertEquals(TempoTest.lines("decode 0+2", "  match 0+2"), TempoTest.tree(in)); // readable again, until its depth opens
+        assertEquals(0, t.misuses());
+        Trace again = Tempo.trace(DECODE); // the depth's pooled handle and record, as before the consumer ran
+        assertSame(in, again);
+        again.close();
+        t.close();
+    }
+
+    /**
+     * A nested Trace Block on a task's lane that outlives its trace reads nothing once that trace has closed,
+     * also after the trace's owner started the next trace on the same pooled context, with a lane of the same
+     * id: its renders are empty, and the misuse is not counted in the next trace.
+     */
+    @Test
+    void aNestedTraceBlockOutlivingItsTraceReadsNothing() throws Exception {
+        ExecutorService one = TempoTest.worker("worker-1"), two = TempoTest.worker("worker-2");
+        try {
+            CountDownLatch opened = new CountDownLatch(1), reused = new CountDownLatch(1);
+            List<String> read = new ArrayList<>();
+            Trace a = Tempo.trace(SEARCH, opts());
+            Future<?> f = one.submit(Tempo.runnable(LOAD, () -> {
+                Trace n = Tempo.trace(DECODE); // nested on the task's lane, lane 1 of a
+                n.span(TempoTest.MATCH).close();
+                opened.countDown();
+                await(reused);
+                read.add(n.toHeader());
+                read.add(TempoTest.tree(n));
+                read.add(String.valueOf(n.total(TempoTest.MATCH).count()));
+                n.close();
+            }));
+            opened.await();
+            Tempo.Context ctx = a.ctx();
+            a.close(); // its task still runs
+            Trace b = Tempo.trace(RERANK, opts());
+            assertSame(ctx, b.ctx());
+            two.submit(Tempo.runnable(JOIN, () -> Tempo.current().span(TempoTest.MATCH).close())).get(); // b's lane 1
+            reused.countDown();
+            f.get();
+            assertEquals(List.of("", "", "0"), read);
+            assertEquals(0, b.misuses());
+            b.close();
+        } finally {
+            one.shutdown();
+            two.shutdown();
+        }
+    }
+
+    /**
+     * A task still running after its trace closed counts its misuse nowhere, and throws by its own trace's
+     * strictness, also once the owner started a strict trace on the same pooled context.
+     */
+    @Test
+    void aStragglersMisuseIsNotTheNextTraces() throws Exception {
+        ExecutorService one = TempoTest.worker("worker-1");
+        try {
+            CountDownLatch begun = new CountDownLatch(1), reused = new CountDownLatch(1);
+            List<Throwable> thrown = new ArrayList<>();
+            Trace a = Tempo.trace(SEARCH, opts());
+            Future<?> f = one.submit(Tempo.runnable(LOAD, () -> {
+                Span task = Tempo.current(), x = task.span(TempoTest.MATCH);
+                x.close();
+                begun.countDown();
+                await(reused);
+                try {
+                    x.close();                                 // again
+                    task.set((Name) null, 1);                  // a null key
+                    task.span((String) null).close();          // a null name
+                    task.set("bytes", 1).fail();
+                } catch (Throwable e) {
+                    thrown.add(e);
+                }
+            }));
+            begun.await();
+            a.close();
+            Trace b = Tempo.trace(RERANK, opts().strict(true));
+            reused.countDown();
+            f.get();
+            assertEquals(List.of(), thrown);
+            assertEquals(0, b.misuses());
+            b.close();
+        } finally {
+            one.shutdown();
+        }
+    }
+
+    private static void await(CountDownLatch l) {
+        try {
+            assertTrue(l.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        }
     }
 
     /**

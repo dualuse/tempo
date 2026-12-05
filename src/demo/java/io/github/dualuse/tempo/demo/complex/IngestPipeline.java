@@ -235,9 +235,9 @@ public final class IngestPipeline {
         body.setLength(body.length() - 1); // the last comma
         body.append('}');
 
-        // A response holds a snapshot, never the trace. The header keeps to its byte limit.
-        Tempo.Trace snap = t; // rendered as the trace closes
-        String header = snap.toHeader();
+        // The response's headers are rendered from the trace itself as it closes (this runs in its onClose):
+        // strings, kept after the trace is gone. The header keeps to its byte limit.
+        String header = t.toHeader();
 
         int headerBytes = Demo.bytes(header);
         int headerSpans = Integer.parseInt(Demo.field(header, "e"), 36), recorded = Demo.count(t, v -> true);
@@ -245,7 +245,7 @@ public final class IngestPipeline {
         Demo.say("  (backpressure, flag w) on the decode threads and on main, the request thread.");
         Demo.say(String.format(Locale.ROOT, "Tempo-Timing: %d of the %d spans recorded in %d bytes, folded per stage.",
                 headerSpans, recorded, headerBytes));
-        Demo.respond(snap.toRuntime(3), snap.toServerTiming(), header, snap.toLink());
+        Demo.respond(t.toRuntime(3), t.toServerTiming(), header, t.toLink());
         Demo.body(body);
 
         check(t, header, headerBytes, headerSpans, recorded);
