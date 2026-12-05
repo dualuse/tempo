@@ -59,7 +59,7 @@ final class Kept {
 
     void forEachSpan(Tempo.SpanVisitor visitor) { snapshot().forEachSpan(visitor); }
 
-    void forEachTop(Here.TopVisitor visitor) { Here.forEachTop(snapshot(), visitor); }
+    void forEachPhase(Here.PhaseVisitor visitor) { Here.forEachPhase(snapshot(), visitor); }
 
     Tempo.Total total(Tempo.Name name) { return live() || copy == null ? trace.total(name) : copy.total(name); }
 

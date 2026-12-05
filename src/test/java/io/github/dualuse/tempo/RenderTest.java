@@ -22,7 +22,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * The renderers of the root's phases: {@code Runtime} text, generic {@code Server-Timing}, the phases a
- * test reads ({@link Here#forEachTop}), and a {@link Tempo.Printer}'s line.
+ * test reads ({@link Here#forEachPhase}), and a {@link Tempo.Printer}'s line.
  */
 class RenderTest {
 
@@ -89,10 +89,10 @@ class RenderTest {
     }
 
     @Test
-    void forEachTopVisitsThePhasesInStartOrder() {
+    void forEachPhaseVisitsThePhasesInStartOrder() {
         Kept t = threePhases(Tempo.trace(SEARCH, opts()));
         List<String> got = new ArrayList<>();
-        t.forEachTop((name, start, dur) -> got.add(name + "|" + start + "+" + dur));
+        t.forEachPhase((name, start, dur) -> got.add(name + "|" + start + "+" + dur));
         assertEquals(List.of("Decode Input|0+1234567",
                 "Rerank & Filter=Top(10)|1234567+250000000",
                 "match|251234567+1500000000"), got);
@@ -120,7 +120,7 @@ class RenderTest {
         t.close();
         assertEquals("0.250s", tKept.toRuntime(3));
         assertEquals("total;dur=250.000", tKept.toServerTiming());
-        tKept.forEachTop((name, start, dur) -> fail("no phase"));
+        tKept.forEachPhase((name, start, dur) -> fail("no phase"));
     }
 
     @Test
@@ -193,7 +193,7 @@ class RenderTest {
         assertEquals("decode-input;dur=1.235, rerank-filter-top-10-;dur=250.000, match;dur=1500.000, total;dur=1751.235",
                 before.toServerTiming());
         List<String> got = new ArrayList<>();
-        Here.forEachTop(before, (name, start, dur) -> got.add(name + "|" + start + "+" + dur));
+        Here.forEachPhase(before, (name, start, dur) -> got.add(name + "|" + start + "+" + dur));
         assertEquals(3, got.size());
         assertEquals("0.000s", t.snapshot().toRuntime(3));
     }

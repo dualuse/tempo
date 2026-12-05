@@ -111,7 +111,7 @@ class CloseTest {
         assertSame(Printer.Form.RUNTIME, Printer.Form.valueOf("RUNTIME"));
     }
 
-    /** RUNTIME keeps the cut-off suffixes of the line printOnClose wrote. */
+    /** RUNTIME ends its line with what was cut off past a limit. */
     @Test
     void aPrinterAddsWhatWasCutOff() {
         List<String> out = new ArrayList<>();
@@ -287,7 +287,7 @@ class CloseTest {
      */
     @Test
     void aRenderAllocatesOnlyItsResult() {
-        for (int rows : new int[] {300, 10_000}) {
+        for (int rows : new int[] {300, 10_000, 100_000}) {
             Trace t = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE));
             for (int i = 0; i < rows / 10; i++) {
                 try (Span p = t.span(DECODE)) {

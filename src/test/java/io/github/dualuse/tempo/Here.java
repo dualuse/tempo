@@ -55,20 +55,20 @@ final class Here {
     static boolean recording(Tempo.Span s) { return s.lane != null && !s.lane.retired(); }
 
     /** Visits the phases of the trace's root (or of a nested Trace Block's row): name, start and duration. */
-    static void forEachTop(Tempo.Trace t, TopVisitor visitor) {
+    static void forEachPhase(Tempo.Trace t, PhaseVisitor visitor) {
         Tempo.Tops tops = t.tops(new Tempo.Tops());
         for (int i = 0; i < tops.n; i++) visitor.visit(Tempo.Name.byId(tops.name[i]), tops.start[i], tops.dur[i]);
     }
 
-    /** Like {@link #forEachTop(Tempo.Trace, TopVisitor)} of a copy. */
-    static void forEachTop(Tempo.Snapshot s, TopVisitor visitor) {
+    /** Like {@link #forEachPhase(Tempo.Trace, PhaseVisitor)} of a copy. */
+    static void forEachPhase(Tempo.Snapshot s, PhaseVisitor visitor) {
         Tempo.Tops tops = s.tops(new Tempo.Tops());
         for (int i = 0; i < tops.n; i++) visitor.visit(Tempo.Name.byId(tops.name[i]), tops.start[i], tops.dur[i]);
     }
 
     /** Receives a phase of a trace's root. */
     @FunctionalInterface
-    interface TopVisitor {
+    interface PhaseVisitor {
         void visit(Tempo.Name name, long startNanos, long durationNanos);
     }
 }

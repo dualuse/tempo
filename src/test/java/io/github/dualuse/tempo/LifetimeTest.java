@@ -446,11 +446,11 @@ class LifetimeTest {
     }
 
     /**
-     * release() races the start of a task, thousands of times: whichever side wins the lane state, every
+     * A trace's close races the start of its task, thousands of times: whichever side wins the lane state, every
      * lane ends retired with its chunks returned, and the task records either completely or not at all.
      */
     @Test
-    void releaseRacingATaskStartRetiresEveryLane() throws Exception {
+    void aCloseRacingATaskStartRetiresEveryLane() throws Exception {
         ExecutorService pool = Executors.newSingleThreadExecutor();
         int begun = 0, refused = 0;
         try {

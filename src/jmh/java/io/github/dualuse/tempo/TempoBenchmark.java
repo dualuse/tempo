@@ -1,5 +1,6 @@
 package io.github.dualuse.tempo;
 
+import org.openjdk.jmh.annotations.AuxCounters;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.CompilerControl;
@@ -27,12 +28,13 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Supplier;
 
 /**
- * Recording cost. Run with {@code -prof gc} and read {@code gc.alloc.rate.norm} (B/op).
+ * Recording and rendering cost. Run with {@code -prof gc} and read {@code gc.alloc.rate.norm} (B/op).
  *
- * <p>The cycling benchmarks close (which releases) and replace their trace every {@code cycle} operations,
- * so their B/op includes the per-trace setup divided by {@code cycle}. {@link CostGate} separates
- * the two and gates them in CI ({@code ./gradlew jmhGate}), together with the times of the cost promises
- * as ratios to {@link #baselineNanoTime()} in the same run.
+ * <p>The cycling benchmarks close their trace, which hands it back to the thread's pools, and start the
+ * next every {@code cycle} operations, so their B/op includes the per-trace setup divided by {@code
+ * cycle}. {@link CostGate} separates the two and gates them in CI ({@code ./gradlew jmhGate}), together
+ * with the times of the cost promises as ratios to {@link #baselineNanoTime()} in the same run. A render
+ * counts the bytes of the String it returns in {@link Out}, so the gate holds it to nothing besides.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -91,8 +93,8 @@ public class TempoBenchmark {
 
     /**
      * Like {@link Cycling} with traces of 10,000 and 100,000 spans, whose lane grows its chunk directory
-     * past the 64 chunks of 256 rows it starts with. The thread keeps the grown directory for its next
-     * lane (up to {@code Lane.KEEP_CHUNKS} entries) and the pool the chunks, so the next trace grows nothing.
+     * past the 64 chunks of 256 rows it starts with. The pooled lane keeps the grown directory for the
+     * thread's next trace and the pool the chunks, so the next trace grows nothing.
      */
     @State(Scope.Thread)
     public static class Large {
@@ -180,6 +182,24 @@ public class TempoBenchmark {
 
         @TearDown(Level.Trial)
         public void tearDown() {
+            trace.close();
+        }
+    }
+
+    /** A trace without a limit and a nested Trace Block in it with a sub-cap of 0: every span in it is cut off. */
+    @State(Scope.Thread)
+    public static class PastSubCap {
+        Tempo.Trace trace, block;
+
+        @Setup(Level.Trial)
+        public void setUp() {
+            trace = Tempo.trace(ROOT, UNLIMITED);
+            block = Tempo.trace(BLOCK, new Tempo.Options().limit(0));
+        }
+
+        @TearDown(Level.Trial)
+        public void tearDown() {
+            block.close();
             trace.close();
         }
     }
@@ -330,6 +350,18 @@ public class TempoBenchmark {
         s.cycled().set(KEY, 42L);
     }
 
+    /** {@code fail()}: a flag on the span's row. */
+    @Benchmark
+    public Tempo.Span fail(OneTrace s) {
+        return s.trace.fail();
+    }
+
+    /** {@code waiting()}: a flag on the span's row. */
+    @Benchmark
+    public Tempo.Span waiting(OneTrace s) {
+        return s.trace.waiting();
+    }
+
     /** Submit side of a drawn task: its record and the one {@code RunnableTask} object (cost promise 2). */
     @Benchmark
     public Tempo.Task task(CyclingTwice s) {
@@ -397,8 +429,8 @@ public class TempoBenchmark {
     }
 
     /**
-     * A nested Trace Block, opened and closed in a trace, whose one allocation is its {@code Trace}, its span
-     * handle and scope in one object.
+     * A nested Trace Block, opened and closed in a trace: cost promise 1 (0 B: its handle and its scope record
+     * are its depth's, reset at every open) and 5 (at most 8 times {@link #baselineNanoTime()}).
      */
     @Benchmark
     public Tempo.Trace nestedTrace(Cycling s) {
@@ -419,9 +451,8 @@ public class TempoBenchmark {
     }
 
     /**
-     * A nested Trace Block called many times in one trace, each call with a drawn task run inline: its {@code
-     * Trace} and the {@code RunnableTask} are the call's allocations, and its cost does not grow with the
-     * calls before it.
+     * A nested Trace Block called many times in one trace, each call with a drawn task run inline: the {@code
+     * RunnableTask} is the call's one allocation, and its cost does not grow with the calls before it.
      */
     @Benchmark
     public Tempo.Trace blockCallWithTask(Blocks s) {
@@ -434,7 +465,7 @@ public class TempoBenchmark {
 
     /**
      * {@code add} in a nested Trace Block called many times: the duration is an event on the lane, attached to
-     * the nested Trace Block's row, in the lane's pooled chunks, so the call allocates its {@code Trace} only.
+     * the nested Trace Block's row, in the lane's pooled chunks, so the call allocates nothing.
      */
     @Benchmark
     public Tempo.Trace addInBlock(Blocks s) {
@@ -446,17 +477,18 @@ public class TempoBenchmark {
     }
 
     /**
-     * A nested Trace Block called many times in one trace, each call reading its own total when it ends: the
-     * read covers its rows and events on its lane, not the trace's, so it costs the same however many calls
-     * came before.
+     * A nested Trace Block called many times in one trace, each call reading its own total before it ends:
+     * the read covers its rows and events on its lane, not the trace's, so it costs the same however many
+     * calls came before, and allocates only the {@code Total} it returns.
      */
     @Benchmark
     public Tempo.Total blockTotal(Blocks s) {
         s.cycle();
         Tempo.Trace in = Tempo.trace(BLOCK);
         in.span(CHILD).close();
+        Tempo.Total total = in.total(CHILD);
         in.close();
-        return in.total(CHILD);
+        return total;
     }
 
     /**
@@ -466,6 +498,12 @@ public class TempoBenchmark {
     @Benchmark
     public void spanCutOff(PastLimit s) {
         s.trace.span(CHILD).close();
+    }
+
+    /** Cost promise 3 past a sub-cap: a span in a nested Trace Block whose own limit is spent, cut off as {@link #spanCutOff}. */
+    @Benchmark
+    public void spanSubCapCutOff(PastSubCap s) {
+        s.block.span(CHILD).close();
     }
 
     /** One read of the calling thread's CPU time, as taken at lane roots and nested Trace Blocks. */
@@ -537,29 +575,62 @@ public class TempoBenchmark {
     }
 
     /**
-     * A trace of 300 spans to render: 30 spans of 9 children each, a long attribute on every third child and
-     * a double on every fifth. The header limit is raised so the whole value is written. Its root stays open
-     * until the trial ends, as a render happens on the trace's thread before it closes.
+     * The String a render returned, counted per render (a walk counts as a render of nothing): {@link
+     * CostGate} takes its size off the bytes the render allocated, so the gate holds a render to nothing
+     * besides its result. Reset by JMH before each iteration.
+     */
+    @State(Scope.Thread)
+    @AuxCounters(AuxCounters.Type.EVENTS)
+    public static class Out {
+        /** The bytes of the Strings returned, 64-bit JVM with compressed oops, Latin-1 (every value here is ASCII). */
+        public long resultBytes;
+        public long renders;
+
+        String count(String value) {
+            resultBytes += 24 + (16 + value.length() + 7 & ~7); // the String, then its byte[]
+            renders++;
+            return value;
+        }
+
+        /** A walk, which returns nothing. */
+        void walked() { renders++; }
+    }
+
+    /** What a walk of {@code forEachSpan} adds up, so the walk is not taken away. */
+    static long walked;
+    static final Tempo.SpanVisitor WALK = v -> walked += v.durationNanos();
+
+    /**
+     * Fills {@code t} like a request: two phases on the root and {@code rows / 10} spans of 9 children each,
+     * a long attribute on every third child and a double on every fifth.
+     */
+    static void fill(Tempo.Trace t, int rows) {
+        t.phase(CHILD);
+        for (int i = 0; i < rows / 10; i++) {
+            if (i == rows / 20) t.phase(KEY);
+            try (Tempo.Span parent = t.span(CHILD)) {
+                for (int j = 0; j < 9; j++) {
+                    Tempo.Span c = parent.span(j % 2 == 0 ? CHILD : KEY);
+                    if (j % 3 == 0) c.set(KEY, 1000L * i + j);
+                    if (j % 5 == 0) c.set(RATIO, i / 7.0);
+                    c.close();
+                }
+            }
+        }
+    }
+
+    /**
+     * A trace of 300 spans to render ({@link #fill}). The header limit is raised so the whole value is
+     * written. It stays open until the trial ends: a render happens on the trace's thread before it closes.
      */
     @State(Scope.Thread)
     public static class Rendered {
         Tempo.Trace trace;
-        Tempo.Snapshot snapshot;
 
         @Setup(Level.Trial)
         public void setUp() {
             trace = Tempo.trace(ROOT, new Tempo.Options().headerBytes(1 << 16));
-            for (int i = 0; i < 30; i++) {
-                try (Tempo.Span parent = trace.span(CHILD)) {
-                    for (int j = 0; j < 9; j++) {
-                        Tempo.Span c = parent.span(j % 2 == 0 ? CHILD : KEY);
-                        if (j % 3 == 0) c.set(KEY, 1000L * i + j);
-                        if (j % 5 == 0) c.set(RATIO, i / 7.0);
-                        c.close();
-                    }
-                }
-            }
-            snapshot = trace.snapshot();
+            fill(trace, 300);
         }
 
         @TearDown(Level.Trial)
@@ -568,31 +639,49 @@ public class TempoBenchmark {
         }
     }
 
-    /** {@code Trace.toHeader()}: a snapshot of the trace, then the value. */
+    /** {@code Trace.toHeader()}, the whole value: cost promise 6, its String only. */
     @Benchmark
-    public String toHeader(Rendered s) {
-        return s.trace.toHeader();
-    }
-
-    /** The value of a snapshot taken once: the encoder alone. */
-    @Benchmark
-    public String snapshotToHeader(Rendered s) {
-        return s.snapshot.toHeader();
+    public String toHeader(Rendered s, Out o) {
+        return o.count(s.trace.toHeader());
     }
 
     /**
      * The same value under 1,000 bytes: the encoder, then the ladder of FORMAT.md §7.1, whose first fold
-     * (the root's 30 children, the largest group) fits. Reported, not gated.
+     * (the root's 30 children, the largest group) fits; its String only.
      */
     @Benchmark
-    public String snapshotToHeaderLadder(Rendered s) {
-        return s.snapshot.toHeader(1000);
+    public String toHeaderLadder(Rendered s, Out o) {
+        return o.count(s.trace.toHeader(1000));
+    }
+
+    /** {@code Trace.toLink()}: the value deflated and encoded into the viewer's URL; its String only. */
+    @Benchmark
+    public String toLink(Rendered s, Out o) {
+        return o.count(s.trace.toLink());
+    }
+
+    /** {@code Trace.toRuntime(3)}: the root's phases in seconds; its String only. */
+    @Benchmark
+    public String toRuntime(Rendered s, Out o) {
+        return o.count(s.trace.toRuntime(3));
+    }
+
+    /** {@code Trace.toServerTiming()}: the root's phases in milliseconds; its String only. */
+    @Benchmark
+    public String toServerTiming(Rendered s, Out o) {
+        return o.count(s.trace.toServerTiming());
+    }
+
+    /** {@code Trace.forEachSpan}: a walk of the trace with the thread's reused view, 0 B. */
+    @Benchmark
+    public void forEachSpan(Rendered s, Out o) {
+        s.trace.forEachSpan(WALK);
+        o.walked();
     }
 
     /**
-     * A trace of 10,000 and 100,000 rows, open as {@link Rendered}'s, shaped like it: {@code rows / 10} spans of 9
-     * children each, a long attribute on every third child and a double on every fifth. Unlimited, so every
-     * span is a row; the default header limit of 3,000 bytes, so {@link #toHeaderLarge} goes down the ladder.
+     * A trace of 10,000 and 100,000 rows ({@link #fill}), open as {@link Rendered}'s. Unlimited, so every span
+     * is a row; the default header limit of 3,000 bytes, so {@link #toHeaderLarge} goes down the ladder.
      */
     @State(Scope.Thread)
     public static class RenderedLarge {
@@ -603,16 +692,7 @@ public class TempoBenchmark {
         @Setup(Level.Trial)
         public void setUp() {
             trace = Tempo.trace(ROOT, UNLIMITED);
-            for (int i = 0; i < rows / 10; i++) {
-                try (Tempo.Span parent = trace.span(CHILD)) {
-                    for (int j = 0; j < 9; j++) {
-                        Tempo.Span c = parent.span(j % 2 == 0 ? CHILD : KEY);
-                        if (j % 3 == 0) c.set(KEY, 1000L * i + j);
-                        if (j % 5 == 0) c.set(RATIO, i / 7.0);
-                        c.close();
-                    }
-                }
-            }
+            fill(trace, rows);
         }
 
         @TearDown(Level.Trial)
@@ -621,21 +701,41 @@ public class TempoBenchmark {
         }
     }
 
-    /** {@code Trace.snapshot()} of a large trace: the copy of its rows and events, per row. */
-    @Benchmark
-    public Tempo.Snapshot snapshotLarge(RenderedLarge s) {
-        return s.trace.snapshot();
-    }
-
     /**
-     * {@code Trace.toHeader()} of a large trace: the snapshot, the encoder's whole value, and the ladder of
-     * FORMAT.md §7.1 down to 3,000 bytes. Its time grows with the rows, not faster.
+     * {@code Trace.toHeader()} of a large trace: the encoder's whole value, and the ladder of FORMAT.md §7.1
+     * down to 3,000 bytes, its String only. Its time grows with the rows, not faster.
      */
     @Benchmark
-    public String toHeaderLarge(RenderedLarge s) {
-        return s.trace.toHeader();
+    public String toHeaderLarge(RenderedLarge s, Out o) {
+        return o.count(s.trace.toHeader());
     }
 
+    /** {@code Trace.toLink()} of a large trace: the header's value, deflated and encoded; its String only. */
+    @Benchmark
+    public String toLinkLarge(RenderedLarge s, Out o) {
+        return o.count(s.trace.toLink());
+    }
+
+    /** {@code Trace.toRuntime(3)} of a large trace; its String only. */
+    @Benchmark
+    public String toRuntimeLarge(RenderedLarge s, Out o) {
+        return o.count(s.trace.toRuntime(3));
+    }
+
+    /** {@code Trace.toServerTiming()} of a large trace; its String only. */
+    @Benchmark
+    public String toServerTimingLarge(RenderedLarge s, Out o) {
+        return o.count(s.trace.toServerTiming());
+    }
+
+    /** {@code Trace.forEachSpan} of a large trace, 0 B. */
+    @Benchmark
+    public void forEachSpanLarge(RenderedLarge s, Out o) {
+        s.trace.forEachSpan(WALK);
+        o.walked();
+    }
+
+    /** A root trace started and closed on a warm thread: cost promise 1, 0 B (its context, lane and handle are pooled). */
     @Benchmark
     public void traceLifecycle() {
         Tempo.Trace t = Tempo.trace(ROOT, UNLIMITED);

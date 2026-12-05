@@ -2214,8 +2214,8 @@ class TempoTest {
     }
 
     /**
-     * A task begun on a thread past the lane limit is cut off with its queue wait; one begun with tryBegin, its run
-     * not counted, and what the worker opens before it closes the task's span stays out of the trace.
+     * A task begun on a thread past the lane limit is cut off with its queue wait; a bare task's run is not
+     * counted, and what the worker opens before it closes the task's span stays out of the trace.
      */
     @Test
     void tasksPastTheLaneLimitAreCutOffWithTheirWait() throws Exception {

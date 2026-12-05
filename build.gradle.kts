@@ -212,7 +212,7 @@ tasks.register<JavaExec>("jmh") {
     args = (providers.gradleProperty("jmh.args").orNull ?: "-prof gc").trim().split(Regex("\\s+"))
 }
 
-// ./gradlew jmhGate [-PtestJdk=11]   the CI cost gate (CostGate): allocation and the four cost promises, about four minutes
+// ./gradlew jmhGate [-PtestJdk=11]   the CI cost gate (CostGate): the six cost promises, about seven minutes
 tasks.register<JavaExec>("jmhGate") {
     group = "verification"
     description = "Runs the gated benchmarks and fails when one breaks a cost promise or an allocation gate."

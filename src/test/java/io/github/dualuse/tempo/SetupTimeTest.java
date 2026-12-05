@@ -57,11 +57,11 @@ class SetupTimeTest {
     static String starts(Trace t) {
         StringBuilder b = new StringBuilder();
         t.forEachSpan(v -> b.append(v.name()).append(' ').append(v.startNanos()).append('+').append(v.durationNanos()).append('\n'));
-        Here.forEachTop(t, (name, start, dur) -> b.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
+        Here.forEachPhase(t, (name, start, dur) -> b.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
         Tempo.Snapshot s = t.snapshot();
         StringBuilder c = new StringBuilder();
         s.forEachSpan(v -> c.append(v.name()).append(' ').append(v.startNanos()).append('+').append(v.durationNanos()).append('\n'));
-        Here.forEachTop(s, (name, start, dur) -> c.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
+        Here.forEachPhase(s, (name, start, dur) -> c.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
         assertEquals(b.toString(), c.toString(), "the snapshot reads as the trace");
         return b.toString();
     }
@@ -69,11 +69,11 @@ class SetupTimeTest {
     static String starts(Kept t) {
         StringBuilder b = new StringBuilder();
         t.forEachSpan(v -> b.append(v.name()).append(' ').append(v.startNanos()).append('+').append(v.durationNanos()).append('\n'));
-        t.forEachTop((name, start, dur) -> b.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
+        t.forEachPhase((name, start, dur) -> b.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
         Tempo.Snapshot s = t.snapshot();
         StringBuilder c = new StringBuilder();
         s.forEachSpan(v -> c.append(v.name()).append(' ').append(v.startNanos()).append('+').append(v.durationNanos()).append('\n'));
-        Here.forEachTop(s, (name, start, dur) -> c.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
+        Here.forEachPhase(s, (name, start, dur) -> c.append("top ").append(name).append(' ').append(start).append('+').append(dur).append('\n'));
         assertEquals(b.toString(), c.toString(), "the snapshot reads as the trace");
         return b.toString();
     }
@@ -134,9 +134,9 @@ class SetupTimeTest {
             t.close();
             List<Long> starts = new ArrayList<>();
             tKept.forEachSpan(v -> starts.add(v.startNanos()));
-            tKept.forEachTop((name, start, dur) -> starts.add(start));
+            tKept.forEachPhase((name, start, dur) -> starts.add(start));
             tKept.snapshot().forEachSpan(v -> starts.add(v.startNanos()));
-            Here.forEachTop(tKept.snapshot(), (name, start, dur) -> starts.add(start));
+            Here.forEachPhase(tKept.snapshot(), (name, start, dur) -> starts.add(start));
             assertEquals(List.of(0L, 0L, 0L, 0L, 0L, 0L), starts, "cpu " + cpu);
         }
     }
