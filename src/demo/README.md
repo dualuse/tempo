@@ -39,10 +39,11 @@ All demos write their code the same way:
   `try (Tempo.Span s = t.span("load")) { ... }`. `t.span("store", () -> { ... })` and
   `t.span("render", () -> ...)` are the compact form for a lambda, without and with a value; a throw
   from the body flags the span failed and is rethrown as it was.
-- **Handles are passed, or code opens a trace of its own.** A handler gets the trace's handle (or a
-  span's) and opens its spans on it. Code that is handed no handle, a shared helper or a task's body,
-  opens `Tempo.trace(name)`: inside a request that is a nested Trace Block under the innermost open
-  span of its thread, outside one a trace by itself.
+- **No handle is passed to record on.** The method that opens a trace opens its spans on the trace's
+  handle. Code further down, a shared helper, a stage of a pipeline or a task's body, is handed no
+  handle and opens `Tempo.trace(name)`: inside a request that is a nested Trace Block under the
+  innermost open span of its thread, outside one a trace by itself. Methods that only read a trace
+  (the checks, a report) read it while it is open or in its `onClose` consumer.
 - **Read in `Options.onClose`.** A trace is rendered and read while it is open, or in its onClose
   consumer as it closes; its close hands it back to the thread's pools.
 - **Names.** Every method that takes a `Tempo.Name` also takes a `String`, looked up in a global
@@ -73,7 +74,7 @@ totals, headers, nested Trace Blocks), and the complex ones combine them into a 
 |---|---|---|
 | `FirstTrace` | One request recorded as a trace: spans opened on its handle, a helper that opens a trace of its own (a nested Trace Block), a number on a span, the four response headers. | `Tempo.trace`, `Options.strict`, `t.span` / `t.span(name, body)`, `Span.set`, `Trace.forEachSpan`, `Options.onClose` |
 | `StopwatchSteps` | A job that used to time itself with a stopwatch: phases named before or after they run, times a library measured itself from `System.nanoTime()` readings added to the totals, an unnamed span labelled by its phases, and the `Runtime` and `Server-Timing` headers from the phases. | `phase`, `done` / `done(name)`, `Span.add`, `t.span("")`, `Options.onClose` with a `Tempo.Printer`, `forEachSpan`, `toRuntime`, `toServerTiming` |
-| `AttributesAndFailures` | Numbers on spans, failed and given-up work, shared code that opens a trace of its own or annotates the span it is handed, and what happens to a span left open. | long and double attributes, `fail`, `t.span(name, body)`, nested Trace Blocks, healed misuse (`m`) versus `strict` |
+| `AttributesAndFailures` | Numbers on spans, failed and given-up work, shared code that opens a trace of its own and puts its numbers on it, and what happens to a span left open. | long and double attributes, `fail`, `t.span(name, body)`, nested Trace Blocks, healed misuse (`m`) versus `strict` |
 
 ### Medium: one concept each
 
@@ -89,8 +90,8 @@ totals, headers, nested Trace Blocks), and the complex ones combine them into a 
 
 | Demo | What it teaches | Combines |
 |---|---|---|
-| `SearchRequest` | One request through a filter and a handler with an `io` pool and a `cpu` pool: a chain of tasks request → `io-N` → `cpu-N`, a handler handed the trace's handle to mark its phases, an early exit that cancels every task not yet begun (`Task.cancel`), a straggler still open at render. | `LimitAndCutOff`, `WorkerPool`, `ResponseHeaders` |
-| `IngestPipeline` | An upload processed by stage workers connected by bounded queues: hand-written workers that run the request's `RunnableTask`s queued for them, backpressure, end of stream, a summary from totals. | `WorkerPool`, `MetricsAndTotals`, `ResponseHeaders` |
+| `SearchRequest` | One request through a filter and a handler with an `io` pool and a `cpu` pool: a chain of tasks request → `io-N` → `cpu-N`, the handler's steps as phases of the request, an early exit that cancels every task not yet begun (`Task.cancel`), a straggler still open at render. | `LimitAndCutOff`, `WorkerPool`, `ResponseHeaders` |
+| `IngestPipeline` | An upload processed by stage workers connected by bounded queues: hand-written workers that run the request's `RunnableTask`s queued for them, each stage's per-frame work in nested Trace Blocks, backpressure, end of stream, a summary from totals. | `WorkerPool`, `MetricsAndTotals`, `ResponseHeaders` |
 | `BatchUpload` | A batch processed in parallel with nested fan-out (two hops), one corrupt item, a bounded pool that refuses work, and a deadline enforced by the workers and the request thread at once, one cancel winning per item; each item is a `Tempo.runnable` task and its own future. | `WorkerPool`, `AttributesAndFailures` |
 | `PoolDiagnosis` | One pool or two? The same concurrent load under both layouts, compared by reading the traces in code (totals for the queue waits, a walk for threads and CPU), with `--diff`, `--stats` and `--pools`. | `WorkerPool`, `MetricsAndTotals`, reading a trace (`ResponseHeaders`) |
 

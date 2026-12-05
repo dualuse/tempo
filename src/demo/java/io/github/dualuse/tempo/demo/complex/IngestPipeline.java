@@ -84,9 +84,12 @@ public final class IngestPipeline {
     /** End of stream: a stage that takes it finishes its work, passes it on and returns. */
     static final Frame END = new Frame(0);
 
-    /** A stage's loop for one upload, run on its worker, its spans opened on {@code loop}; returns the frames it handled. */
+    /**
+     * A stage's loop for one upload, run on its worker; returns the frames it handled. It is handed no handle:
+     * its per-frame work opens traces of its own, nested Trace Blocks under the stage's loop.
+     */
     interface Stage {
-        int run(Tempo.Span loop) throws InterruptedException;
+        int run() throws InterruptedException;
     }
 
     /** Tells a worker to stop: the service is shutting down. Made outside any trace, it records nothing. */
@@ -150,7 +153,7 @@ public final class IngestPipeline {
     static void loop(Stage stage) {
         try (Tempo.Trace loop = Tempo.trace(LOOP)) {
             try {
-                loop.set(FRAMES, stage.run(loop));
+                loop.set(FRAMES, stage.run());
             } catch (InterruptedException e) {
                 loop.fail(); // while the span is open: after its close a call through it is stale
                 Thread.currentThread().interrupt();
@@ -181,9 +184,9 @@ public final class IngestPipeline {
 
             // Each stage worker joins the trace for this upload: one job, and so one task, per worker.
             List<Tempo.RunnableTask> stages = new ArrayList<>();
-            for (Worker w : decoders) stages.add(w.submit(DECODER, loop -> decode(loop, toDecode, toDescribe)));
-            stages.add(describer.submit(DESCRIBER, loop -> describe(loop, toDescribe, toStore)));
-            stages.add(writer.submit(WRITER, loop -> store(loop, toStore)));
+            for (Worker w : decoders) stages.add(w.submit(DECODER, () -> decode(toDecode, toDescribe)));
+            stages.add(describer.submit(DESCRIBER, () -> describe(toDescribe, toStore)));
+            stages.add(writer.submit(WRITER, () -> store(toStore)));
 
             try (Tempo.Span r = t.span(RECEIVE)) {
                 long bytes = 0;
@@ -194,9 +197,9 @@ public final class IngestPipeline {
                         c.set(BYTES, f.bytes);
                     }
                     bytes += f.bytes;
-                    put(r, toDecode, f);
+                    put(toDecode, f);
                 }
-                for (int i = 0; i < DECODERS; i++) put(r, toDecode, END); // one pill per decoder
+                for (int i = 0; i < DECODERS; i++) put(toDecode, END); // one pill per decoder
                 r.set(BYTES, bytes);
             }
 
@@ -243,29 +246,29 @@ public final class IngestPipeline {
     }
 
     /**
-     * Hands a frame to the next stage; a put that has to wait for room is backpressure, a span under {@code
-     * in}, the span the caller has open (receive on the request thread, the stage's loop on a worker).
+     * Hands a frame to the next stage; a put that has to wait for room is backpressure, a trace of its own,
+     * nested under the span its caller has open (receive on the request thread, the stage's loop on a worker).
      */
-    static void put(Tempo.Span in, BlockingQueue<Frame> next, Frame f) throws InterruptedException {
+    static void put(BlockingQueue<Frame> next, Frame f) throws InterruptedException {
         if (next.offer(f)) return;
-        try (Tempo.Span b = in.span(BACKPRESSURE).waiting()) {
+        try (Tempo.Span b = Tempo.trace(BACKPRESSURE).waiting()) {
             next.put(f);
         }
     }
 
-    static int decode(Tempo.Span loop, BlockingQueue<Frame> in, BlockingQueue<Frame> out) throws InterruptedException {
+    static int decode(BlockingQueue<Frame> in, BlockingQueue<Frame> out) throws InterruptedException {
         int n = 0;
         for (Frame f; (f = in.take()) != END; n++) {
-            try (Tempo.Span d = loop.span(DECODE)) {
+            try (Tempo.Trace d = Tempo.trace(DECODE)) {
                 Demo.cpu(DECODE_US);
             }
-            put(loop, out, f);
+            put(out, f);
         }
-        put(loop, out, END);
+        put(out, END);
         return n;
     }
 
-    static int describe(Tempo.Span loop, BlockingQueue<Frame> in, BlockingQueue<Frame> out) throws InterruptedException {
+    static int describe(BlockingQueue<Frame> in, BlockingQueue<Frame> out) throws InterruptedException {
         int n = 0;
         for (int ends = 0; ends < DECODERS; ) { // done once every decoder has passed its pill on
             Frame f = in.take();
@@ -273,32 +276,32 @@ public final class IngestPipeline {
                 ends++;
                 continue;
             }
-            try (Tempo.Span d = loop.span(DESCRIBE)) {
+            try (Tempo.Trace d = Tempo.trace(DESCRIBE)) {
                 Demo.cpu(DESCRIBE_US);
             }
-            put(loop, out, f);
+            put(out, f);
             n++;
         }
-        put(loop, out, END);
+        put(out, END);
         return n;
     }
 
-    static int store(Tempo.Span loop, BlockingQueue<Frame> in) throws InterruptedException {
+    static int store(BlockingQueue<Frame> in) throws InterruptedException {
         List<Frame> batch = new ArrayList<>(BATCH);
         int n = 0;
         for (Frame f; (f = in.take()) != END; n++) {
-            try (Tempo.Span s = loop.span(STORE)) {
+            try (Tempo.Trace s = Tempo.trace(STORE)) {
                 Demo.cpu(STORE_US); // serialize the frame into the batch
             }
             batch.add(f);
-            if (batch.size() == BATCH) flush(loop, batch);
+            if (batch.size() == BATCH) flush(batch);
         }
-        if (!batch.isEmpty()) flush(loop, batch); // end of stream: the last, partial batch
+        if (!batch.isEmpty()) flush(batch); // end of stream: the last, partial batch
         return n;
     }
 
-    static void flush(Tempo.Span loop, List<Frame> batch) {
-        try (Tempo.Span w = loop.span(FLUSH)) {
+    static void flush(List<Frame> batch) {
+        try (Tempo.Trace w = Tempo.trace(FLUSH)) {
             Demo.io(FLUSH_MS); // one write for the whole batch
             w.set(FRAMES, batch.size());
         }

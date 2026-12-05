@@ -32,12 +32,11 @@ public final class FirstTrace {
             LOOKUP = Tempo.name("lookup"), LOAD = Tempo.name("load"),
             RENDER = Tempo.name("render"), STORE = Tempo.name("store"), BYTES = Tempo.name("bytes");
 
+    /** The trace's root is strict: any misuse is an AssertionError. Its onClose consumer checks and responds. */
+    static final Tempo.Options HELLO_OPTIONS = Tempo.Options.DEFAULTS.strict(true).onClose(FirstTrace::respond);
+
     public static void main(String[] args) throws Exception {
-        // The trace's root span opens here, on this thread; strict turns any misuse into an AssertionError.
-        // Its onClose consumer runs as it closes, while it is still readable: it checks and responds.
-        try (Tempo.Trace t = Tempo.trace("GET /hello", Tempo.Options.DEFAULTS.strict(true).onClose(FirstTrace::respond))) {
-            handle(t, "name=Ada");
-        }
+        handle("name=Ada");
         // Closed: its buffers went back to the thread's pools. The thread is in no trace now, so the next
         // Tempo.trace starts a request of its own rather than a nested Trace Block of this one.
         try (Tempo.Trace next = Tempo.trace("GET /next")) {
@@ -69,29 +68,34 @@ public final class FirstTrace {
         Demo.respond(t);
     }
 
-    /** The request handler: it opens its spans on the trace's handle. */
-    static String handle(Tempo.Trace t, String query) {
-        // t.span(name, body) wraps a lambda in a span: a value comes back, a throw flags the span failed.
-        String name = t.span("parse", () -> {
-            Demo.cpu(1500);
-            return query.substring(query.indexOf('=') + 1);
-        });
+    /**
+     * The request handler: it opens the trace, whose root span starts here on this thread, and its spans on
+     * the trace's handle. The trace closes at the end of the block, and its onClose consumer runs.
+     */
+    static String handle(String query) {
+        try (Tempo.Trace t = Tempo.trace("GET /hello", HELLO_OPTIONS)) {
+            // t.span(name, body) wraps a lambda in a span: a value comes back, a throw flags the span failed.
+            String name = t.span("parse", () -> {
+                Demo.cpu(1500);
+                return query.substring(query.indexOf('=') + 1);
+            });
 
-        // try-with-resources for a block. The handle belongs to this thread and to this span while it is
-        // open, so use it inside the block.
-        String greeting;
-        try (Tempo.Span lookup = t.span("lookup")) {
-            Demo.cpu(100);
-            greeting = load();      // load opens its own trace inside lookup: a child of lookup
-            lookup.set("hit", 1);
+            // try-with-resources for a block. The handle belongs to this thread and to this span while it is
+            // open, so use it inside the block.
+            String greeting;
+            try (Tempo.Span lookup = t.span("lookup")) {
+                Demo.cpu(100);
+                greeting = load();      // load opens its own trace inside lookup: a child of lookup
+                lookup.set("hit", 1);
+            }
+
+            String body = t.span("render", () -> {
+                Demo.cpu(300);
+                return greeting + ", " + name + "!";
+            });
+            t.span("store", () -> { Demo.io(2); });   // a block without a value: store the visit count
+            return body;
         }
-
-        String body = t.span("render", () -> {
-            Demo.cpu(300);
-            return greeting + ", " + name + "!";
-        });
-        t.span("store", () -> { Demo.io(2); });   // a block without a value: store the visit count
-        return body;
     }
 
     /**

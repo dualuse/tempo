@@ -14,8 +14,8 @@ import java.util.concurrent.TimeoutException;
  * <p>It shows numbers on spans (long and double attributes), the two ways a span learns about a failure
  * ({@code t.span(name, body)} on a throw, and {@code fail()} in a catch block while the span is open, also
  * for work given up), shared code that opens a trace of its own without being handed a handle (a nested
- * Trace Block inside the request, a trace by itself outside one), shared code that annotates the span it is
- * handed, and what {@code Options.strict} does with a span left open.
+ * Trace Block inside the request, a trace by itself outside one) and puts its numbers on it, and what
+ * {@code Options.strict} does with a span left open.
  *
  * <pre>
  * ./gradlew -q demo -Pdemo=AttributesAndFailures                      the story and the response
@@ -52,15 +52,16 @@ public final class AttributesAndFailures {
         // A mistake first, and what Tempo does with it with and without strict mode.
         strictAndHealed();
 
-        // strict(true) is for tests: misuse (opening a child on a span that already closed, a call on a
-        // foreign thread, closing a span while a child is still open) throws AssertionError where Tempo
-        // detects it, instead of being healed and counted; so do set and fail after close (see thumbnails
-        // below). In production leave it off.
-        // Its onClose reads the request back as the trace closes, while it still reads.
-        try (Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.strict(true).onClose(AttributesAndFailures::respond))) {
-            upload(t);
-        }
+        upload();
     }
+
+    /**
+     * strict(true) is for tests: misuse (opening a child on a span that already closed, a call on a foreign
+     * thread, closing a span while a child is still open) throws AssertionError where Tempo detects it,
+     * instead of being healed and counted; so do set and fail after close (see thumbnails below). In
+     * production leave it off. Its onClose reads the request back as the trace closes, while it still reads.
+     */
+    static final Tempo.Options UPLOAD_OPTIONS = Tempo.Options.DEFAULTS.strict(true).onClose(AttributesAndFailures::respond);
 
     /** The finished request, read back as its trace closes, and its response. */
     static void respond(Tempo.Trace t) {
@@ -71,7 +72,7 @@ public final class AttributesAndFailures {
         Demo.check(Demo.attribute(t, READ, BYTES) == 48_213, "read carries bytes=48213, a long attribute");
         Demo.check(Demo.attribute(t, PARSE, FIELDS) == 3, "parse carries fields=3, set by the helper");
         Demo.check(Demo.attribute(t, DEDUPE, CHUNKS) == 4 && doubleAttribute(t, DEDUPE, HIT_RATIO) == 0.75,
-                "dedupe carries chunks=4 and hit-ratio=0.75, a double attribute, set by the helper it was handed to");
+                "dedupe carries chunks=4 and hit-ratio=0.75, a double attribute, set by the helper on its own trace");
         Demo.check(Demo.count(t, v -> v.name() == PREVIEW && v.failed()) == 1, "preview is flagged failed by its body's throw");
         Demo.check(Demo.count(t, v -> v.name() == WRITE) == 2, "store made two write attempts");
         Demo.check(Demo.count(t, v -> v.name() == WRITE && v.failed() && Demo.attribute(v, REPLICA) == 0) == 1,
@@ -92,63 +93,63 @@ public final class AttributesAndFailures {
         Demo.respond(t);
     }
 
-    /** The request handler. Every step is a child of the root, so the tree reads like the method. */
-    static void upload(Tempo.Trace t) {
-        byte[] body;
-        try (Tempo.Span s = t.span(READ)) {
-            Demo.io(2);
-            body = new byte[48_213];
-            s.set(BYTES, body.length);                      // a long attribute: the size of what was read
-        }
+    /** The request handler: it opens the trace. Every step is a child of the root, so the tree reads like the method. */
+    static void upload() {
+        try (Tempo.Trace t = Tempo.trace(UPLOAD, UPLOAD_OPTIONS)) {
+            byte[] body;
+            try (Tempo.Span s = t.span(READ)) {
+                Demo.io(2);
+                body = new byte[48_213];
+                s.set(BYTES, body.length);                      // a long attribute: the size of what was read
+            }
 
-        // t.span(name, body) returns the body's value; the parser's trace opens inside decode.
-        int fields = t.span(DECODE, () -> {
-            Demo.cpu(500);
-            return Parser.parse("format=tiff;width=" + body.length / 64 + ";height=48");
-        });
+            // t.span(name, body) returns the body's value; the parser's trace opens inside decode.
+            int fields = t.span(DECODE, () -> {
+                Demo.cpu(500);
+                return Parser.parse("format=tiff;width=" + body.length / 64 + ";height=48");
+            });
 
-        try (Tempo.Span d = t.span(DEDUPE)) {
-            Chunks.dedupe(d, 4);
-        }
+            Chunks.dedupe(4);
 
-        // A span around a body flags the span failed when the body throws, and rethrows the exception as
-        // it was: no wrapper to unpack, so the handler catches its own type and carries on without a preview.
-        try {
-            t.span(PREVIEW, () -> renderPreview(fields));
-        } catch (UnsupportedFormat e) {
-            Demo.say("preview: " + e.getMessage() + " (caught as UnsupportedFormat, not wrapped)");
-        }
+            // A span around a body flags the span failed when the body throws, and rethrows the exception as
+            // it was: no wrapper to unpack, so the handler catches its own type and carries on without a preview.
+            try {
+                t.span(PREVIEW, () -> renderPreview(fields));
+            } catch (UnsupportedFormat e) {
+                Demo.say("preview: " + e.getMessage() + " (caught as UnsupportedFormat, not wrapped)");
+            }
 
-        // A write that times out is caught inside the loop, so store itself does not fail. Each write
-        // opens under store.
-        try (Tempo.Span store = t.span(STORE)) {
-            for (int replica = 0; replica < 2; replica++) {
-                Tempo.Span w = store.span(WRITE).set(REPLICA, replica);
-                try {
-                    write(replica);
-                    break;
-                } catch (TimeoutException e) {
-                    w.fail();                              // only the flag is recorded, not the exception
-                } finally {
-                    w.close();
+            // A write that times out is caught inside the loop, so store itself does not fail. Each write
+            // opens under store.
+            try (Tempo.Span store = t.span(STORE)) {
+                for (int replica = 0; replica < 2; replica++) {
+                    Tempo.Span w = store.span(WRITE).set(REPLICA, replica);
+                    try {
+                        write(replica);
+                        break;
+                    } catch (TimeoutException e) {
+                        w.fail();                              // only the flag is recorded, not the exception
+                    } finally {
+                        w.close();
+                    }
                 }
             }
-        }
 
-        // Optional work under a deadline. try-with-resources closes the span before its own catch block
-        // runs, and a call through a closed span is stale, so the catch goes inside, where the span is
-        // still open: the work given up is flagged failed, with how far it got.
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(4);
-        int made = 0;
-        try (Tempo.Span thumbs = t.span(THUMBNAILS)) {
-            try {
-                for (int size : THUMBNAIL_SIZES) {
-                    if (System.nanoTime() > deadline) throw new TimeoutException("no time left for size " + size);
-                    Demo.io(3);
-                    made++;
+            // Optional work under a deadline. try-with-resources closes the span before its own catch block
+            // runs, and a call through a closed span is stale, so the catch goes inside, where the span is
+            // still open: the work given up is flagged failed, with how far it got.
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(4);
+            int made = 0;
+            try (Tempo.Span thumbs = t.span(THUMBNAILS)) {
+                try {
+                    for (int size : THUMBNAIL_SIZES) {
+                        if (System.nanoTime() > deadline) throw new TimeoutException("no time left for size " + size);
+                        Demo.io(3);
+                        made++;
+                    }
+                } catch (TimeoutException e) {
+                    thumbs.set(MADE, made).fail();
                 }
-            } catch (TimeoutException e) {
-                thumbs.set(MADE, made).fail();
             }
         }
     }
@@ -169,12 +170,14 @@ public final class AttributesAndFailures {
         }
     }
 
-    /** Shared code that annotates a span rather than open one: the caller hands it the span (here dedupe). */
+    /** Shared code too: its numbers go on the trace it opens, never on a span a caller would hand it. */
     static final class Chunks {
-        static void dedupe(Tempo.Span in, int chunks) {
-            Demo.io(1);
-            int stored = 3;
-            in.set(CHUNKS, chunks).set(HIT_RATIO, (double) stored / chunks);   // a double attribute
+        static void dedupe(int chunks) {
+            try (Tempo.Trace d = Tempo.trace(DEDUPE)) {
+                Demo.io(1);
+                int stored = 3;
+                d.set(CHUNKS, chunks).set(HIT_RATIO, (double) stored / chunks);   // a double attribute
+            }
         }
     }
 
@@ -206,14 +209,16 @@ public final class AttributesAndFailures {
             Demo.say("GET /status Tempo-Timing: " + x.toHeader());
         });
         try (Tempo.Trace t = Tempo.trace(STATUS, checked); Tempo.Span render = t.span(RENDER)) {
-            leakyLookup(render, "logo");
+            Tempo.Span lookup = render.span(LOOKUP);
+            if (!cached("logo")) lookup.close();   // the bug: on a cache hit it never closes lookup
             Demo.cpu(200);
         }
 
         // With strict, as in a test: the same close throws, naming the mistake.
         String error = null;
         try (Tempo.Trace s = Tempo.trace(STATUS, Tempo.Options.DEFAULTS.strict(true)); Tempo.Span render = s.span(RENDER)) {
-            leakyLookup(render, "logo");
+            Tempo.Span lookup = render.span(LOOKUP);
+            if (!cached("logo")) lookup.close();
         } catch (AssertionError e) {
             error = e.getMessage();
         }
@@ -223,13 +228,10 @@ public final class AttributesAndFailures {
         Demo.say("Under Options.strict(true) the same close threw: " + error);
     }
 
-    /** The bug: on a cache hit it returns before closing its span. */
-    static String leakyLookup(Tempo.Span in, String key) {
-        Tempo.Span s = in.span(LOOKUP);
+    /** A cache lookup; the logo is cached. */
+    static boolean cached(String key) {
         Demo.io(1);
-        if (key.equals("logo")) return "cached";
-        s.close();
-        return "loaded";
+        return key.equals("logo");
     }
 
     static final class UnsupportedFormat extends Exception {

@@ -26,9 +26,9 @@ import java.util.function.Predicate;
  * good hits and takes back the work that has not started; one load, from cold storage, is still
  * running when the response goes out.
  *
- * <p>It shows the whole lifecycle in a service: a filter that starts every trace, with CPU time per task
- * on an opt-in ({@code tempo=1}), and times the routing before the handler; a handler handed the
- * trace's handle, which marks its phases on it; tasks from the request thread and from a pool thread (the
+ * <p>It shows the whole lifecycle in a service: a request that starts its trace, with CPU time per task
+ * on an opt-in ({@code tempo=1}), times the routing, and marks each step of the handler as a phase of the
+ * request's span; tasks from the request thread and from a pool thread (the
  * chain request → {@code io-N} → {@code cpu-N}, with a queue wait on each hop), numbers set on a task where
  * it is submitted, through {@code Tempo.executor} and as {@code Tempo.runnable}
  * task objects; blocking waits; a hot loop of spans, all of them rows within the limit; an early exit that takes
@@ -104,11 +104,11 @@ public final class SearchRequest {
         cpu.prestartAllCoreThreads();
     }
 
-    // ------------------------------------------------------------------ the filter and the handler
+    // ------------------------------------------------------------------ the request
 
     /**
-     * In front of every handler: reads the opt-in, starts the trace, times the routing, renders the
-     * headers at the end.
+     * One request: reads the opt-in, starts the trace, times the routing, runs the handler, renders the
+     * headers as the trace closes.
      */
     Response filter(String query) throws Exception {
         // The options hold for the whole trace, so the opt-in is read first. With CPU time on, every task
@@ -123,7 +123,58 @@ public final class SearchRequest {
         try (t) {
             t.phase(ROUTING); // the time before the handler
             Demo.cpu(1_000); // authenticate, match the route
-            out[0] = handle(t, query);
+
+            // The handler: each of its steps is a phase of the request's span, a part of the Runtime header.
+            t.phase(DECODE);
+            Demo.cpu(1_000);
+
+            t.phase(DESCRIBE);
+
+            // The task is made where it is submitted, and begins where the pool calls it. The request thread
+            // blocks meanwhile, and says so: waiting() sets the join apart from run time.
+            Future<Long> signature = fingerprints.submit(() -> Demo.cpu(1_500));
+            try (Tempo.Span w = t.span(AWAIT).waiting()) {
+                signature.get();
+            }
+
+            t.phase(LOOKUP);
+            Future<int[]> found = index.submit(() -> {
+                Demo.io(3);
+                return candidates();
+            });
+            int[] ids;
+            try (Tempo.Span w = t.span(AWAIT).waiting()) {
+                ids = found.get();
+            }
+            t.set(CANDIDATES, ids.length); // a number on the request
+
+            t.phase(RERANK);
+            Rerank rerank = new Rerank();
+            for (int id : ids) {
+                Tempo.RunnableTask load = rerank.submit(LOAD, io, () -> load(rerank, id));
+                if (load == null) continue;
+                load.set(BYTES, 4_096 + id % 512); // numbers on the task, set where it is submitted
+                if (id == COLD_ID) load.set(COLD, 1);
+            }
+
+            List<Integer> hits = new ArrayList<>();
+            try (Tempo.Span w = t.span(AWAIT).waiting()) {
+                while (hits.size() < WANTED) {
+                    Match m = rerank.results.poll(10, TimeUnit.SECONDS);
+                    if (m == null) break;
+                    if (m.similarity >= GOOD) hits.add(m.id);
+                }
+                w.set(HITS, hits.size());
+            }
+            int cancelled = rerank.stop(); // enough hits: take back whatever has not begun
+            t.set(HITS, hits.size()).set(CANCELLED, cancelled);
+            t.done();
+            Demo.say("early exit at " + hits.size() + " good hits: " + cancelled + " loads and matches cancelled before they began");
+
+            Response r = out[0] = new Response();
+            r.hits = hits;
+            r.cancelled = cancelled;
+            r.leftBehind = rerank;
         }
         // The cold load still runs: what it records after the close is lost, its trace's lanes retired.
         return out[0];
@@ -147,64 +198,6 @@ public final class SearchRequest {
         r.timingBytes = both ? TEMPO_BYTES : left;
         r.tempoTiming = both ? timing : s.toHeader(left);
         r.tempoLink = both ? link : null;
-    }
-
-    /**
-     * The handler. Each of its steps is a phase of the request's span, a part of the {@code Runtime}
-     * header. The filter opened that span and hands the handler its handle.
-     */
-    Response handle(Tempo.Trace request, String query) throws Exception {
-        request.phase(DECODE);
-        Demo.cpu(1_000);
-
-        request.phase(DESCRIBE);
-
-        // The task is made where it is submitted, and begins where the pool calls it. The request thread
-        // blocks meanwhile, and says so: waiting() sets the join apart from run time.
-        Future<Long> signature = fingerprints.submit(() -> Demo.cpu(1_500));
-        try (Tempo.Span w = request.span(AWAIT).waiting()) {
-            signature.get();
-        }
-
-        request.phase(LOOKUP);
-        Future<int[]> found = index.submit(() -> {
-            Demo.io(3);
-            return candidates();
-        });
-        int[] ids;
-        try (Tempo.Span w = request.span(AWAIT).waiting()) {
-            ids = found.get();
-        }
-        request.set(CANDIDATES, ids.length); // a number on the request
-
-        request.phase(RERANK);
-        Rerank rerank = new Rerank();
-        for (int id : ids) {
-            Tempo.RunnableTask load = rerank.submit(LOAD, io, () -> load(rerank, id));
-            if (load == null) continue;
-            load.set(BYTES, 4_096 + id % 512); // numbers on the task, set where it is submitted
-            if (id == COLD_ID) load.set(COLD, 1);
-        }
-
-        List<Integer> hits = new ArrayList<>();
-        try (Tempo.Span w = request.span(AWAIT).waiting()) {
-            while (hits.size() < WANTED) {
-                Match m = rerank.results.poll(10, TimeUnit.SECONDS);
-                if (m == null) break;
-                if (m.similarity >= GOOD) hits.add(m.id);
-            }
-            w.set(HITS, hits.size());
-        }
-        int cancelled = rerank.stop(); // enough hits: take back whatever has not begun
-        request.set(HITS, hits.size()).set(CANCELLED, cancelled);
-        request.done();
-        Demo.say("early exit at " + hits.size() + " good hits: " + cancelled + " loads and matches cancelled before they began");
-
-        Response r = new Response();
-        r.hits = hits;
-        r.cancelled = cancelled;
-        r.leftBehind = rerank;
-        return r;
     }
 
     // ------------------------------------------------------------------ the tasks

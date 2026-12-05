@@ -70,7 +70,7 @@ public final class WorkerPool {
             Demo.respond(x);
         }));
         try (t) {
-            Outcome o = out[0] = match(t, matcher, writer, notifier);
+            Outcome o = out[0] = match(matcher, writer, notifier);
             t.set(HIT, o.hit).set(CANCELLED, o.cancelled).set(REFUSED, o.refused);
             // A service would render right away, and the matches still running would show open (o). The demo
             // waits for the pools first, before the trace closes, so that they have ended and show how they
@@ -84,8 +84,11 @@ public final class WorkerPool {
         int hit = -1, cancelled, refused;
     }
 
-    /** The request handler. */
-    static Outcome match(Tempo.Trace t, ExecutorService matcher, ExecutorService writer, ExecutorService notifier) throws Exception {
+    /**
+     * The request handler. It is handed no handle: its waits open traces of their own, nested Trace Blocks of
+     * the request under its innermost open span.
+     */
+    static Outcome match(ExecutorService matcher, ExecutorService writer, ExecutorService notifier) throws Exception {
         Outcome o = new Outcome();
         // Scatter. Each submit makes a match task here, under the request: its queue wait runs from now to
         // the moment a pool thread begins it. The task is the one object Tempo allocates for it, and it is
@@ -100,7 +103,7 @@ public final class WorkerPool {
 
         // Gather. The request thread blocks here; waiting() tells the viewers so: they draw the join as
         // a wait, not as work of main, and follow the critical path across into the task it waits for.
-        try (Tempo.Span join = t.span(JOIN).waiting()) {
+        try (Tempo.Span join = Tempo.trace(JOIN).waiting()) {
             for (int n = 0; n < SHARDS && o.hit < 0; n++) {
                 if (matches.get(n).get()) o.hit = n;
             }
@@ -135,7 +138,7 @@ public final class WorkerPool {
             }
         }
 
-        try (Tempo.Span flush = t.span(FLUSH).waiting()) {
+        try (Tempo.Span flush = Tempo.trace(FLUSH).waiting()) {
             for (Future<?> f : pending) f.get();
         }
         return o;

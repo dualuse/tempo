@@ -81,7 +81,8 @@ import java.util.zip.Deflater;
  * {@link #executor} over a null pool. After its trace's close every read through its handles is empty,
  * and never throws but in strict mode.
  *
- * <p><b>Cost.</b> A span, drawn or cut off, allocates nothing once warm; a task allocates itself (see
+ * <p><b>Cost.</b> Once the thread is warm, a span, drawn or cut off, a nested Trace Block and a trace's start
+ * and close allocate nothing, a task allocates itself, and a render only the String it returns (see
  * CONTRIBUTING.md, the cost promises).
  *
  * <p>Work for another thread is a {@link Task}: {@link #runnable} or {@link #supplier} where it is

@@ -12,8 +12,8 @@ import java.util.Locale;
  * in the totals of its name; the limit is not a sampling rate but caps what a runaway trace holds, and past it
  * spans are cut off: not drawn, but counted. How much of what was drawn a response carries is decided at
  * output: the {@code Tempo-Timing} header holds 3,000 bytes, folded to fit, and a request that asks for it
- * with {@code tempo=1} gets 16,000 bytes and a p99. The filter in front of the handler picks the options
- * before it starts the trace, and the same handler serves every request.
+ * with {@code tempo=1} gets 16,000 bytes and a p99. The handler picks the options before it starts the
+ * trace, and the same handler serves every request.
  *
  * <p>It shows {@code Options.limit} as a safety net, {@code Options.headerBytes}, a hot loop of {@code
  * score} spans, all of them rows within the limit, the ladder folding them into the header at output, a
@@ -87,8 +87,9 @@ public final class LimitAndCutOff {
     }
 
     /**
-     * The filter in front of every handler: it picks the options, then starts the trace (lenient: strict throws
-     * past the limit). What the demo reads of the trace, read as it closes.
+     * The handler of every request: it picks the options, then starts the trace (lenient: strict throws past
+     * the limit). Nothing in it depends on the options except the p99, which only a request that opted in
+     * pays for. What the demo reads of the trace, it reads as the trace closes.
      */
     static Served serve(String query) {
         boolean detail = "1".equals(param(query, "tempo")); // a real service honours it for trusted callers only
@@ -97,47 +98,42 @@ public final class LimitAndCutOff {
         Tempo.Options options = Tempo.Options.DEFAULTS.limit(LIMIT).headerBytes(detail ? DETAILED_BYTES : COARSE_BYTES)
                 .onClose(t -> served[0] = new Served(t, thread));
         try (Tempo.Trace t = Tempo.trace(SEARCH, options)) {
-            search(t, query, detail);
-        }
-        return served[0];
-    }
+            String[] terms = param(query, "q").split("\\+");
+            try (Tempo.Span p = t.span(PARSE)) {
+                Demo.cpu(200);
+                p.set(TERMS, terms.length);
+            }
 
-    /** The handler. Nothing in it depends on the options except the p99, which only a request that opted in pays for. */
-    static void search(Tempo.Trace t, String query, boolean detail) {
-        String[] terms = param(query, "q").split("\\+");
-        try (Tempo.Span p = t.span(PARSE)) {
-            Demo.cpu(200);
-            p.set(TERMS, terms.length);
-        }
-
-        try (Tempo.Span load = t.span(LOAD)) {
-            for (int shard = 0; shard < SHARDS; shard++) {
-                try (Tempo.Span f = load.span(FETCH)) {
-                    f.set(SHARD, shard);
-                    Demo.io(2);
-                    try (Tempo.Span d = f.span(DECODE)) {
-                        Demo.cpu(100);
+            try (Tempo.Span load = t.span(LOAD)) {
+                for (int shard = 0; shard < SHARDS; shard++) {
+                    try (Tempo.Span f = load.span(FETCH)) {
+                        f.set(SHARD, shard);
+                        Demo.io(2);
+                        try (Tempo.Span d = f.span(DECODE)) {
+                            Demo.cpu(100);
+                        }
                     }
                 }
             }
-        }
 
-        int candidates = "*".equals(terms[0]) ? ALL_DOCUMENTS : terms.length * CANDIDATES_PER_TERM;
-        int[] scores = new int[candidates];
-        try (Tempo.Span r = t.span(RANK)) {
-            for (int i = 0; i < candidates; i++) {
-                // A hot loop: each score is a row while the trace is within its limit; past it, in the totals only.
-                // SCORE is a Tempo.name constant, so the loop looks nothing up.
-                try (Tempo.Span sc = r.span(SCORE)) {
-                    scores[i] = (int) Long.remainderUnsigned(Demo.cpu(1), 1000);
+            int candidates = "*".equals(terms[0]) ? ALL_DOCUMENTS : terms.length * CANDIDATES_PER_TERM;
+            int[] scores = new int[candidates];
+            try (Tempo.Span r = t.span(RANK)) {
+                for (int i = 0; i < candidates; i++) {
+                    // A hot loop: each score is a row while the trace is within its limit; past it, in the totals
+                    // only. SCORE is a Tempo.name constant, so the loop looks nothing up.
+                    try (Tempo.Span sc = r.span(SCORE)) {
+                        scores[i] = (int) Long.remainderUnsigned(Demo.cpu(1), 1000);
+                    }
                 }
+                r.set(CANDIDATES, candidates);
+                // Sorting the scores is work done only for an attribute: a request without opt-in skips it.
+                if (detail) r.set(P99, p99(scores));
             }
-            r.set(CANDIDATES, candidates);
-            // Sorting the scores is work done only for an attribute: a request without opt-in skips it.
-            if (detail) r.set(P99, p99(scores));
-        }
 
-        t.span(ENCODE, () -> Demo.cpu(150));
+            t.span(ENCODE, () -> Demo.cpu(150));
+        }
+        return served[0];
     }
 
     // ------------------------------------------------------------------ reading the traces back

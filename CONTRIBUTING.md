@@ -9,7 +9,7 @@ Run what CI runs:
 
 ```
 ./gradlew check                    # unit tests, the golden vectors in Java, the link-base rule, the demos
-./gradlew jmhGate                  # cost gate: the four cost promises and the allocation ceilings
+./gradlew jmhGate                  # cost gate: the six cost promises
 ./gradlew jcstress                 # concurrency tests of the lane state, handles and tasks
 python3 tests/run_golden.py        # vectors, ladder and samples against tools/tempo_ref.py
 python3 -m unittest tests.test_cli # the command-line viewer (Python 3.8+)
@@ -19,38 +19,30 @@ node tests/check_site_headless.mjs   # Tempo Timeline in headless Chrome: sample
 ```
 
 - **One file.** The library is `Tempo.java`. It targets Java 11 and has no runtime dependencies.
-- **Four cost promises.** They are gates, not goals, and `./gradlew jmhGate` (`CostGate.java`)
-  checks each one; see [BENCHMARKS.md](BENCHMARKS.md).
-  1. A recorded span allocates 0 B once warm: its handle comes from the thread's pool, its row
-     from the lane's pooled chunks, which grow with the trace and go back to the pool when it is
-     released. So do phases, attributes and flags, also in a trace of 100,000 spans.
-  2. A task allocates one object, itself: the `RunnableTask`, `CallableTask` or supplier task,
-     which through `Tempo.executor` is also the `Future`. Running it allocates nothing, on the
-     submitting thread or on a thread of its own once that thread has its lane in the trace; the
-     lane, set up once per trace and thread, reuses the arrays of the thread's earlier lanes.
-  3. A span past the limit (`Options.limit`), cut off and counted in the totals of its name
-     only, allocates 0 B and costs at most 6.4 times one `System.nanoTime()` through the static
-     API, measured in the same run.
-  4. A recorded span through the static API costs at most 6.4 times one `System.nanoTime()`,
-     measured in the same run.
+- **Six cost promises.** They are gates, not goals, and `./gradlew jmhGate` (`CostGate.java`)
+  checks each one, times as a ratio to one `System.nanoTime()` measured in the same run; see
+  [BENCHMARKS.md](BENCHMARKS.md).
+  1. **0 B once warm** for `t.span` (open and close, also `t.span(name, body)`), `phase`, `done`,
+     `set`, `add`, `fail` and `waiting`, a span cut off past the limit or a sub-cap, a nested
+     `Tempo.trace` (open and close) and a root trace's start and close; also in a trace of 100,000
+     spans. A span takes its depth's pooled handle and writes into its lane's pooled chunks; a
+     nested trace takes its depth's handle and scope record; a root takes its context, lane and
+     handle from the thread's pools, and its close gives them back.
+  2. **A task allocates one object, itself**: the `RunnableTask` or `SupplierTask`, which through
+     `Tempo.executor` is also the `Future`. Running it allocates nothing once the thread has its
+     lane in the trace, which it takes from its own pool.
+  3. **A span cut off** past the limit or a sub-cap costs at most 6.4 times one `System.nanoTime()`.
+  4. **`t.span`** (open and close) costs at most 6.4 times one `System.nanoTime()`.
+  5. **A nested `Tempo.trace`** (open and close) costs at most 8 times one `System.nanoTime()`.
+  6. **A render** (`toHeader`, `toLink`, `toRuntime`, `toServerTiming`) allocates only its result
+     String, for a small trace and for traces of 10,000 and 100,000 rows; `forEachSpan` allocates
+     nothing. A render reads the lanes in place into a per-thread scratch that it keeps.
 
-  The promises hold with a nested Trace Block (a trace started while another trace is open on
-  the thread) open as well: a recorded span, a span cut off or an `add` inside a nested Trace
-  Block allocates nothing, a task its one object, and a nested Trace Block one object, its
-  `Trace`, which is both its span and its scope. What only a nested Trace Block's totals read
-  (its spans and tasks cut off, its `add`s) is an event on its lane, in the lane's pooled chunks,
-  so a nested Trace Block called many times per trace allocates per call its `Trace` only, and a
-  call costs the same however many came before, while the lane has room for those events (fewer
-  events of any kind than four per row and 4,096 besides). Past that room, and for an `add` to a
-  nested Trace Block from a task of a nested Trace Block inside it on another thread, they go to
-  lane-less totals that each nested Trace Block allocates once. Without a nested Trace Block the
-  recording path pays nothing for them; with one, at most the scope bookkeeping. Reading a nested
-  Trace Block's totals is as large as the nested Trace Block, not the trace. A render of a large
-  trace stays within a gated number of bytes per row, and its time grows about linearly with
-  the rows.
-
-  A change that cannot keep a promise is discussed first; a gate is never loosened to let it
-  pass. Rendering may allocate its output, within the ceilings of the gate.
+  The gate also holds a nested Trace Block called many times in a trace to a cost flat in the
+  calls, its `total` to the `Total` it returns, and the render of a large trace to a time about
+  linear in its rows. A change that cannot keep a promise is discussed first; a gate is never
+  loosened to let it pass, and a new benchmark's gate is set by the promise, not by what it
+  measures.
 - **Exact tests.** Tests use the fake clock (`Options.clock`) and assert exact numbers; no
   sleeps for timing. `Options` are immutable, so a test derives what it needs from a base
   (`opts().strict(true)`) without changing the base.
@@ -64,9 +56,12 @@ node tests/check_site_headless.mjs   # Tempo Timeline in headless Chrome: sample
 - **Demos are checked.** Each demo in `src/demo` checks what it claims about its own trace, and
   `./gradlew demos` (part of `check`) runs them all. A change to the API or its behaviour updates
   the demos that show it; see [src/demo/README.md](src/demo/README.md).
-- **One style in examples.** The README, the demos and the Javadoc open spans with the static
-  call `Tempo.span`, try-with-resources first and `Tempo.run` / `Tempo.call` as the compact form. No example passes a trace or a span into a method; code
-  that needs the innermost span asks `Tempo.current()`.
+- **One style in examples.** The README, the demos and the Javadoc open a trace with
+  `Tempo.trace` in try-with-resources and spans on its handle, `t.span(name)` in
+  try-with-resources first and `t.span(name, body)` as the compact form. No example passes a trace
+  or a span into a method to record on it: code further down that has no handle opens a trace of
+  its own, a nested Trace Block inside a request. A trace is read where it is open, or in the
+  `Options.onClose` consumer it is handed as it closes.
 - **One-statement methods on one line.** In `Tempo.java` a method or constructor whose body is a
   single statement is written on one line, `@Override` included, as long as the line stays within
   145 characters: `@Override public String toString() { return text; }`.
