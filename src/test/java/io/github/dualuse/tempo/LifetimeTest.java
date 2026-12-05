@@ -115,7 +115,7 @@ class LifetimeTest {
         assertEquals(12, before.count(Tempo.Rows.class));
         t.release();
         Retained after = Retained.of(t);
-        for (Tempo.Lane l : t.ctx.lanesById()) assertTrue(l.retired());
+        for (Tempo.Lane l : t.ctx().lanesById()) assertTrue(l.retired());
         assertEquals(0, after.count(Tempo.Rows.class), after.toString());
         assertEquals(0, after.count(Tempo.Events.class), after.toString());
         assertTrue(after.bytes <= 16 * 1024, "released trace of two lanes: " + after);
@@ -334,7 +334,7 @@ class LifetimeTest {
             AtomicReference<Throwable> failed = new AtomicReference<>();
             Thread writer = new Thread(() -> {
                 first.tryBegin().close(); // registers the lane
-                lane.set(t.ctx.lanesById()[1]);
+                lane.set(t.ctx().lanesById()[1]);
                 for (Task h : hs) {
                     Span w = h.tryBegin();
                     Span x = w.span(LOAD);
@@ -390,7 +390,7 @@ class LifetimeTest {
             Trace t = Tempo.trace(SEARCH, opts());
             Task a = Tempo.task(MATCH), b = Tempo.task(MATCH), c = Tempo.task(MATCH);
             pool.submit(() -> a.tryBegin().close()).get();
-            Tempo.Lane l = t.ctx.lanesById()[1];
+            Tempo.Lane l = t.ctx().lanesById()[1];
 
             int idle = l.state();
             assertFalse(Tempo.Shape.of(l, idle).live); // nothing written since
@@ -439,7 +439,7 @@ class LifetimeTest {
                 t.release();
                 if (task.get()) begun++;
                 else refused++;
-                for (Tempo.Lane l : t.ctx.lanesById()) {
+                for (Tempo.Lane l : t.ctx().lanesById()) {
                     assertTrue(l.retired(), "lane " + l.id + " of trace " + i);
                     assertNull(l.rows[0]);
                 }

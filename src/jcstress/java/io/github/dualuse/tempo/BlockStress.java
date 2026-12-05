@@ -14,19 +14,22 @@ import static org.openjdk.jcstress.annotations.Expect.ACCEPTABLE;
 import static org.openjdk.jcstress.annotations.Expect.FORBIDDEN;
 
 /**
- * jcstress tests of the scope state of nested Trace Blocks: the scope a task carries to the thread where
- * it runs (drawn and cut off), and a nested Trace Block's totals read while its task still records.
+ * jcstress tests of the scope records of nested Trace Blocks: the record a task carries to the thread
+ * where it runs (drawn and cut off), and a nested Trace Block's totals read while its task still records.
  */
 public final class BlockStress {
 
     static final Tempo.Name N = Tempo.name("stress"), B = Tempo.name("stress-block");
 
-    /** An open root lane of {@code ctx} with a nested Trace Block open on it, of {@code options}. */
-    static Tempo.Trace block(Tempo.Context ctx, Tempo.Lane lane, Tempo.Options options) {
+    /** An open root lane with a nested Trace Block open on it, of {@code options}: its scope record. */
+    static Tempo.Scope block(Tempo.Lane lane, Tempo.Options options) {
         lane.openRoot(N, 0, -1);
-        Tempo.Trace t = new Tempo.Trace(lane, ctx, lane.depth, lane.scope, options);
-        lane.nest(t, B, 0);
-        return t;
+        return lane.nest(B, 0, options).stop();
+    }
+
+    /** The subtree of nested Trace Block {@code block} now, read from any thread. */
+    static Tempo.Snapshot snapshot(Tempo.Context ctx, Tempo.Scope block) {
+        return Tempo.Snapshot.of(ctx, block.lane.id, block.row, block);
     }
 
     static Tempo.Lane lane(Tempo.Context ctx) {
@@ -51,12 +54,12 @@ public final class BlockStress {
     public static class TaskScope {
         final Tempo.Context ctx = context(512);
         final Tempo.Lane lane = lane(ctx);
-        final Tempo.Trace block = block(ctx, lane, new Tempo.Options());
+        final Tempo.Scope block = block(lane, new Tempo.Options());
         final Tempo.RunnableTask inside = new Tempo.RunnableTask(lane, N, () -> { });
         final Tempo.RunnableTask after;
 
         {
-            lane.close(block.depth);
+            lane.close(block.depth); // popped, its record still readable: no push at its depth since
             after = new Tempo.RunnableTask(lane, N, () -> { });
         }
 
@@ -96,7 +99,7 @@ public final class BlockStress {
 
         final Tempo.Context ctx = context(0);
         final Tempo.Lane lane = lane(ctx);
-        final Tempo.Trace block = block(ctx, lane, new Tempo.Options());
+        final Tempo.Scope block = block(lane, new Tempo.Options());
         final Tempo.RunnableTask first = new Tempo.RunnableTask(lane, N, () -> { });
 
         @Actor
@@ -129,7 +132,7 @@ public final class BlockStress {
         static final Tempo.Name S = Tempo.name("stress-span");
         final Tempo.Context ctx = context(512);
         final Tempo.Lane lane = lane(ctx);
-        final Tempo.Trace block = block(ctx, lane, new Tempo.Options());
+        final Tempo.Scope block = block(lane, new Tempo.Options());
         final Tempo.RunnableTask task = new Tempo.RunnableTask(lane, N, () -> Tempo.span(S).close());
 
         @Actor
@@ -140,12 +143,12 @@ public final class BlockStress {
         @Actor
         public void reader(III_Result r) {
             r.r1 = (int) ctx.total(S.id, block).count();
-            r.r2 = (int) block.snapshot().total(S).count();
+            r.r2 = (int) snapshot(ctx, block).total(S).count();
         }
 
         @Arbiter
         public void arbiter(III_Result r) {
-            r.r3 = (int) Math.min(ctx.total(S.id, block).count(), block.snapshot().total(S).count());
+            r.r3 = (int) Math.min(ctx.total(S.id, block).count(), snapshot(ctx, block).total(S).count());
         }
     }
 }

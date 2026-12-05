@@ -241,7 +241,7 @@ class SetupTimeTest {
             AtomicLong base = new AtomicLong(1_000_000_000L);
             LongSupplier clock = () -> {
                 Trace t = trace[0];
-                return base.get() + (t == null ? 0 : 1000L * (t.ctx.lanesById().length - 1));
+                return base.get() + (t == null ? 0 : 1000L * (t.ctx().lanesById().length - 1));
             };
             Trace t = trace[0] = Tempo.trace(SEARCH, new Options().clock(clock).cpu(false).limit(limit));
             base.addAndGet(10);

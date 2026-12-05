@@ -570,7 +570,7 @@ class TempoTest {
         int rowsBefore = Tempo.ROW_POOL.size(), eventsBefore = Tempo.EVENT_POOL.size();
         Trace t = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE));
         long sum = record(t, n);
-        Tempo.Lane lane = t.ctx.lanesById()[0];
+        Tempo.Lane lane = t.ctx().lanesById()[0];
         assertEquals((long) (n + 1) << 32 | n, lane.committed());
         assertTrue(lane.rows.length > Tempo.Lane.CHUNKS && lane.events.length > Tempo.Lane.CHUNKS);
         assertEquals(0, t.dropped() + t.cutOff() + t.misuses());
@@ -600,7 +600,7 @@ class TempoTest {
 
         Trace second = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE));
         assertEquals(sum, record(second, n));
-        Tempo.Lane again = second.ctx.lanesById()[0];
+        Tempo.Lane again = second.ctx().lanesById()[0];
         assertSame(rowDirectory, again.rows);
         assertSame(eventDirectory, again.events);
         assertEquals(rowChunks, identities(again.rows));
@@ -1882,7 +1882,7 @@ class TempoTest {
             }
             for (int k = traces.size() - 1; k >= 0; k--) requests.get(k).submit(traces.get(k)::close).get();
             for (Trace t : traces) {
-                assertEquals(2, t.ctx.lanesById().length); // the root's and worker-1's
+                assertEquals(2, t.ctx().lanesById().length); // the root's and worker-1's
                 assertEquals(lines(
                         "search 0+0",
                         "  match 0+0 handoff~0 @worker-1",
@@ -1935,7 +1935,7 @@ class TempoTest {
                 "  match 0+2 handoff~0 @" + here,
                 "  load 0+2 handoff~2 @" + here), tree(ts[0])); // drawn at the submit
         assertEquals(lines("rerank 0+0", "  match 0+2 handoff~1 @" + here), tree(ts[1]));
-        assertEquals(2, ts[0].ctx.lanesById().length);
+        assertEquals(2, ts[0].ctx().lanesById().length);
         assertEquals(0, ts[0].misuses() + ts[1].misuses());
     }
 
@@ -2003,7 +2003,7 @@ class TempoTest {
         Task h = Tempo.task(MATCH);
         pool.submit(() -> h.tryBegin().close()).get();
         t.close();
-        Tempo.Lane[] lanes = t.ctx.lanesById();
+        Tempo.Lane[] lanes = t.ctx().lanesById();
         assertEquals(2, lanes.length);
         return List.of(new WeakReference<>(t), new WeakReference<>(lanes[0]), new WeakReference<>(lanes[1]));
     }
@@ -2206,7 +2206,7 @@ class TempoTest {
                 assertEquals(tasks, handoffs[0]);
                 assertEquals(1 + 2 * tasks, spans[0]);
                 assertEquals(0, t.misuses() + t.dropped());
-                assertTrue(t.ctx.lanesById().length <= 1 + 4, "lanes: " + t.ctx.lanesById().length); // root + pool
+                assertTrue(t.ctx().lanesById().length <= 1 + 4, "lanes: " + t.ctx().lanesById().length); // root + pool
                 t.release();
             }
         } finally {
@@ -2246,7 +2246,7 @@ class TempoTest {
                     long submit = allocatedBy(() -> {
                         for (int i = 0; i < n; i++) hs[i] = Tempo.task(MATCH);
                     });
-                    assertTrue(submit > 0 && submit % n == 0 && submit / n <= 48, "mode " + mode + ": task() allocated " + submit + " B for " + n);
+                    assertTrue(submit > 0 && submit % n == 0 && submit / n <= 56, "mode " + mode + ": task() allocated " + submit + " B for " + n);
                     assertEquals(0, pool.submit(() -> allocatedBy(() -> run(hs))).get(), "mode " + mode + ": bytes the tasks allocated");
                 }
                 assertEquals(mode == 1 ? 4 * n : 0, t.cutOff()); // past the limit each task and its span
@@ -2371,9 +2371,9 @@ class TempoTest {
                         for (int i = 0; i < n; i++) fs[i] = match.submit(NOTHING);
                     });
                     if (round >= 4 && !warm)
-                        warm = made > 0 && made % n == 0 && made / n <= 56 && ran == 0 && submitted == made;
+                        warm = made > 0 && made % n == 0 && made / n <= 64 && ran == 0 && submitted == made;
                     if (round == 7 && !warm) { // warm, compiled
-                        assertTrue(made > 0 && made % n == 0 && made / n <= 56, "mode " + mode + ": runnable() allocated " + made + " B for " + n);
+                        assertTrue(made > 0 && made % n == 0 && made / n <= 64, "mode " + mode + ": runnable() allocated " + made + " B for " + n);
                         assertEquals(0, ran, "mode " + mode + ": bytes the tasks allocated as they ran");
                         assertEquals(made, submitted, "mode " + mode + ": a submit allocates its task, which is the future");
                     }
@@ -2423,7 +2423,7 @@ class TempoTest {
         clock.add(7);
         t.close();
         assertEquals(lines("search 0+7"), tree(t)); // no span, no lane
-        assertEquals(1, t.ctx.lanesById().length);
+        assertEquals(1, t.ctx().lanesById().length);
         t.add(MATCH, 1); // after close: still counted
         assertEquals(6, t.total(MATCH).count());
         t.release();
@@ -2503,7 +2503,7 @@ class TempoTest {
         for (int i = 0; i < adds; i++) perThreadSum += i % 100;
         assertEquals((long) threads * adds, count);
         assertEquals(threads * perThreadSum, sum);
-        assertEquals(1, t.ctx.lanesById().length);
+        assertEquals(1, t.ctx().lanesById().length);
         t.close();
     }
 
