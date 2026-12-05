@@ -315,7 +315,8 @@ public final class LaneStress {
             boolean[] live = {false};
             int[] seen = {0};
             boolean[] ok = {true};
-            Tempo.Snapshot.of(ctx).forEachSpan(v -> {
+            Tempo.Snapshot reader = new Tempo.Snapshot(false); // a render's: read in the owner's scratch
+            if (reader.read(ctx, 0, 0, null)) reader.forEachSpan(v -> {
                 if (v.shape.lane != 1) return;
                 seen[0]++;
                 if (v.live()) {

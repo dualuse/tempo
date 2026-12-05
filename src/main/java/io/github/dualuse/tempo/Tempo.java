@@ -6,7 +6,6 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -807,7 +806,18 @@ public final class Tempo {
 
         /** The totals of {@code id} in nested Trace Block {@code block}, read via {@link Reach}; as {@link #total(int)}. */
         Total total(int id, Scope block) {
-            long[] sum = Totals.sums();
+            ThreadSlot slot = SLOT.get();
+            Scratch x = slot.borrow();
+            try {
+                return total(id, block, x);
+            } finally {
+                slot.giveBack(x);
+            }
+        }
+
+        /** {@link #total(int, Scope)} in the thread's scratch {@code x}: the Total is the one object it allocates. */
+        Total total(int id, Scope block, Scratch x) {
+            long[] sum = Totals.sums(x.sums);
             {
                 if (block.row == Lane.FRAME) { // cut off: no rows, only the events of its lane written in it
                     Lane l = block.lane;
@@ -821,7 +831,7 @@ public final class Tempo {
                         }
                     }
                 } else {
-                    Reach in = Reach.of(block);
+                    Reach in = Reach.of(block, x.reach);
                     if (in != null) in.sum(id, sum);
                 }
             }
@@ -934,22 +944,33 @@ public final class Tempo {
      * nested Trace Block, not the trace; links are followed until nothing changes.
      */
     static final class Reach {
-        final Lane[] lane;
-        final int[] from, to, events, eventsTo;
-        final long[][] in;
-        int n;
+        Lane[] lane = new Lane[0];
+        int[] from = new int[0], to = from, events = from, eventsTo = from;
+        long[][] in = new long[0][];
+        int n, max;
 
-        private Reach(int lanes) {
-            lane = new Lane[lanes];
-            from = new int[lanes];
-            to = new int[lanes];
-            events = new int[lanes];
-            eventsTo = new int[lanes];
-            in = new long[lanes][];
+        /** A reach to fill, kept in its thread's {@link Scratch} with its arrays. */
+        Reach() {}
+
+        /** Empties it for up to {@code lanes} lanes, keeping what its arrays hold. */
+        private Reach reset(int lanes) {
+            if (lane.length < lanes) {
+                int m = Math.max(lanes, 2 * lane.length);
+                lane = new Lane[m];
+                from = new int[m];
+                to = new int[m];
+                events = new int[m];
+                eventsTo = new int[m];
+                in = Arrays.copyOf(in, m);
+            }
+            Arrays.fill(lane, null);
+            n = 0;
+            max = lanes;
+            return this;
         }
 
-        /** The subtree of nested Trace Block {@code block}, its rows decided; null if its row is not published yet. */
-        static Reach of(Scope block) {
+        /** The subtree of nested Trace Block {@code block}, its rows decided, in {@code into}; null if its row is not published yet. */
+        static Reach of(Scope block, Reach into) {
             Lane own = block.lane;
             Context ctx = own.ctx;
             long commit = own.committed();
@@ -959,7 +980,7 @@ public final class Tempo {
             long closed = block.closedAt();
             int lanes = 1 + Integer.bitCount(ran & ~mine & 0x7FFF_FFFF);
             if (ran < 0) lanes += Math.max(0, ctx.count() - 31);
-            Reach x = new Reach(lanes);
+            Reach x = into.reset(lanes);
             if (closed != 0 && (ran & mine) == 0) { // ended, and none of its tasks ran here since: up to its end
                 x.add(own, r, Math.min(rows, (int) closed - 1), block.eventsBefore(), Math.min((int) commit, (int) (closed >>> 32)));
             } else {
@@ -976,13 +997,16 @@ public final class Tempo {
         }
 
         private void add(Lane l, int rowsFrom, int rowsTo, int eventsFrom, int eventsTo) {
-            if (n == lane.length) return; // a lane registered after the count
+            if (n == max) return; // a lane registered after the count
             lane[n] = l;
             from[n] = rowsFrom;
             to[n] = Math.max(rowsFrom, rowsTo);
             events[n] = eventsFrom;
             this.eventsTo[n] = Math.max(eventsFrom, eventsTo);
-            in[n] = new long[(to[n] - rowsFrom + 63) >>> 6];
+            int words = (to[n] - rowsFrom + 63) >>> 6;
+            long[] b = in[n];
+            if (b == null || b.length < words) in[n] = new long[Math.max(words, b == null ? 0 : 2 * b.length)];
+            else Arrays.fill(b, 0, words, 0L);
             n++;
         }
 
@@ -1133,7 +1157,14 @@ public final class Tempo {
         }
 
         /** Sums of one name, by cell: an occurrence's count, sum, min (from {@link Long#MAX_VALUE}) and max, a queue wait's sum and max. */
-        static long[] sums() { return new long[] {0, 0, Long.MAX_VALUE, 0, 0, 0}; }
+        static long[] sums() { return sums(new long[CELLS]); }
+
+        /** {@link #sums()} in {@code s}, emptied. */
+        static long[] sums(long[] s) {
+            Arrays.fill(s, 0L);
+            s[MIN] = Long.MAX_VALUE;
+            return s;
+        }
 
         /** Adds an occurrence lasting {@code nanos} to {@code sums}. */
         static void occurrence(long[] sums, long nanos) {
@@ -1207,7 +1238,7 @@ public final class Tempo {
         private static final VarHandle RETURNED = Handles.field(ThreadSlot.class, "returned", Lane.class);
 
         Lane current;
-        StringBuilder text; // the header encoder's, reused while it stays small (Header.KEEP)
+        private Scratch scratch; // the renders', lent to one at a time
         final Lane[] lanes = new Lane[4];
         private int victim;
         // The thread's lanes, linked by Lane.link: spare is the owner's own list; returned is a stack that a
@@ -1247,6 +1278,16 @@ public final class Tempo {
             } while (!RETURNED.compareAndSet(this, top, l));
         }
 
+        /** The thread's render scratch; a new one while another render holds it (a render inside a render's visitor). */
+        Scratch borrow() {
+            Scratch x = scratch;
+            scratch = null;
+            return x != null ? x : new Scratch();
+        }
+
+        /** Gives the render scratch back for the thread's next render. */
+        void giveBack(Scratch x) { scratch = x; }
+
         /** Owner only: a context to start, pooled or new. */
         Context takeContext() {
             Context c = spareContext;
@@ -1285,6 +1326,24 @@ public final class Tempo {
             if (l != null) lanes[free >= 0 ? free : victim++ & 3] = l;
             return l;
         }
+    }
+
+    /**
+     * What a thread's renders work in, kept from one render to the next: the reader and its shapes, the
+     * encoder, the ladder, the phases, two builders, the bytes of a link, a pooled {@link Deflater}, the sums
+     * of a total and the reach of a nested Trace Block. It grows to the largest trace rendered on the thread
+     * and stays that large, so a render allocates only its result once the thread is warm.
+     */
+    static final class Scratch {
+        final Snapshot reader = new Snapshot(false);
+        final Header header = new Header();
+        final Ladder ladder = new Ladder();
+        final Tops tops = new Tops();
+        final StringBuilder text = new StringBuilder(256), steps = new StringBuilder(256), link = new StringBuilder(256);
+        byte[] in = new byte[256], deflated = new byte[256];
+        Deflater deflater;
+        final long[] sums = new long[Totals.CELLS];
+        final Reach reach = new Reach();
     }
 
     /**
@@ -2833,14 +2892,14 @@ public final class Tempo {
          * The phases of row {@code root} and its wall time, read in place with one {@code now}; any thread. A
          * span's phase rows are in start order.
          */
-        Tops tops(int root) {
-            if (retired()) return Tops.EMPTY;
+        Tops tops(int root, Tops t) {
+            t.clear();
+            if (retired()) return t;
             {
                 long c = committed();
                 int n = (int) (c >>> 32);
                 Rows[] rs = rowChunks();
                 long now = ctx.now(), base = 0; // the root's start: 0 for a trace's, a nested Trace Block's own
-                Tops t = new Tops();
                 for (int r = root; r < n; r++) {
                     Rows k = rs[r >>> CHUNK_BITS];
                     int i = r & MASK;
@@ -2860,59 +2919,69 @@ public final class Tempo {
     }
 
     /**
-     * A copy of one lane's committed rows and events, taken by a {@link Snapshot}.
-     * The lane's state is read before and after the copy: the owner writes only while ACTIVE and moves to
-     * a new epoch whenever it leaves IDLE, so a lane found in the same IDLE state both times was copied
-     * complete, final durations and flags included. Otherwise the copy is best effort and its spans are
-     * marked {@link SpanView#live}.
+     * One lane's committed rows and events as a {@link Snapshot} reads them: copied into arrays the shape
+     * keeps, so a thread's render reuses them and allocates nothing once they are large enough ({@link
+     * Scratch}). The lane's state is read before and after the copy: the owner writes only while ACTIVE and
+     * moves to a new epoch whenever it leaves IDLE, so a lane found in the same IDLE state both times was
+     * copied complete, final durations and flags included. Otherwise the copy is best effort and its spans
+     * are marked {@link SpanView#live}. Every array may be longer than what it holds: {@link #rows} rows,
+     * {@code from[rows]} attributes, {@link #sums} events for the totals.
      */
     static final class Shape {
-        final int lane, rows;
-        final String thread;
+        int lane, rows, sums;
+        String thread;
         boolean live;
-        final long[] start, dur;
-        final int[] name, parent;
-        final short[] flags;
-        final int[] from, attrKey;  // attributes of row r: [from[r], from[r + 1]), in append order
-        final long[] attrValue;
-        long[] link, wait;          // XPARENT and QWAIT by row; null in a lane without tasks
-        long[] cpu;                 // CPU by row, -1 where not measured; null in a lane without
-        final int[] sumRow, sumKey; // the ADD and ADD_WAIT events, for the totals only; of a nested Trace Block
-        final long[] sumValue;      // cut off, those written in it on its lane
-        int[] bodyLane, bodyRow;    // by handoff row: the task row linked to it, or -1
-        boolean[] hidden;           // not in its parent's child list: a task drawn at its handoff, or a lost handoff
+        long[] start = new long[0], dur = start;
+        int[] name = new int[0], parent = name;
+        short[] flags = new short[0];
+        int[] from = new int[1], attrKey = name; // attributes of row r: [from[r], from[r + 1]), in append order
+        long[] attrValue = start;
+        long[] link, wait;          // XPARENT and QWAIT by row; null in a lane without tasks (hasLink, hasWait)
+        long[] cpu;                 // CPU by row, -1 where not measured; null in a lane without (hasCpu)
+        boolean hasLink, hasWait, hasCpu, hasBody, hasHidden;
+        int[] sumRow = name, sumKey = name; // the ADD and ADD_WAIT events, for the totals only; of a nested Trace Block
+        long[] sumValue = start;            // cut off, those written in it on its lane
+        int[] bodyLane, bodyRow;    // by handoff row: the task row linked to it, or -1 (hasBody)
+        boolean[] hidden;           // not in its parent's child list: a task drawn at its handoff, or a lost handoff (hasHidden)
         // Child lists over the nodes: the rows and a virtual parent of the lane roots. Entries are nodes of
         // any lane, numbered across the snapshot from each lane's base (Snapshot#laneOf), -1 for none.
         int base;
-        int[] first, next;
+        int[] first = name, next = name, last = name, prev = name, fill = name; // last, prev, fill: work arrays
 
-        /** Null for a lane that is retired or whose trace has closed. */
-        static Shape of(Lane l) { return of(l, l.state(), null); }
-
-        /** {@link #of(Lane)} for the snapshot of nested Trace Block {@code block}, null for a whole trace. */
-        static Shape of(Lane l, Scope block) { return of(l, l.state(), block); }
+        /** A copy of its own, for tests; null for a lane that is retired or whose trace has closed. */
+        static Shape of(Lane l) { return of(l, l.state(), null, new Shape()); }
 
         /** The copy given the state read before it; separate so a test can write in between. */
-        static Shape of(Lane l, int before) { return of(l, before, null); }
+        static Shape of(Lane l, int before) { return of(l, before, null, new Shape()); }
 
-        private static Shape of(Lane l, int before, Scope block) {
+        /**
+         * Lane {@code l} copied into {@code s}, for the snapshot of nested Trace Block {@code block} (null: a whole
+         * trace); null as {@link #of(Lane)}.
+         */
+        static Shape of(Lane l, Scope block, Shape s) { return of(l, l.state(), block, s); }
+
+        private static Shape of(Lane l, int before, Scope block, Shape s) {
             if ((before & Lane.KIND) == Lane.RETIRED || !l.ctx.live(l.gen)) return null;
-            Shape s = new Shape(l, l.committed(), block);
+            s.load(l, l.committed(), block);
             VarHandle.acquireFence(); // the copy's reads stay before the second read of the state
             s.live = (before & Lane.KIND) != Lane.IDLE || l.state() != before;
             return s;
         }
 
-        private Shape(Lane l, long commit, Scope block) {
+        private static long[] fit(long[] a, int n) { return a != null && a.length >= n ? a : new long[n]; }
+
+        private static int[] fit(int[] a, int n) { return a != null && a.length >= n ? a : new int[n]; }
+
+        private void load(Lane l, long commit, Scope block) {
             lane = l.id;
             thread = l.owner.getName();
-            rows = (int) (commit >>> 32);
-            int nEvents = (int) commit;
-            start = new long[rows];
-            dur = new long[rows];
-            name = new int[rows];
-            parent = new int[rows];
-            flags = new short[rows];
+            int rows = this.rows = (int) (commit >>> 32), nEvents = (int) commit;
+            start = fit(start, rows);
+            dur = fit(dur, rows);
+            name = fit(name, rows);
+            parent = fit(parent, rows);
+            if (flags.length < rows) flags = new short[rows];
+            hasLink = hasWait = hasCpu = hasBody = hasHidden = false;
             Rows[] rs = l.rowChunks(); // after the commit, read in of()
             for (int o = 0; o < rows; o += Lane.CHUNK) {
                 Rows c = rs[o >>> Lane.CHUNK_BITS];
@@ -2925,7 +2994,8 @@ public final class Tempo {
             }
 
             Events[] events = l.eventChunks();
-            from = new int[rows + 1];
+            from = fit(from, rows + 1);
+            Arrays.fill(from, 0, rows + 1, 0);
             // of a nested Trace Block cut off, the events from its opening to its end, read with its key's depths
             boolean cut = block != null && block.row == Lane.FRAME;
             int sumFrom = cut ? block.eventsBefore() : 0, sumTo = cut ? block.eventsTo(nEvents) : nEvents, sums = 0;
@@ -2937,24 +3007,30 @@ public final class Tempo {
                 } else if (kind == ATTR_LONG || kind == ATTR_DOUBLE) {
                     from[r + 1]++;
                 } else if (kind == XPARENT) {
-                    if (link == null) Arrays.fill(link = new long[rows], -1);
+                    if (!hasLink) Arrays.fill(link = fit(link, rows), 0, rows, -1);
+                    hasLink = true;
                     link[r] = k.value[i];
                 } else if (kind == QWAIT) {
-                    if (wait == null) wait = new long[rows];
+                    if (!hasWait) Arrays.fill(wait = fit(wait, rows), 0, rows, 0);
+                    hasWait = true;
                     wait[r] = k.value[i];
                 } else if (kind == CPU) {
-                    if (cpu == null) Arrays.fill(cpu = new long[rows], -1);
+                    if (!hasCpu) Arrays.fill(cpu = fit(cpu, rows), 0, rows, -1);
+                    hasCpu = true;
                     cpu[r] = k.value[i];
                 }
             }
             for (int r = 0; r < rows; r++) from[r + 1] += from[r];
-            attrKey = new int[from[rows]];
-            attrValue = new long[from[rows]];
-            sumRow = new int[sums];
-            sumKey = new int[sums];
-            sumValue = new long[sums];
-            int[] fill = from[rows] == 0 ? null : Arrays.copyOf(from, rows); // a second pass only for attributes and ADD events
-            for (int e = 0, n = 0; (fill != null || n < sums) && e < nEvents; e++) {
+            int attrs = from[rows];
+            attrKey = fit(attrKey, attrs);
+            attrValue = fit(attrValue, attrs);
+            this.sums = sums;
+            sumRow = fit(sumRow, sums);
+            sumKey = fit(sumKey, sums);
+            sumValue = fit(sumValue, sums);
+            boolean fills = attrs > 0; // a second pass only for attributes and ADD events
+            if (fills) System.arraycopy(from, 0, fill = fit(fill, rows), 0, rows);
+            for (int e = 0, n = 0; (fills || n < sums) && e < nEvents; e++) {
                 Events k = events[e >>> Lane.CHUNK_BITS];
                 int i = e & Lane.MASK, kind = k.key[i] & KIND_MASK;
                 if (kind == ADD || kind == ADD_WAIT) {
@@ -2964,7 +3040,7 @@ public final class Tempo {
                     sumValue[n++] = k.value[i];
                     continue;
                 }
-                if (fill == null || kind != ATTR_LONG && kind != ATTR_DOUBLE) continue;
+                if (!fills || kind != ATTR_LONG && kind != ATTR_DOUBLE) continue;
                 int j = fill[k.row[i]]++;
                 attrKey[j] = k.key[i];
                 attrValue[j] = k.value[i];
@@ -2981,34 +3057,38 @@ public final class Tempo {
         }
 
         void hide(int r) {
-            if (hidden == null) hidden = new boolean[rows];
+            if (!hasHidden) {
+                if (hidden == null || hidden.length < rows) hidden = new boolean[rows];
+                else Arrays.fill(hidden, 0, rows, false);
+                hasHidden = true;
+            }
             hidden[r] = true;
         }
 
         void link(int handoffRow, int laneId, int row) {
-            if (bodyLane == null) {
-                Arrays.fill(bodyLane = new int[rows], -1);
-                bodyRow = new int[rows];
+            if (!hasBody) {
+                Arrays.fill(bodyLane = fit(bodyLane, rows), 0, rows, -1);
+                bodyRow = fit(bodyRow, rows);
+                hasBody = true;
             }
             bodyLane[handoffRow] = laneId;
             bodyRow[handoffRow] = row;
         }
 
-        boolean begun(int r) { return r < rows && bodyLane != null && bodyLane[r] >= 0; }
+        boolean begun(int r) { return r < rows && hasBody && bodyLane[r] >= 0; }
 
         int nodes() { return rows + 1; }
 
         /** The child lists of this lane's own nodes in start order, numbered from {@code base}. */
         void tree() {
             int top = rows, nodes = nodes();
-            int[] last = new int[rows + 1], prev = new int[rows];
-            first = new int[nodes];
-            next = new int[nodes];
-            Arrays.fill(first, -1);
-            Arrays.fill(next, -1);
-            Arrays.fill(last, -1);
+            int[] last = this.last = fit(this.last, rows + 1), prev = this.prev = fit(this.prev, rows);
+            int[] first = this.first = fit(this.first, nodes), next = this.next = fit(this.next, nodes);
+            Arrays.fill(first, 0, nodes, -1);
+            Arrays.fill(next, 0, nodes, -1);
+            Arrays.fill(last, 0, rows + 1, -1);
             for (int r = 0; r < rows; r++) {
-                if (hidden != null && hidden[r]) continue;
+                if (hasHidden && hidden[r]) continue;
                 int p = parent[r] < 0 ? top : parent[r], a = last[p];
                 long s = startOf(r);
                 boolean retro = (flags[r] & RETRO) != 0;
@@ -3031,79 +3111,99 @@ public final class Tempo {
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * Tests: an immutable copy of a trace stitched into one tree, as {@link Trace#snapshot()} took it; of a nested Trace Block,
-     * its subtree, with times from its start. It references no lane, so it stays complete after {@link
-     * Trace#close()}, and any thread may read it; its methods read as the trace's do at that instant. A
-     * handoff row is drawn as one record with the task linked to it; a handoff without a task, never started.
+     * A trace stitched into one tree, as a render reads it: of a nested Trace Block, its subtree, with times
+     * from its start. A thread's renders read through one reused in its {@link Scratch} ({@link #read}),
+     * whose shapes keep their arrays, so a render allocates nothing once they are large enough; tests take
+     * immutable copies of their own ({@link #of(Context)}, {@link Trace#snapshot()}), readable after the
+     * trace's close on any thread. A handoff row is drawn as one record with the task linked to it; a handoff
+     * without a task, never started.
      */
     static final class Snapshot {
-        static final Snapshot EMPTY = new Snapshot();
+        static final Snapshot EMPTY = new Snapshot(true);
 
-        final Shape[] shapes; // by lane id
-        private int[] bases;  // by lane id: the number of the lane's first node (Shape#base)
-        private final Totals totals;
-        private final long now;
-        final long wall;
-        final int headerBytes;
-        private final int dropped, cutOff; // dropped: what a lane dropped and what was cut off
+        Shape[] shapes = new Shape[0]; // by lane id, the first lanes of them; null where a lane is not read
+        int lanes;                     // the lanes read: shapes[0, lanes)
+        private int[] bases = new int[0]; // by lane id: the number of the lane's first node (Shape#base)
+        private Totals totals;
+        private long now;
+        long wall;
+        int headerBytes;
+        private int dropped, cutOff; // dropped: what a lane dropped and what was cut off
         // The record rendered as the root: lane 0, row 0 for a trace; a nested Trace Block's row, whose subtree
         // alone is rendered, its start (base) the zero point of every time and its thread the first.
-        final int rootLane, rootRow;
-        final long base;
-        final boolean subtree;
-        private final long cutNanos; // of a nested Trace Block cut off, which has no row (rootRow < 0): its wall time
-        private volatile boolean[][] rowIn; // of a nested Trace Block's snapshot: by lane id and row, the rows in its subtree; see rowIn()
+        int rootLane, rootRow;
+        long base;
+        boolean subtree;
+        private long cutNanos;       // of a nested Trace Block cut off, which has no row (rootRow < 0): its wall time
+        private final boolean frozen; // a copy of its own: its shapes and totals are its alone, and it walks with views of its own
+        private boolean[][] rowIn;   // of a frozen nested Trace Block's snapshot: by lane id and row, the rows in its subtree
+        private final SpanView view = new SpanView();
+        private int[] pathLane = new int[16], pathRow = new int[16], pathId = new int[16]; // the walk's path to its record
 
-        private Snapshot() {
-            shapes = new Shape[0];
-            totals = null;
-            now = wall = base = cutNanos = 0;
-            dropped = cutOff = headerBytes = rootLane = rootRow = 0;
-            subtree = false;
-        }
+        /** A reader to {@link #read} into, or with {@code frozen} a copy's. */
+        Snapshot(boolean frozen) { this.frozen = frozen; }
 
-        /** The trace now, or {@link #EMPTY} once it has closed. */
+        /** Tests: the trace now, a copy of its own, or {@link #EMPTY} once it has closed. */
         static Snapshot of(Context ctx) { return of(ctx, 0, 0, null); }
 
-        /** The subtree of {@code row} in lane {@code lane}, the row of {@code block}; with it null the trace. */
+        /** Tests: a copy of the subtree of {@code row} in lane {@code lane}, the row of {@code block}; with it null the trace. */
         static Snapshot of(Context ctx, int lane, int row, Scope block) {
             if (ctx.gen <= 0) return EMPTY;
-            Snapshot s = new Snapshot(ctx, lane, row, block);
-            return block != null && (lane >= s.shapes.length || s.shapes[lane] == null) ? EMPTY : s;
+            Snapshot s = new Snapshot(true);
+            return s.load(ctx, lane, row, block) ? s : EMPTY;
         }
 
-        private Snapshot(Context ctx, int lane, int row, Scope block) {
+        /**
+         * Reads the subtree of {@code row} in lane {@code lane}, the row of {@code block} (null: the trace), into
+         * this reader; false if there is nothing to read, as for {@link #EMPTY}. The trace's thread, while it is
+         * open or closing: no lane retires under the read.
+         */
+        boolean read(Context ctx, int lane, int row, Scope block) { return ctx.gen > 0 && load(ctx, lane, row, block); }
+
+        private boolean load(Context ctx, int lane, int row, Scope block) {
             Scope own = block != null ? block : ctx.scope;
             headerBytes = own.headerBytes;
-            Lane[] lanes = ctx.lanesById();
-            shapes = new Shape[lanes.length];
+            int n = ctx.count();
+            if (shapes.length < n) shapes = Arrays.copyOf(shapes, frozen ? n : Math.max(n, 2 * shapes.length));
+            if (bases.length < n) bases = new int[shapes.length];
+            lanes = n;
             // A nested Trace Block's: its own lane and those where a task of it began or was cancelled, as Reach#of reads them;
             // of one cut off, its own lane alone
             int ran = block == null ? -1 : block.row == Lane.FRAME ? 0 : block.lanesRan();
-            for (int i = 0; i < lanes.length; i++) {
-                if (lanes[i] != null && (i == lane || (ran & 1 << Math.min(i, 31)) != 0)) shapes[i] = Shape.of(lanes[i], block);
+            for (int i = 0; i < n; i++) {
+                Lane l = ctx.lane(i);
+                Shape s = null;
+                if (l != null && (i == lane || (ran & 1 << Math.min(i, 31)) != 0)) {
+                    Shape into = frozen ? null : shapes[i];
+                    s = Shape.of(l, block, into != null ? into : new Shape());
+                }
+                if (s == null && !frozen && shapes[i] != null) shapes[i].lane = -1; // kept for its arrays, not read
+                if (s != null || frozen) shapes[i] = s;
             }
             now = ctx.now(); // after the copies: whatever they hold (a submit, a start) came before it
             boolean subtree = this.subtree = block != null;
             rootLane = lane;
             rootRow = row;
-            Shape top = lane < shapes.length ? shapes[lane] : null;
+            Shape top = shape(lane);
+            if (subtree && top == null) return false;
             base = subtree && top != null && row >= 0 && row < top.rows ? top.start[row] : 0;
             wall = ctx.wall > 0 ? ctx.wall + base / 1_000_000 : ctx.wall;
-            totals = own.frozenTotals();
+            totals = frozen ? own.frozenTotals() : own.totals;
             cutNanos = subtree && row < 0 ? block.frameNanos() : 0;
             // what a lane drops is not known by subtree; what is cut off is, counted per nested Trace Block
             cutOff = subtree ? block.cutOff() : ctx.cutOff();
             dropped = subtree ? cutOff : ctx.dropped() + cutOff;
-            long[] lost = ctx.lost();
-            for (int i = 0; i < lost.length; i += 2) {
-                Shape s = shape(lost[i]);
-                int r = (int) lost[i];
+            rowIn = null;
+            for (int i = 0, m = ctx.lostCount(); i < m; i += 2) {
+                long x = ctx.lostAt(i);
+                Shape s = shape(x);
+                int r = (int) x;
                 if (s != null && r >= 0 && r < s.rows) s.hide(r);
             }
             // A task whose handoff row is not visible (a live render racing the submit) is left out.
-            for (Shape s : shapes) {
-                if (s == null || s.link == null) continue;
+            for (int i = 0; i < n; i++) {
+                Shape s = shape(i);
+                if (s == null || !s.hasLink) continue;
                 for (int r = 0; r < s.rows; r++) {
                     long x = s.link[r];
                     if (x < 0) continue;
@@ -3113,36 +3213,45 @@ public final class Tempo {
                     if (t != null && h < t.rows && (t.flags[h] & HANDOFF) != 0) t.link(h, s.lane, r);
                 }
             }
-            bases = new int[shapes.length];
-            for (int i = 0, n = 0; i < shapes.length; i++) {
-                Shape s = shapes[i];
-                bases[i] = n;
+            for (int i = 0, nodes = 0; i < n; i++) {
+                Shape s = shape(i);
+                bases[i] = nodes;
                 if (s == null) continue;
-                s.base = n;
-                n += s.nodes();
+                s.base = nodes;
+                nodes += s.nodes();
                 s.tree();
             }
+            return true;
         }
 
-        /** Of a nested Trace Block's snapshot, the rows its totals read, by lane id and row; made by the first {@link #total}. */
+        /** The shape of lane {@code id}, if it was read. */
+        private Shape shape(int id) {
+            Shape s = id >= 0 && id < lanes ? shapes[id] : null;
+            return s != null && s.lane == id ? s : null;
+        }
+
+        /** The shape of the lane in a {@code laneId << 32 | row} link; null if not read (registered after the read). */
+        private Shape shape(long link) { return shape((int) (link >>> 32)); }
+
+        /** Of a frozen nested Trace Block's snapshot, the rows its totals read, by lane id and row; made by the first {@link #total}. */
         private boolean[][] rowIn() {
             boolean[][] in = rowIn;
             if (in != null) return in;
-            int[] rows = new int[shapes.length];
-            int[][] parent = new int[shapes.length][];
-            long[][] link = new long[shapes.length][];
-            for (int i = 0; i < shapes.length; i++) {
-                Shape s = shapes[i];
+            int[] rows = new int[lanes];
+            int[][] parent = new int[lanes][];
+            long[][] link = new long[lanes][];
+            for (int i = 0; i < lanes; i++) {
+                Shape s = shape(i);
                 rows[i] = s == null ? 0 : s.rows;
                 parent[i] = s == null ? new int[0] : s.parent;
-                link[i] = s == null ? null : s.link;
+                link[i] = s == null || !s.hasLink ? null : s.link;
             }
             return rowIn = Context.subtree(rootLane, rootRow, rows, parent, link);
         }
 
         /** The lane of node {@code x}: the last with a base at or below it (lanes not read have no nodes). */
         private int laneOf(int x) {
-            int lo = 0, hi = bases.length - 1;
+            int lo = 0, hi = lanes - 1;
             while (lo < hi) {
                 int mid = (lo + hi + 1) >>> 1;
                 if (bases[mid] <= x) lo = mid;
@@ -3156,24 +3265,19 @@ public final class Tempo {
             return s.next[x - s.base];
         }
 
-        /** The shape of the lane in a {@code laneId << 32 | row} link; null if not read (registered after the read). */
-        private Shape shape(long link) {
-            int id = (int) (link >>> 32);
-            return id < shapes.length ? shapes[id] : null;
-        }
-
         /**
          * Visits every recorded span in pre-order with a reused, read-only view, the root first, children in
          * start order. Spans open when the snapshot was taken end at that instant; a handoff is one span on
-         * the thread that ran its task.
+         * the thread that ran its task. A reader's walk allocates nothing; a copy's makes a view of its own.
          */
-        public void forEachSpan(SpanVisitor visitor) {
-            SpanView v = new SpanView();
+        void forEachSpan(SpanVisitor visitor) {
+            SpanView v = frozen ? new SpanView() : view;
             int limit = 0; // a record per row at most, whatever the links say
-            for (Shape s : shapes) if (s != null) limit += s.rows;
-            int[] lane = new int[16], row = new int[16], id = new int[16]; // the path to the current record
+            for (int i = 0; i < lanes; i++) if (shape(i) != null) limit += shapes[i].rows;
+            int[] lane = frozen ? new int[16] : pathLane, row = frozen ? new int[16] : pathRow, id = frozen ? new int[16] : pathId;
             int n = 0;
-            for (Shape top : shapes) {
+            for (int t = 0; t < lanes; t++) {
+                Shape top = shape(t);
                 if (top == null || subtree && (top.lane != rootLane || rootRow < 0)) continue;
                 for (int g = subtree ? top.base + rootRow : top.first[top.rows]; g >= 0 && n < limit; g = subtree ? -1 : nextOf(g)) {
                     int d = 0;
@@ -3202,6 +3306,11 @@ public final class Tempo {
                             lane = Arrays.copyOf(lane, 2 * d);
                             row = Arrays.copyOf(row, 2 * d);
                             id = Arrays.copyOf(id, 2 * d);
+                            if (!frozen) {
+                                pathLane = lane;
+                                pathRow = row;
+                                pathId = id;
+                            }
                         }
                         lane[d] = laneOf(c);
                         row[d] = c - shapes[lane[d]].base;
@@ -3233,8 +3342,8 @@ public final class Tempo {
             v.handoff = handoff;
             v.begun = begun;
             v.inline = begun && s.inline(r);
-            v.wait = begun ? (b.wait == null ? 0 : b.wait[br]) : handoff ? Math.max(0, now - v.start) : 0;
-            v.cpu = b.cpu == null || handoff && !begun ? -1 : b.cpu[br];
+            v.wait = begun ? (b.hasWait ? b.wait[br] : 0) : handoff ? Math.max(0, now - v.start) : 0;
+            v.cpu = !b.hasCpu || handoff && !begun ? -1 : b.cpu[br];
             v.attrFrom = b.from[br];
             v.attrTo = b.from[br + 1];
             v.subFrom = begun ? s.from[r] : 0;
@@ -3243,23 +3352,24 @@ public final class Tempo {
             visitor.visit(v);
         }
 
-        /** Like {@link Trace#total(Name)}. */
-        public Total total(Name name) {
+        /** Like {@link Trace#total(Name)}; tests. */
+        Total total(Name name) {
             if (name == null) return Total.EMPTY;
             int id = name.id;
             long[] sum = Totals.sums();
             boolean[][] rowIn = subtree ? rowIn() : null;
-            for (Shape s : shapes) {
+            for (int k = 0; k < lanes; k++) {
+                Shape s = shape(k);
                 if (s == null) continue;
                 boolean[] in = rowIn == null ? null : rowIn[s.lane];
                 for (int r = 0; r < s.rows; r++) {
                     int f = s.flags[r];
                     if (s.name[r] != id || (f & HANDOFF) != 0 || in != null && !in[r]) continue;
-                    if ((f & TASK) != 0) Totals.waited(sum, s.wait == null ? 0 : s.wait[r]);
+                    if ((f & TASK) != 0) Totals.waited(sum, s.hasWait ? s.wait[r] : 0);
                     long d = s.dur[r];
                     if (d != Lane.OPEN && (f & UNRUN) == 0) Totals.occurrence(sum, d);
                 }
-                for (int e = 0; e < s.sumKey.length; e++) { // as Trace.total: what only the totals read
+                for (int e = 0; e < s.sums; e++) { // as Trace.total: what only the totals read
                     int r = s.sumRow[e], key = s.sumKey[e];
                     // a nested Trace Block's by its anchor; one cut off has no rows, its events were chosen as they were copied
                     if (addName(key) != id || in != null && !cut() && (r < 0 || r >= in.length || !in[r])) continue;
@@ -3270,16 +3380,16 @@ public final class Tempo {
         }
 
         /** {@link #total(Name)} of the name {@code name}; empty for a name never interned. */
-        public Total total(String name) { return total(Name.find(name)); }
+        Total total(String name) { return total(Name.find(name)); }
 
         /** The shape of the root's lane, or null if it has no root. */
         private Shape top() {
-            Shape s = rootLane < shapes.length ? shapes[rootLane] : null;
+            Shape s = shape(rootLane);
             return s == null || rootRow < 0 || rootRow >= s.rows ? null : s; // rootRow < 0: a nested Trace Block cut off
         }
 
         /** Wall time of the root span: its duration, or while it was open its age when the snapshot was taken. */
-        public long elapsedNanos() {
+        long elapsedNanos() {
             Shape s = top();
             if (s == null) return cutNanos;
             int r = rootRow;
@@ -3287,33 +3397,34 @@ public final class Tempo {
         }
 
         /** Like {@link Trace#toHeader()}. */
-        public String toHeader() { return Header.of(this, headerBytes); }
+        String toHeader() { return Header.of(this, headerBytes); }
 
         /** Like {@link Trace#toHeader(int)}. */
-        public String toHeader(int maxBytes) { return Header.of(this, maxBytes); }
+        String toHeader(int maxBytes) { return Header.of(this, maxBytes); }
 
         /** Like {@link Trace#toLink()}. */
-        public String toLink() { return toLink(null); }
+        String toLink() { return toLink(null); }
 
         /** Like {@link Trace#toLink(String)}. */
-        public String toLink(String base) { return Link.of(Link.base(base), toHeader()); }
+        String toLink(String base) { return Link.of(Link.base(base), toHeader()); }
 
         /** Like {@link Trace#forEachTop}. */
-        public void forEachTop(TopVisitor visitor) { tops().forEach(visitor); }
+        void forEachTop(TopVisitor visitor) { tops(new Tops()).forEach(visitor); }
 
         /** Like {@link Trace#toRuntime(int)}. */
-        public String toRuntime(int digits) { return tops().runtime(digits); }
+        String toRuntime(int digits) { return tops(new Tops()).runtime(digits); }
 
         /** Like {@link Trace#toRuntime(int, long)}. */
-        public String toRuntime(int digits, long totalNanos) { return tops().runtime(digits, totalNanos); }
+        String toRuntime(int digits, long totalNanos) { return tops(new Tops()).runtime(digits, totalNanos); }
 
         /** Like {@link Trace#toServerTiming()}. */
-        public String toServerTiming() { return tops().serverTiming(); }
+        String toServerTiming() { return tops(new Tops()).serverTiming(); }
 
-        private Tops tops() {
+        /** The root's phases and wall time, into {@code t}. */
+        private Tops tops(Tops t) {
+            t.clear();
             Shape s = top();
-            if (s == null && !cut()) return Tops.EMPTY;
-            Tops t = new Tops();
+            if (s == null && !cut()) return t;
             t.total = elapsedNanos();
             if (s == null) return t; // cut off: the wall time alone
             for (int r = rootRow + 1; r < s.rows; r++) { // a span's phase rows are in start order, see Lane.tops
@@ -3326,7 +3437,7 @@ public final class Tempo {
         int dropped() { return dropped; }
 
         /** Like {@link Trace#cutOff()}, as the snapshot was taken. */
-        public int cutOff() { return cutOff; }
+        int cutOff() { return cutOff; }
 
         /** Whether this is the snapshot of a nested Trace Block cut off: no row, only its wall time and totals. */
         boolean cut() { return subtree && rootRow < 0; }
@@ -3336,8 +3447,6 @@ public final class Tempo {
 
     /** The root's phases and wall time, for the {@code Runtime} and {@code Server-Timing} renderers. */
     static final class Tops {
-        static final Tops EMPTY = new Tops();
-
         int n;
         long total;
         int[] name = new int[0];
@@ -3355,27 +3464,39 @@ public final class Tempo {
             dur[n++] = durNanos;
         }
 
+        /** Empties it for the next read. */
+        void clear() {
+            n = 0;
+            total = 0;
+        }
+
         void forEach(TopVisitor visitor) { for (int i = 0; i < n; i++) visitor.visit(Name.byId(name[i]), start[i], dur[i]); }
 
         String runtime(int digits) { return runtime(digits, total); }
 
-        String runtime(int digits, long totalNanos) {
-            StringBuilder b = new StringBuilder(16 + 32 * n);
+        String runtime(int digits, long totalNanos) { return runtime(digits, totalNanos, new StringBuilder(16 + 32 * n)).toString(); }
+
+        /** The {@code Runtime} text into {@code b}, emptied first. */
+        StringBuilder runtime(int digits, long totalNanos, StringBuilder b) {
+            b.setLength(0);
             seconds(b, totalNanos, digits).append('s');
             for (int i = 0; i < n; i++) {
                 seconds(b.append(i == 0 ? " = " : " + "), dur[i], digits).append("s (");
                 b.append(Name.byId(name[i]).text).append(')');
             }
-            return b.toString();
+            return b;
         }
 
-        String serverTiming() {
-            StringBuilder b = new StringBuilder(16 + 24 * n);
+        String serverTiming() { return serverTiming(new StringBuilder(16 + 24 * n)).toString(); }
+
+        /** The {@code Server-Timing} value into {@code b}, emptied first. */
+        StringBuilder serverTiming(StringBuilder b) {
+            b.setLength(0);
             for (int i = 0; i < n; i++) {
                 token(b, Name.byId(name[i]).text);
                 fixed(b.append(";dur="), dur[i], 6, 3).append(", ");
             }
-            return fixed(b.append("total;dur="), total, 6, 3).toString();
+            return fixed(b.append("total;dur="), total, 6, 3);
         }
 
         /**
@@ -3439,16 +3560,15 @@ public final class Tempo {
      */
     static final class Header implements SpanVisitor {
         static final int MAX_DEPTH = 35, MIN_BYTES = 256;
-        static final int KEEP = 8192; // a thread keeps its builder up to this capacity (one output String per render)
         static final char[] DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz".toCharArray();
         static final char[] HEX = "0123456789ABCDEF".toCharArray(); // upper case, as percent-encoding has it
 
-        private final Snapshot snap;
-        private final int[] nameIndex; // by name id: wire index + 1; -1 for an attribute key not numbered yet
-        private final int[] laneIndex; // by lane id: wire thread index + 1, 0 for a lane no record uses
-        private int[] laneOrder;       // lane ids by wire thread index
+        private Snapshot snap;
+        private int[] nameIndex = new int[64]; // by name id: wire index + 1; -1 for an attribute key not numbered yet
+        private int[] laneIndex = new int[8];  // by lane id: wire thread index + 1, 0 for a lane no record uses
+        private int[] laneOrder = new int[8];  // lane ids by wire thread index, threads of them
         private int[] order = new int[16], keys = new int[16]; // name ids by wire index; keys by first use
-        private int names, nKeys;
+        private int names, nKeys, threads, nameBound;
         private final long[] cur = new long[MAX_DEPTH + 2];
         private final int[] threadAt = new int[MAX_DEPTH + 1];
         private boolean second; // the second walk, which writes the records to out
@@ -3458,41 +3578,60 @@ public final class Tempo {
         private long dropped; // x=0.dropped
         private long unwritten; // what the fallback stands for: every span but the root, as dropped
 
-        private Header(Snapshot snap) {
+        /** An encoder to {@link #reset}, reused by its thread's renders ({@link Scratch}). */
+        Header() {}
+
+        /** Makes this the encoder of {@code snap}, its tables cleared. */
+        private Header reset(Snapshot snap) {
             this.snap = snap;
-            nameIndex = new int[nameBound(snap)];
-            laneIndex = new int[snap.shapes.length];
+            int bound = nameBound(snap);
+            if (nameIndex.length < bound) nameIndex = new int[Math.max(bound, 2 * nameIndex.length)];
+            Arrays.fill(nameIndex, 0, bound, 0);
+            nameBound = bound;
+            if (laneIndex.length < snap.lanes) {
+                laneIndex = new int[Math.max(snap.lanes, 2 * laneIndex.length)];
+                laneOrder = new int[laneIndex.length];
+            }
+            Arrays.fill(laneIndex, 0, snap.lanes, 0);
+            names = nKeys = threads = records = 0;
+            second = false;
+            out = null;
+            skip = 0;
+            rootDur = left = nonFinite = dropped = unwritten = 0;
+            return this;
         }
 
         /** The value of {@code s} in at most {@code maxBytes}, as {@link Trace#toHeader(int)}; empty without a root, unless cut off. */
         static String of(Snapshot s, int maxBytes) {
-            StringBuilder b = borrow(maxBytes);
+            ThreadSlot slot = SLOT.get();
+            Scratch x = slot.borrow();
             try {
-                return value(s, b, maxBytes);
+                return of(s, maxBytes, x);
             } finally {
-                giveBack(b);
+                slot.giveBack(x);
             }
         }
 
-        /** The thread's builder, which one render at a time uses; a new one while another render holds it. */
-        private static StringBuilder borrow(int maxBytes) {
-            ThreadSlot slot = SLOT.get();
-            StringBuilder b = slot.text;
-            slot.text = null;
-            return b != null ? b : new StringBuilder(Math.max(64, Math.min(maxBytes, KEEP / 2)));
+        /** {@link #of(Snapshot, int)} with the thread's scratch {@code x}: the value is the one String it allocates. */
+        static String of(Snapshot s, int maxBytes, Scratch x) {
+            StringBuilder b = write(s, maxBytes, x);
+            return b == null ? "" : b.toString();
         }
 
-        private static void giveBack(StringBuilder b) { if (b.capacity() <= KEEP) SLOT.get().text = b; }
-
-        /** The whole value if it fits; else, from {@link #MIN_BYTES}, the first step of the ladder that fits; else the fallback. */
-        private static String value(Snapshot s, StringBuilder b, int maxBytes) {
-            Header h = new Header(s);
+        /**
+         * Writes the value of {@code s} in at most {@code maxBytes} into one of {@code x}'s builders: the whole
+         * value if it fits; else, from {@link #MIN_BYTES}, the first step of the ladder that fits; else the
+         * fallback. That builder, or null for an empty value.
+         */
+        static StringBuilder write(Snapshot s, int maxBytes, Scratch x) {
+            Header h = x.header.reset(s);
+            StringBuilder b = x.text;
             long unwritten, rootDur;
             if (h.write(b)) {
-                if (b.length() <= maxBytes) return b.toString();
+                if (b.length() <= maxBytes) return b;
                 if (maxBytes >= MIN_BYTES) {
-                    String v = new Ladder(b.toString()).run(maxBytes, b);
-                    if (v != null) return v;
+                    StringBuilder steps = x.steps;
+                    if (x.ladder.reset(b).step(maxBytes, steps)) return steps;
                 }
                 unwritten = h.unwritten;
                 rootDur = h.rootDur;
@@ -3500,21 +3639,22 @@ public final class Tempo {
                 unwritten = s.dropped();
                 rootDur = s.elapsedNanos();
             } else {
-                return "";
+                return null;
             }
             b.setLength(0);
             b36(b.append("v1;x=0."), unwritten);
             b36(b.append(";T=%3F;N=%3F;S=00.0."), us(rootDur));
-            return b.append(";e=1").toString();
+            return b.append(";e=1");
         }
 
         /** More than the largest name id the snapshot uses: span names and attribute keys. */
         private static int nameBound(Snapshot s) {
             int max = -1;
-            for (Shape p : s.shapes) {
-                if (p == null) continue;
+            for (int i = 0; i < s.lanes; i++) {
+                Shape p = s.shapes[i];
+                if (p == null || p.lane != i) continue;
                 for (int r = 0; r < p.rows; r++) max = Math.max(max, p.name[r]);
-                for (int k : p.attrKey) max = Math.max(max, k >>> KIND_BITS);
+                for (int a = 0, n = p.from[p.rows]; a < n; a++) max = Math.max(max, p.attrKey[a] >>> KIND_BITS);
             }
             return max + 1;
         }
@@ -3526,10 +3666,9 @@ public final class Tempo {
             for (int i = 0; i < nKeys; i++) if (nameIndex[keys[i]] < 0) number(keys[i]);
             // the root's thread is thread 0; the others follow by lane id
             int n = 0, root = snap.rootLane;
-            laneOrder = new int[laneIndex.length];
             if (laneIndex[root] != 0) laneIndex[laneOrder[n] = root] = ++n;
-            for (int l = 0; l < laneIndex.length; l++) if (l != root && laneIndex[l] != 0) laneIndex[laneOrder[n] = l] = ++n;
-            laneOrder = Arrays.copyOf(laneOrder, n);
+            for (int l = 0; l < snap.lanes; l++) if (l != root && laneIndex[l] != 0) laneIndex[laneOrder[n] = l] = ++n;
+            threads = n;
             dropped = snap.dropped() + left + nonFinite; // what is cut off counts as dropped (snap.dropped)
             unwritten = dropped + records - 1;
             second = true;
@@ -3546,13 +3685,13 @@ public final class Tempo {
             if (snap.wall > 0) b36(b.append(";w="), snap.wall);
             lost(b, 0, dropped);
             boolean live = false;
-            for (int i = 0; i < laneOrder.length; i++) {
+            for (int i = 0; i < threads; i++) {
                 if (!snap.shapes[laneOrder[i]].live) continue;
                 b36(b.append(live ? "." : ";l="), i);
                 live = true;
             }
             b.append(";T=");
-            for (int i = 0; i < laneOrder.length; i++) name(i == 0 ? b : b.append(':'), snap.shapes[laneOrder[i]].thread);
+            for (int i = 0; i < threads; i++) name(i == 0 ? b : b.append(':'), snap.shapes[laneOrder[i]].thread);
             b.append(";N=");
             for (int i = 0; i < names; i++) name(i == 0 ? b : b.append(':'), Name.byId(order[i]).text);
             b.append(";S=");
@@ -3814,73 +3953,135 @@ public final class Tempo {
     static final class Ladder {
         private static final int F = 1, P = 64; // failed, phase
 
-        private final String value;
-        private String wall; // the w= digits, or null
-        private final String[] threads, names; // as written in T and N
-        private final boolean[] live; // by thread index
+        private CharSequence value;
+        private int wallFrom = -1, wallTo;  // the w= digits in value, or -1
+        private int threads, names;         // T and N entries, as ranges of value
+        private int[] threadFrom = new int[8], threadTo = new int[8], nameFrom = new int[8], nameTo = new int[8];
+        private boolean[] live = new boolean[8]; // by thread index
         private long folded, dropped;
-        private final int n;
-        private int pos, attrs;
-        private final int[] depth, parent, name, thread, flags, attrFrom, attrTo;
+        private int n;
+        private int pos, attrs, end;
+        private int[] depth = new int[0], parent = depth, name = depth, thread = depth, flags = depth, attrFrom = depth, attrTo = depth;
         // wait: -1 for none (an aggregate's wait sum); cpu: -1 for none; count: 0 for a single record
-        private final long[] start, dur, wait, cpu, count;
+        private long[] start = new long[0], dur = start, wait = start, cpu = start, count = start, key = start;
         // An aggregate's other fields, FIELDS longs from agg[record] in aggs: only aggregates have them, few of the records
         private static final int MIN = 0, MAX = 1, EXTENT = 2, MAX_AT = 3, WAIT_MAX = 4, FIELDS = 5;
-        private final int[] agg; // by record: where its aggregate fields start in aggs, while its count is not 0
+        private int[] agg = depth; // by record: where its aggregate fields start in aggs, while its count is not 0
         private long[] aggs = new long[16 * FIELDS];
         private int aggsUsed;
         private int[] attrKey = new int[16], valueFrom = new int[16], valueTo = new int[16];
-        private final boolean[] removed;
-        private final int[] kept; // the records not removed as of the last compact(), in order: keptCount of them
+        private boolean[] removed = new boolean[0];
+        private int[] kept = depth; // the records not removed as of the last compact(), in order: keptCount of them
         private int keptCount, alive; // alive: the records not removed
         private boolean attributes = true, prune = true;
         private List<String> tried; // tests: every value written
-        private final int[] nameNew, nameOrder, threadNew, threadAt = new int[Header.MAX_DEPTH + 1];
+        private int[] nameNew = new int[8], nameOrder = new int[8], threadNew = new int[8];
+        private final int[] threadAt = new int[Header.MAX_DEPTH + 1], path = new int[Header.MAX_DEPTH + 1];
         private final long[] cur = new long[Header.MAX_DEPTH + 2];
+        // step 1's groups: the records by (parent, name, waits) in ord; the groups as runs of it in groupFrom/groupTo
+        private int[] ord = depth, groupFrom = depth, groupTo = depth, groupFirst = depth, groupSize = depth, groupSlowest = depth;
+        private int[] groupOrder = depth, members = depth;
 
-        Ladder(String value) {
+        /** A ladder to {@link #reset}, reused by its thread's renders ({@link Scratch}). */
+        Ladder() {}
+
+        /** Tests: the ladder of {@code value}. */
+        Ladder(CharSequence value) { reset(value); }
+
+        private static int[] fit(int[] a, int n) { return a.length >= n ? a : new int[Math.max(n, 2 * a.length)]; }
+
+        private static long[] fit(long[] a, int n) { return a.length >= n ? a : new long[Math.max(n, 2 * a.length)]; }
+
+        /** Reads {@code value}, a whole value {@link Header#write} wrote, for {@link #run}. */
+        Ladder reset(CharSequence value) {
             this.value = value;
-            int s = value.indexOf(";S="), e = value.lastIndexOf(";e=");
-            String l = null, tTable = null, nTable = null;
+            wallFrom = -1;
+            folded = dropped = 0;
+            threads = names = attrs = aggsUsed = 0;
+            attributes = prune = true;
+            tried = null;
+            int s = indexOf(value, ";S=", 0), e = lastIndexOf(value, ";e=");
+            end = e;
+            int lFrom = -1, lTo = -1, tFrom = 0, tTo = 0, nFrom = 0, nTo = 0;
             for (int i = 3, j; i < s; i = j + 1) { // the fields after "v1;"
-                j = value.indexOf(';', i);
-                String f = value.substring(i + 2, j);
+                j = indexOf(value, ";", i);
+                int f = i + 2; // the field's value: [f, j)
                 switch (value.charAt(i)) {
-                    case 'w': wall = f; break;
-                    case 'x':
-                        folded = Long.parseLong(f.substring(0, f.indexOf('.')), 36);
-                        dropped = Long.parseLong(f.substring(f.indexOf('.') + 1), 36);
+                    case 'w':
+                        wallFrom = f;
+                        wallTo = j;
                         break;
-                    case 'l': l = f; break;
-                    case 'T': tTable = f; break;
-                    default: nTable = f;
+                    case 'x':
+                        pos = f;
+                        folded = num();
+                        pos++;
+                        dropped = num();
+                        break;
+                    case 'l':
+                        lFrom = f;
+                        lTo = j;
+                        break;
+                    case 'T':
+                        tFrom = f;
+                        tTo = j;
+                        break;
+                    default:
+                        nFrom = f;
+                        nTo = j;
                 }
             }
-            threads = tTable.split(":", -1); // an empty name is one too
-            names = nTable.split(":", -1);
-            live = new boolean[threads.length];
-            if (l != null) for (String x : l.split("\\.")) live[Integer.parseInt(x, 36)] = true;
+            for (int i = tFrom; ; ) { // an empty name is one too
+                int j = i;
+                while (j < tTo && value.charAt(j) != ':') j++;
+                if (threads == threadFrom.length) {
+                    threadFrom = Arrays.copyOf(threadFrom, 2 * threads);
+                    threadTo = Arrays.copyOf(threadTo, 2 * threads);
+                }
+                threadFrom[threads] = i;
+                threadTo[threads++] = j;
+                if (j == tTo) break;
+                i = j + 1;
+            }
+            for (int i = nFrom; ; ) {
+                int j = i;
+                while (j < nTo && value.charAt(j) != ':') j++;
+                if (names == nameFrom.length) {
+                    nameFrom = Arrays.copyOf(nameFrom, 2 * names);
+                    nameTo = Arrays.copyOf(nameTo, 2 * names);
+                }
+                nameFrom[names] = i;
+                nameTo[names++] = j;
+                if (j == nTo) break;
+                i = j + 1;
+            }
+            if (live.length < threads) live = new boolean[Math.max(threads, 2 * live.length)];
+            Arrays.fill(live, 0, threads, false);
+            for (pos = lFrom; lFrom >= 0 && pos < lTo; pos++) live[(int) num()] = true; // pos++: past the '.'
             int records = 1;
             for (int i = s + 3; i < e; i++) if (value.charAt(i) == '/') records++;
             n = records;
-            depth = new int[n];
-            parent = new int[n];
-            name = new int[n];
-            thread = new int[n];
-            flags = new int[n];
-            attrFrom = new int[n];
-            attrTo = new int[n];
-            start = new long[n];
-            dur = new long[n];
-            wait = new long[n];
-            cpu = new long[n];
-            count = new long[n];
-            agg = new int[n];
-            removed = new boolean[n];
-            nameNew = new int[names.length];
-            nameOrder = new int[names.length];
-            threadNew = new int[threads.length];
-            int[] path = new int[Header.MAX_DEPTH + 1];
+            depth = fit(depth, n);
+            parent = fit(parent, n);
+            name = fit(name, n);
+            thread = fit(thread, n);
+            flags = fit(flags, n);
+            attrFrom = fit(attrFrom, n);
+            attrTo = fit(attrTo, n);
+            start = fit(start, n);
+            dur = fit(dur, n);
+            wait = fit(wait, n);
+            cpu = fit(cpu, n);
+            count = fit(count, n);
+            agg = fit(agg, n);
+            if (removed.length < n) removed = new boolean[Math.max(n, 2 * removed.length)];
+            Arrays.fill(removed, 0, n, false);
+            Arrays.fill(count, 0, n, 0L);
+            Arrays.fill(flags, 0, n, 0);
+            if (nameNew.length < names) {
+                nameNew = new int[Math.max(names, 2 * nameNew.length)];
+                nameOrder = new int[nameNew.length];
+            }
+            if (threadNew.length < threads) threadNew = new int[Math.max(threads, 2 * threadNew.length)];
             pos = s + 3;
             for (int i = 0; i < n; i++, pos++) { // pos++: past the '/' or ';' that ends the record
                 int d = Character.digit(value.charAt(pos++), 36);
@@ -3913,9 +4114,25 @@ public final class Tempo {
                 }
                 attrTo[i] = attrs;
             }
-            kept = new int[n];
+            kept = fit(kept, n);
             for (int i = 0; i < n; i++) kept[i] = i;
             keptCount = alive = n;
+            return this;
+        }
+
+        private static int indexOf(CharSequence v, String part, int from) {
+            for (int i = from, m = v.length() - part.length(); i <= m; i++) if (startsWith(v, part, i)) return i;
+            return -1;
+        }
+
+        private static int lastIndexOf(CharSequence v, String part) {
+            for (int i = v.length() - part.length(); i >= 0; i--) if (startsWith(v, part, i)) return i;
+            return -1;
+        }
+
+        private static boolean startsWith(CharSequence v, String part, int at) {
+            for (int k = 0; k < part.length(); k++) if (v.charAt(at + k) != part.charAt(k)) return false;
+            return true;
         }
 
         /** Tests: writes every step, also those too long to fit, and adds each value written to {@code tried} (if not null). */
@@ -3934,19 +4151,28 @@ public final class Tempo {
         /** A base-36 number at {@code pos}. */
         private long num() {
             long v = 0;
-            for (char c; (c = value.charAt(pos)) >= '0' && c <= '9' || c >= 'a' && c <= 'z'; pos++) v = v * 36 + Character.digit(c, 36);
+            for (char c; pos < value.length() && ((c = value.charAt(pos)) >= '0' && c <= '9' || c >= 'a' && c <= 'z'); pos++) {
+                v = v * 36 + Character.digit(c, 36);
+            }
             return v;
         }
 
         /** The first step whose value is at most {@code maxBytes} long, written into {@code b}; null if none is. */
-        String run(int maxBytes, StringBuilder b) {
-            for (int[] g : groups()) if (fold(g) && fits(maxBytes, b)) return b.toString();
-            for (int d; (d = deepest()) >= 3; ) if (drop(d) && fits(maxBytes, b)) return b.toString();
+        String run(int maxBytes, StringBuilder b) { return step(maxBytes, b) ? b.toString() : null; }
+
+        /** Writes the first step whose value is at most {@code maxBytes} long into {@code b}; false if none is. */
+        boolean step(int maxBytes, StringBuilder b) {
+            int groups = groups();
+            for (int k = 0; k < groups; k++) {
+                int g = groupOrder[k];
+                if (fold(g) && fits(maxBytes, b)) return true;
+            }
+            for (int d; (d = deepest()) >= 3; ) if (drop(d) && fits(maxBytes, b)) return true;
             if (attrs > 0) {
                 attributes = false;
-                if (fits(maxBytes, b)) return b.toString();
+                if (fits(maxBytes, b)) return true;
             }
-            return drop(2) && fits(maxBytes, b) ? b.toString() : null;
+            return drop(2) && fits(maxBytes, b);
         }
 
         /**
@@ -3973,57 +4199,95 @@ public final class Tempo {
 
         /**
          * Step 1's groups: the children of one parent with one name, handoffs (records with a queue wait)
-         * apart from the rest, phases never. Each lists its first record, then those it folds: all but the
+         * apart from the rest, phases never. Each folds into its first record those it folds: all but the
          * failed records and the slowest one (the first of equals). Only groups that fold two or more, the
-         * most first, then by their first record. No record is an aggregate yet, and none is in two groups,
-         * so each fold folds single records only.
+         * most first, then by their first record (groupOrder); their number. No record is an aggregate yet,
+         * and none is in two groups, so each fold folds single records only.
          */
-        private int[][] groups() {
-            // The records but phases ordered by (parent, name, waits, record): the key packed in a long, then its
-            // rank among the keys packed with the record, so that equal keys are runs in record order.
-            int[] at = new int[n - 1];
-            long[] key = new long[n - 1];
+        private int groups() {
+            // The records but phases, ordered by (parent, name, waits), then by record: equal keys are runs in record order.
+            key = fit(key, n);
+            ord = fit(ord, n);
             int m = 0;
             for (int i = 1; i < n; i++) {
                 if ((flags[i] & P) != 0) continue;
-                at[m] = i;
-                key[m++] = (long) parent[i] << 32 | (long) name[i] << 1 | (waits(i) ? 1 : 0);
+                key[i] = (long) parent[i] << 32 | (long) name[i] << 1 | (waits(i) ? 1 : 0);
+                ord[m++] = i;
             }
-            long[] sorted = Arrays.copyOf(key, m), by = key; // by: each key's rank and record, in place of the key
-            Arrays.sort(sorted);
-            for (int k = 0; k < m; k++) by[k] = (long) Arrays.binarySearch(sorted, key[k]) << 32 | at[k];
-            Arrays.sort(by, 0, m);
-            List<int[]> groups = new ArrayList<>();
+            sort(ord, m, false);
+            groupFrom = fit(groupFrom, m);
+            groupTo = fit(groupTo, m);
+            groupFirst = fit(groupFirst, m);
+            groupSize = fit(groupSize, m);
+            groupSlowest = fit(groupSlowest, m);
+            int groups = 0;
             for (int i = 0, j; i < m; i = j) {
-                for (j = i + 1; j < m && by[j] >>> 32 == by[i] >>> 32; j++) ;
+                for (j = i + 1; j < m && key[ord[j]] == key[ord[i]]; j++) ;
                 int slowest = -1;
                 for (int k = i; k < j; k++) {
-                    int r = (int) by[k];
+                    int r = ord[k];
                     if (slowest < 0 || dur[r] > dur[slowest]) slowest = r;
                 }
                 int size = 1;
-                for (int k = i; k < j; k++) if (folds((int) by[k], slowest)) size++;
+                for (int k = i; k < j; k++) if (folds(ord[k], slowest)) size++;
                 if (size <= 2) continue;
-                int[] g = new int[size];
-                g[0] = (int) by[i];
-                size = 1;
-                for (int k = i; k < j; k++) if (folds((int) by[k], slowest)) g[size++] = (int) by[k];
-                groups.add(g);
+                groupFrom[groups] = i;
+                groupTo[groups] = j;
+                groupFirst[groups] = ord[i];
+                groupSize[groups] = size;
+                groupSlowest[groups++] = slowest;
             }
-            groups.sort((a, c) -> a.length != c.length ? c.length - a.length : a[0] - c[0]);
-            return groups.toArray(new int[0][]);
+            groupOrder = fit(groupOrder, groups);
+            for (int g = 0; g < groups; g++) groupOrder[g] = g;
+            sort(groupOrder, groups, true);
+            return groups;
+        }
+
+        /**
+         * Whether {@code a} goes before {@code b}: records by key then record, or with {@code byGroups} groups by
+         * size (most first) then first record.
+         */
+        private boolean before(int a, int b, boolean byGroups) {
+            if (byGroups) return groupSize[a] != groupSize[b] ? groupSize[a] > groupSize[b] : groupFirst[a] < groupFirst[b];
+            return key[a] != key[b] ? key[a] < key[b] : a < b;
+        }
+
+        /** Sorts the first {@code m} of {@code a} by {@link #before}, in place (a heap sort: no allocation, as Arrays.sort may). */
+        private void sort(int[] a, int m, boolean byGroups) {
+            for (int i = m / 2 - 1; i >= 0; i--) sift(a, i, m, byGroups);
+            for (int e = m - 1; e > 0; e--) {
+                int t = a[0];
+                a[0] = a[e];
+                a[e] = t;
+                sift(a, 0, e, byGroups);
+            }
+        }
+
+        private void sift(int[] a, int i, int m, boolean byGroups) {
+            for (int c; (c = 2 * i + 1) < m; i = c) {
+                if (c + 1 < m && before(a[c], a[c + 1], byGroups)) c++;
+                if (!before(a[i], a[c], byGroups)) return;
+                int t = a[i];
+                a[i] = a[c];
+                a[c] = t;
+            }
         }
 
         /** Whether record {@code r} of a group folds: all but the failed records and the group's slowest one. */
         private boolean folds(int r, int slowest) { return r != slowest && (flags[r] & F) == 0; }
 
         /** Folds group {@code g}, single records, into its first record, dropping their subtrees; false if already dropped. */
-        private boolean fold(int[] g) {
-            int t = g[1], th = thread[t], fl = -1;
+        private boolean fold(int g) {
+            int len = 0;
+            members = fit(members, groupSize[g]);
+            int[] m = members;
+            m[len++] = groupFirst[g];
+            for (int k = groupFrom[g]; k < groupTo[g]; k++) if (folds(ord[k], groupSlowest[g])) m[len++] = ord[k];
+            int t = m[1], th = thread[t], fl = -1;
             if (removed[t]) return false;
             long sum = 0, lo = Long.MAX_VALUE, hi = -1, end = 0, slowAt = 0, waitSum = 0, waitHi = 0, cpuSum = -1;
-            for (int k = 1; k < g.length; k++) {
-                int r = g[k];
+            for (int k = 1; k < len; k++) {
+                int r = m[k];
                 if (dur[r] > hi) {
                     hi = dur[r];
                     slowAt = start[r];
@@ -4045,7 +4309,7 @@ public final class Tempo {
                 }
             }
             int a = slot(t);
-            count[t] = g.length - 1;
+            count[t] = len - 1;
             folded += count[t];
             dur[t] = sum;
             aggs[a + MIN] = lo;
@@ -4100,8 +4364,8 @@ public final class Tempo {
         /** Writes the remaining records in canonical form, the tables reduced to what they use. */
         private void write(StringBuilder b) {
             compact();
-            Arrays.fill(nameNew, -1);
-            Arrays.fill(threadNew, -1);
+            Arrays.fill(nameNew, 0, names, -1);
+            Arrays.fill(threadNew, 0, threads, -1);
             int nNames = 0, records = 0;
             for (int k = 0; k < keptCount; k++) {
                 int i = kept[k];
@@ -4114,27 +4378,27 @@ public final class Tempo {
                     if (nameNew[attrKey[a]] < 0) nameOrder[nameNew[attrKey[a]] = nNames++] = attrKey[a];
                 }
             }
-            for (int j = 0, k = 0; j < threads.length; j++) if (threadNew[j] == 0) threadNew[j] = k++;
+            for (int j = 0, k = 0; j < threads; j++) if (threadNew[j] == 0) threadNew[j] = k++;
 
             b.setLength(0);
             b.append("v1");
-            if (wall != null) b.append(";w=").append(wall);
+            if (wallFrom >= 0) b.append(";w=").append(value, wallFrom, wallTo);
             Header.lost(b, folded, dropped);
             boolean any = false;
-            for (int j = 0; j < threads.length; j++) {
+            for (int j = 0; j < threads; j++) {
                 if (threadNew[j] < 0 || !live[j]) continue;
                 Header.b36(b.append(any ? "." : ";l="), threadNew[j]);
                 any = true;
             }
             b.append(";T=");
             any = false;
-            for (int j = 0; j < threads.length; j++) {
+            for (int j = 0; j < threads; j++) {
                 if (threadNew[j] < 0) continue;
-                (any ? b.append(':') : b).append(threads[j]);
+                (any ? b.append(':') : b).append(value, threadFrom[j], threadTo[j]);
                 any = true;
             }
             b.append(";N=");
-            for (int k = 0; k < nNames; k++) (k > 0 ? b.append(':') : b).append(names[nameOrder[k]]);
+            for (int k = 0; k < nNames; k++) (k > 0 ? b.append(':') : b).append(value, nameFrom[nameOrder[k]], nameTo[nameOrder[k]]);
             b.append(";S=");
             for (int k = 0; k < keptCount; k++) {
                 int i = kept[k];
@@ -4308,7 +4572,7 @@ public final class Tempo {
         public Total total(String name) { return total(Name.find(name)); }
 
         /** The {@code Tempo-Timing} header value in at most {@link Options#headerBytes}; see {@link #toHeader(int)}. */
-        public String toHeader() { return snapshot().toHeader(); }
+        public String toHeader() { return render(OWN, null); }
 
         /**
          * The {@code Tempo-Timing} header value in at most {@code maxBytes} bytes: whole if it fits, else the
@@ -4323,7 +4587,7 @@ public final class Tempo {
          * response.header("Runtime", runtime).header("Server-Timing", timing).header("Tempo-Timing", t.toHeader(left));
          * }</pre>
          */
-        public String toHeader(int maxBytes) { return snapshot().toHeader(maxBytes); }
+        public String toHeader(int maxBytes) { return render(maxBytes, null); }
 
         /**
          * The {@code Tempo-Link} header value (FORMAT.md section 9): a URL of the web viewer whose fragment
@@ -4332,7 +4596,7 @@ public final class Tempo {
          * -PlinkBase}, else the GitHub Pages site of the repository it was built from), else {@code
          * https://dualuse.github.io/tempo/}.
          */
-        public String toLink() { return snapshot().toLink(); }
+        public String toLink() { return render(OWN, Link.base(null)); }
 
         /**
          * Like {@link #toLink()}, to the viewer at {@code base}; null for the default.
@@ -4340,14 +4604,52 @@ public final class Tempo {
          * @throws IllegalArgumentException if {@code base} is not an absolute URL, or has a {@code #}, a
          *                                  {@code ,}, whitespace or a non-ASCII character
          */
-        public String toLink(String base) { return snapshot().toLink(base); }
+        public String toLink(String base) { return render(OWN, Link.base(base)); }
 
         /**
          * Visits every recorded span in pre-order with a reused, read-only view, the root first, children in
          * start order; the spans still open end at the walk's instant, and a handoff is one span on the thread
          * that ran its task.
          */
-        public void forEachSpan(SpanVisitor visitor) { snapshot().forEachSpan(visitor); }
+        public void forEachSpan(SpanVisitor visitor) {
+            Scope r = stop();
+            if (r == null) return;
+            ThreadSlot slot = SLOT.get();
+            Scratch x = slot.borrow();
+            try {
+                if (read(x.reader, r)) x.reader.forEachSpan(visitor);
+            } finally {
+                slot.giveBack(x);
+            }
+        }
+
+        /** {@link #toHeader(int)} at the trace's own limit. */
+        private static final int OWN = Integer.MIN_VALUE;
+
+        /**
+         * The header value of this trace in at most {@code maxBytes} ({@link #OWN}: its own limit), or with
+         * {@code linkBase} its link: read into the thread's scratch, so the value is the one String it allocates.
+         */
+        private String render(int maxBytes, String linkBase) {
+            Scope r = stop();
+            if (r == null) return "";
+            ThreadSlot slot = SLOT.get();
+            Scratch x = slot.borrow();
+            try {
+                Snapshot s = x.reader;
+                if (!read(s, r)) return "";
+                StringBuilder b = Header.write(s, maxBytes == OWN ? s.headerBytes : maxBytes, x);
+                if (b == null) return "";
+                return (linkBase == null ? b : Link.of(linkBase, b, x)).toString();
+            } finally {
+                slot.giveBack(x);
+            }
+        }
+
+        /** Reads the trace, or the subtree of nested Trace Block {@code r}, its record, into reader {@code s}. */
+        private boolean read(Snapshot s, Scope r) { return r.root ? s.read(lane.ctx, lane.id, row, null) : s.read(lane.ctx, lane.id, r.row, r); }
+
+
 
         /** Tests: an immutable copy of the trace as it is now, readable after its close; of a nested Trace Block, its subtree. */
         Snapshot snapshot() {
@@ -4357,7 +4659,15 @@ public final class Tempo {
         }
 
         /** Visits the phases of the trace's root in start order. */
-        public void forEachTop(TopVisitor visitor) { tops().forEach(visitor); }
+        public void forEachTop(TopVisitor visitor) {
+            ThreadSlot slot = SLOT.get();
+            Scratch x = slot.borrow();
+            try {
+                tops(x.tops).forEach(visitor);
+            } finally {
+                slot.giveBack(x);
+            }
+        }
 
         /**
          * The {@code Runtime} text {@code <total>s = <d1>s (<name1>) + ... + <dn>s (<namen>)}, or {@code
@@ -4365,24 +4675,44 @@ public final class Tempo {
          * up to now while it is open. Durations are seconds with {@code digits} fixed decimals, rounded half
          * up, or with {@code digits = -1} as {@code Double.toString(nanos / 1e9)} prints them.
          */
-        public String toRuntime(int digits) { return tops().runtime(digits); }
+        public String toRuntime(int digits) { return runtime(digits, false, 0); }
 
         /** {@link #toRuntime(int)} with the total given, so it can match a total read once for several headers. */
-        public String toRuntime(int digits, long totalNanos) { return tops().runtime(digits, totalNanos); }
+        public String toRuntime(int digits, long totalNanos) { return runtime(digits, true, totalNanos); }
+
+        /** {@code Runtime} with {@code digits}, of the trace's total or, if {@code given}, of {@code totalNanos}, rendered in the scratch. */
+        private String runtime(int digits, boolean given, long totalNanos) {
+            ThreadSlot slot = SLOT.get();
+            Scratch x = slot.borrow();
+            try {
+                Tops t = tops(x.tops);
+                return t.runtime(digits, given ? totalNanos : t.total, x.text).toString();
+            } finally {
+                slot.giveBack(x);
+            }
+        }
 
         /**
          * A W3C {@code Server-Timing} value: one {@code <token>;dur=<ms>} per phase of the root, then {@code
          * total;dur=<ms>}, joined by {@code ", "}; the token is the phase's name lower-cased, each run outside
          * {@code [a-z0-9]} a {@code -}; milliseconds with three decimals, rounded half up.
          */
-        public String toServerTiming() { return tops().serverTiming(); }
+        public String toServerTiming() {
+            ThreadSlot slot = SLOT.get();
+            Scratch x = slot.borrow();
+            try {
+                return tops(x.tops).serverTiming(x.text).toString();
+            } finally {
+                slot.giveBack(x);
+            }
+        }
 
-        /** The phases and wall time; of a nested Trace Block cut off, which has no row, the wall time alone. */
-        Tops tops() {
+        /** The phases and wall time into {@code t}; of a nested Trace Block cut off, which has no row, the wall time alone. */
+        Tops tops(Tops t) {
             Scope r = stop();
-            if (r == null) return Tops.EMPTY;
-            if (r.root || r.row != Lane.FRAME) return lane.tops(r.root ? row : r.row);
-            Tops t = new Tops();
+            t.clear();
+            if (r == null) return t;
+            if (r.root || r.row != Lane.FRAME) return lane.tops(r.root ? row : r.row, t);
             t.total = r.frameNanos();
             return t;
         }
@@ -4430,7 +4760,7 @@ public final class Tempo {
          */
         String runtimeLine(int digits) {
             Lane l = lane;
-            String line = tops().runtime(digits);
+            String line = toRuntime(digits);
             if (l == null) return line;
             Context ctx = l.ctx;
             int rows = rowCuts(), tasks = laneCuts(); // each read once: stragglers add
@@ -5809,7 +6139,6 @@ public final class Tempo {
         /** The viewer a link points at when neither the build nor {@code -Dtempo.linkBase} name one. */
         static final String DEFAULT_LINK_BASE = "https://dualuse.github.io/tempo/";
         static final String RESOURCE = "link-base.txt"; // next to Tempo.class
-        private static final Base64.Encoder BASE64 = Base64.getUrlEncoder().withoutPadding();
 
         /** The base the library was built with, read once when a link first needs it. */
         static final class Built {
@@ -5856,21 +6185,57 @@ public final class Tempo {
         /** The link to {@code value} (ASCII) at {@code base}, one raw DEFLATE stream at level 9; empty for an empty value. */
         static String of(String base, String value) {
             if (value.isEmpty()) return "";
-            byte[] in = value.getBytes(StandardCharsets.ISO_8859_1), out = new byte[256];
-            Deflater deflater = new Deflater(Deflater.BEST_COMPRESSION, true);
-            int n = 0;
+            Scratch x = new Scratch();
             try {
-                deflater.setInput(in);
-                deflater.finish();
-                while (!deflater.finished()) {
-                    if (n == out.length) out = Arrays.copyOf(out, 2 * n);
-                    n += deflater.deflate(out, n, out.length - n);
-                }
+                return of(base, value, x).toString();
             } finally {
-                deflater.end();
+                if (x.deflater != null) x.deflater.end();
             }
-            ByteBuffer z = BASE64.encode(ByteBuffer.wrap(out, 0, n));
-            return base + "#t=z." + new String(z.array(), 0, z.remaining(), StandardCharsets.ISO_8859_1);
+        }
+
+        /**
+         * {@link #of(String, String)} of {@code value} in {@code x}'s scratch: the value's bytes, deflated by the
+         * thread's pooled {@link Deflater} (reset), encoded into the link builder, which it returns.
+         */
+        static StringBuilder of(String base, CharSequence value, Scratch x) {
+            int n = value.length();
+            byte[] in = x.in;
+            if (in.length < n) x.in = in = new byte[Math.max(n, 2 * in.length)];
+            for (int i = 0; i < n; i++) in[i] = (byte) value.charAt(i); // ASCII
+            Deflater d = x.deflater;
+            if (d == null) x.deflater = d = new Deflater(Deflater.BEST_COMPRESSION, true);
+            else d.reset();
+            d.setInput(in, 0, n);
+            d.finish();
+            byte[] out = x.deflated;
+            int m = 0;
+            while (!d.finished()) {
+                if (m == out.length) x.deflated = out = Arrays.copyOf(out, 2 * m);
+                m += d.deflate(out, m, out.length - m);
+            }
+            StringBuilder b = x.link;
+            b.setLength(0);
+            b.append(base).append("#t=z.");
+            base64(out, m, b);
+            return b;
+        }
+
+        private static final char[] URL64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".toCharArray();
+
+        /** Appends {@code n} bytes of {@code in} as base64url without padding, as {@link Base64#getUrlEncoder()} writes them. */
+        static void base64(byte[] in, int n, StringBuilder b) {
+            int i = 0;
+            for (; i + 2 < n; i += 3) {
+                int v = (in[i] & 0xFF) << 16 | (in[i + 1] & 0xFF) << 8 | in[i + 2] & 0xFF;
+                b.append(URL64[v >>> 18]).append(URL64[v >>> 12 & 63]).append(URL64[v >>> 6 & 63]).append(URL64[v & 63]);
+            }
+            if (i + 1 == n) {
+                int v = (in[i] & 0xFF) << 16;
+                b.append(URL64[v >>> 18]).append(URL64[v >>> 12 & 63]);
+            } else if (i + 2 == n) {
+                int v = (in[i] & 0xFF) << 16 | (in[i + 1] & 0xFF) << 8;
+                b.append(URL64[v >>> 18]).append(URL64[v >>> 12 & 63]).append(URL64[v >>> 6 & 63]);
+            }
         }
     }
 

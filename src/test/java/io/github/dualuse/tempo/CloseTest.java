@@ -163,4 +163,48 @@ class CloseTest {
         assertSame(t, u); // the lane's own handle at depth 0: a handle kept past its trace is stale
         u.close();
     }
+
+    /**
+     * Cost promise 6: once the thread is warm, a render allocates only its result String, also of a large
+     * trace whose header goes down the ladder; forEachSpan allocates nothing; a total only its Total.
+     */
+    @Test
+    void aRenderAllocatesOnlyItsResult() {
+        for (int rows : new int[] {300, 10_000}) {
+            Trace t = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE));
+            for (int i = 0; i < rows / 10; i++) {
+                try (Span p = t.span(DECODE)) {
+                    for (int j = 0; j < 9; j++) p.span(j % 2 == 0 ? LOAD : RERANK).set(LOAD, i * j).close();
+                }
+                clock.add(7);
+            }
+            t.phase(LOAD);
+            Trace in = Tempo.trace(RERANK);
+            Tempo.span(LOAD).close();
+            in.close();
+            for (int i = 0; i < 3; i++) { // warms the scratch and the code
+                t.toHeader();
+                t.toLink();
+                t.toRuntime(3);
+                t.toServerTiming();
+                t.forEachSpan(v -> { });
+                t.total(LOAD);
+                in.total(LOAD);
+            }
+            String what = rows + " rows";
+            StringBuilder same = new StringBuilder();
+            for (java.util.function.Supplier<String> render : List.<java.util.function.Supplier<String>>of(
+                    t::toHeader, t::toLink, () -> t.toRuntime(3), t::toServerTiming, () -> t.toHeader(500))) {
+                String value = render.get();
+                same.setLength(0);
+                same.append(value);
+                long string = TempoTest.steadyAllocatedBy(same::toString);
+                assertEquals(string, TempoTest.steadyAllocatedBy(render::get), what + ": " + value.substring(0, Math.min(40, value.length())));
+            }
+            assertEquals(0, TempoTest.steadyAllocatedBy(() -> t.forEachSpan(v -> { })), what + ": forEachSpan");
+            assertTrue(TempoTest.steadyAllocatedBy(() -> t.total(LOAD)) <= 64, what + ": total");
+            assertTrue(TempoTest.steadyAllocatedBy(() -> in.total(LOAD)) <= 64, what + ": a nested Trace Block's total");
+            t.close();
+        }
+    }
 }
