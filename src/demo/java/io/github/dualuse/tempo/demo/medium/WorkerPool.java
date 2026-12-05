@@ -62,18 +62,21 @@ public final class WorkerPool {
 
         // cpu(true): every task begun on a pool thread (a lane root) samples its thread's CPU time, so the
         // response shows CPU next to wall time per task.
-        Tempo.Trace t = Tempo.trace(REQUEST, Tempo.Options.DEFAULTS.strict(true).cpu(true));
-        Outcome o;
+        // Its onClose checks and responds as the trace closes, while it still reads.
+        Outcome[] out = new Outcome[1];
+        String request = Thread.currentThread().getName();
+        Tempo.Trace t = Tempo.trace(REQUEST, Tempo.Options.DEFAULTS.strict(true).cpu(true).onClose(x -> {
+            check(x, out[0], request);
+            Demo.respond(x);
+        }));
         try (t) {
-            o = match(matcher, writer, notifier);
+            Outcome o = out[0] = match(matcher, writer, notifier);
             t.set(HIT, o.hit).set(CANCELLED, o.cancelled).set(REFUSED, o.refused);
+            // A service would render right away, and the matches still running would show open (o). The demo
+            // waits for the pools first, before the trace closes, so that they have ended and show how they
+            // ended: a task still running when its trace closes records nothing.
+            Demo.shutdown(work, store, notify);
         }
-        // A service would render right away, and the matches still running would show open (o). The demo
-        // waits for the pools first, so that they have ended and show how they ended. A closed trace that
-        // is not released still records the tasks of the request.
-        Demo.shutdown(work, store, notify);
-        check(t, o, Thread.currentThread().getName());
-        Demo.respond(t);
     }
 
     /** What the handler reports. */

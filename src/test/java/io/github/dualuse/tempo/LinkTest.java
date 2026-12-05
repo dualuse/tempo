@@ -51,8 +51,8 @@ class LinkTest {
         assertEquals(expected, Tempo.Link.Built.BASE, property + " " + repository + " " + remote);
         if (System.getProperty("tempo.linkBase") == null) {
             Trace t = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock));
-            t.close();
             assertTrue(t.toLink().startsWith(expected + "#t=z."), t.toLink());
+            t.close();
         }
     }
 
@@ -81,8 +81,7 @@ class LinkTest {
 
     @Test
     void theSystemPropertyWinsOverTheBakedBase() {
-        Trace t = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock));
-        t.close();
+        Trace t = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock)); // rendered while open, on its thread
         String saved = System.getProperty("tempo.linkBase");
         try {
             System.setProperty("tempo.linkBase", "https://viewer.example/tempo/");
@@ -93,38 +92,39 @@ class LinkTest {
             if (saved == null) System.clearProperty("tempo.linkBase");
             else System.setProperty("tempo.linkBase", saved);
         }
+        t.close();
     }
 
     @Test
     void aBaseIsAnAbsoluteUrlWithoutFragmentCommaOrWhitespace() throws Exception {
         Trace t = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock));
+        Kept tKept = Kept.of(t);
         t.close();
         for (String ok : new String[]{"https://dualuse.github.io/tempo/", "file:///tmp/index.html", "http://127.0.0.1/viewer/?x=1"}) {
-            assertEquals(t.toHeader(), unpack(t.toLink(ok), ok));
+            assertEquals(tKept.toHeader(), unpack(tKept.toLink(ok), ok));
         }
         for (String bad : new String[]{"", "tempo/", "//host/", "1http://x/", "https://x/#", "https://x/a,b", "https://x /",
                 "https://x/\t", "https://über/"}) {
-            assertThrows(IllegalArgumentException.class, () -> t.toLink(bad), bad);
+            assertThrows(IllegalArgumentException.class, () -> tKept.toLink(bad), bad);
         }
-        t.release();
     }
 
-    /** The fragment inflates to the header value; after release both are empty. */
+    /** The fragment inflates to the header value; from the closed trace's handle both are empty. */
     @Test
     void theLinkCarriesTheHeaderValue() throws Exception {
         Trace t = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock).wallClock(() -> 1794567890123L));
+        Kept tKept = Kept.of(t);
         Span s = t.span(TempoTest.DECODE);
         clock.add(3_000_000);
         s.close();
         clock.add(1_000_000);
         t.close();
-        String header = t.toHeader(), link = t.toLink("https://viewer.example/tempo/");
+        String header = tKept.toHeader(), link = tKept.toLink("https://viewer.example/tempo/");
         assertEquals(header, unpack(link, "https://viewer.example/tempo/"));
         assertEquals(link, Tempo.Link.of("https://viewer.example/tempo/", header));
-        assertEquals(t.snapshot().toLink("https://viewer.example/tempo/"), link);
-        assertEquals(t.snapshot().toLink(), t.toLink());
-        t.release();
-        assertEquals("", t.toLink());
+        assertEquals(tKept.snapshot().toLink("https://viewer.example/tempo/"), link);
+        assertEquals(tKept.snapshot().toLink(), tKept.toLink());
+        assertEquals("", t.toLink()); // its handle, closed: empty
     }
 
     /** The worked example (FORMAT.md section 10) round-trips; its golden link decodes to the same value. */
@@ -170,12 +170,12 @@ class LinkTest {
     @Test
     void anExplicitBaseWins() throws Exception {
         Trace t = Tempo.trace(TempoTest.SEARCH, new Options().clock(clock));
+        Kept tKept = Kept.of(t);
         clock.add(1_000_000);
         t.close();
-        assertEquals(t.toLink(), t.toLink(null));
-        assertEquals(t.toHeader(), unpack(t.toLink("file:///v/index.html"), "file:///v/index.html"));
-        assertThrows(IllegalArgumentException.class, () -> t.toLink("https://x/#"));
-        t.release();
+        assertEquals(tKept.toLink(), tKept.toLink(null));
+        assertEquals(tKept.toHeader(), unpack(tKept.toLink("file:///v/index.html"), "file:///v/index.html"));
+        assertThrows(IllegalArgumentException.class, () -> tKept.toLink("https://x/#"));
         assertEquals("", t.toLink(null));
     }
 

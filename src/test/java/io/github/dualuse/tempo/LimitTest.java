@@ -62,6 +62,7 @@ class LimitTest {
     @Test
     void spansPastTheLimitAreCutOffAndStillCounted() {
         Trace t = Tempo.trace(SEARCH, opts(3));
+        Kept tKept = Kept.of(t);
         spans(t, LOAD, 4, 1, 6, 2, 9, 3, 5);
         t.span(DECODE).close(); // late: the limit is spent first come, first served
         t.close();
@@ -69,21 +70,22 @@ class LimitTest {
                 "search 0+37",
                 "  load 0+4",
                 "  load 5+1",
-                "  load 7+6"), tree(t));
-        assertEquals(5, t.cutOff());
+                "  load 7+6"), tree(tKept));
+        assertEquals(5, tKept.cutOff());
         assertEquals(0, t.ctx().unspent());
-        assertEquals("count=7 sum=30 mean=4 min=1 max=9 waitSum=0 waitMax=0", t.total(LOAD).toString());
-        assertEquals("count=1 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", t.total(DECODE).toString());
-        assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
-        assertTrue(t.toHeader().contains(";x=0.5;"), t.toHeader());
-        assertEquals(5, t.snapshot().cutOff());
-        assertEquals(0, t.misuses() + t.dropped());
+        assertEquals("count=7 sum=30 mean=4 min=1 max=9 waitSum=0 waitMax=0", tKept.total(LOAD).toString());
+        assertEquals("count=1 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", tKept.total(DECODE).toString());
+        assertEquals(tKept.total(LOAD).toString(), tKept.snapshot().total(LOAD).toString());
+        assertTrue(tKept.toHeader().contains(";x=0.5;"), tKept.toHeader());
+        assertEquals(5, tKept.snapshot().cutOff());
+        assertEquals(0, tKept.misuses() + tKept.dropped());
     }
 
     /** Every span counts against the limit; past it, a span is cut off with everything under it. */
     @Test
     void aSpanPastTheLimitIsCutOffWithEverythingUnderIt() {
         Trace t = Tempo.trace(SEARCH, opts(2));
+        Kept tKept = Kept.of(t);
         Span s = t;
         Span m = s.span(MATCH);      // the limit's first row
         spans(m, LOAD, 3);           // and its last
@@ -98,12 +100,12 @@ class LimitTest {
         assertEquals(lines(
                 "search 0+30",
                 "  match 0+23",
-                "    load 0+3"), tree(t));
-        assertEquals(6, t.cutOff());
+                "    load 0+3"), tree(tKept));
+        assertEquals(6, tKept.cutOff());
         assertEquals(0, t.ctx().unspent());
-        assertEquals("count=6 sum=24 mean=4 min=1 max=7 waitSum=0 waitMax=0", t.total(LOAD).toString());
-        assertEquals("count=1 sum=2 mean=2 min=2 max=2 waitSum=0 waitMax=0", t.total(DECODE).toString());
-        assertEquals(0, t.misuses() + t.dropped());
+        assertEquals("count=6 sum=24 mean=4 min=1 max=7 waitSum=0 waitMax=0", tKept.total(LOAD).toString());
+        assertEquals("count=1 sum=2 mean=2 min=2 max=2 waitSum=0 waitMax=0", tKept.total(DECODE).toString());
+        assertEquals(0, tKept.misuses() + tKept.dropped());
     }
 
     /**
@@ -113,36 +115,38 @@ class LimitTest {
     @Test
     void aNestedTraceBlockUnderACutOffSpanIsCutOffAndKeepsItsTotals() {
         Trace t = Tempo.trace(SEARCH, opts(0));
+        Kept tKept = Kept.of(t);
         Span s = t;
         for (int i = 0; i < 2; i++) {
             Span m = s.span(MATCH);
             spans(m, LOAD, 2 + i);
             Trace d = Tempo.trace(DECODE, new Options().limit(10));
+            Kept dKept = Kept.of(d);
             assertEquals(Tempo.Lane.FRAME, d.row);
             Span r = d.span(RERANK);
             assertEquals(Tempo.Lane.FRAME, r.row);
             clock.add(3);
             r.close();
             d.close();
-            assertEquals(3, d.elapsedNanos());
-            assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", d.total(DECODE).toString());
-            assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", d.total(RERANK).toString());
-            assertEquals(d.total(RERANK).toString(), d.snapshot().total(RERANK).toString());
-            assertEquals(0, d.total(MATCH).count());
-            assertEquals("v1;x=0.1;T=%3F;N=%3F;S=00.0.0;e=1", d.toHeader()); // nothing to draw: the fallback, rerank dropped
-            assertEquals(1, d.cutOff());
-            assertEquals(3, d.snapshot().elapsedNanos());
-            assertEquals(d.toRuntime(9), d.snapshot().toRuntime(9));
+            assertEquals(3, dKept.elapsedNanos());
+            assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", dKept.total(DECODE).toString());
+            assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", dKept.total(RERANK).toString());
+            assertEquals(dKept.total(RERANK).toString(), dKept.snapshot().total(RERANK).toString());
+            assertEquals(0, dKept.total(MATCH).count());
+            assertEquals("v1;x=0.1;T=%3F;N=%3F;S=00.0.0;e=1", dKept.toHeader()); // nothing to draw: the fallback, rerank dropped
+            assertEquals(1, dKept.cutOff());
+            assertEquals(3, dKept.snapshot().elapsedNanos());
+            assertEquals(dKept.toRuntime(9), dKept.snapshot().toRuntime(9));
             m.close();
         }
         t.close();
-        assertEquals(lines("search 0+13"), tree(t));
-        assertEquals(8, t.cutOff());
-        assertEquals("count=2 sum=13 mean=6 min=6 max=7 waitSum=0 waitMax=0", t.total(MATCH).toString());
-        assertEquals("count=2 sum=5 mean=2 min=2 max=3 waitSum=0 waitMax=0", t.total(LOAD).toString());
-        assertEquals("count=2 sum=6 mean=3 min=3 max=3 waitSum=0 waitMax=0", t.total(DECODE).toString());
-        assertEquals("count=2 sum=6 mean=3 min=3 max=3 waitSum=0 waitMax=0", t.total(RERANK).toString());
-        assertEquals(0, t.misuses() + t.dropped());
+        assertEquals(lines("search 0+13"), tree(tKept));
+        assertEquals(8, tKept.cutOff());
+        assertEquals("count=2 sum=13 mean=6 min=6 max=7 waitSum=0 waitMax=0", tKept.total(MATCH).toString());
+        assertEquals("count=2 sum=5 mean=2 min=2 max=3 waitSum=0 waitMax=0", tKept.total(LOAD).toString());
+        assertEquals("count=2 sum=6 mean=3 min=3 max=3 waitSum=0 waitMax=0", tKept.total(DECODE).toString());
+        assertEquals("count=2 sum=6 mean=3 min=3 max=3 waitSum=0 waitMax=0", tKept.total(RERANK).toString());
+        assertEquals(0, tKept.misuses() + tKept.dropped());
     }
 
     /**
@@ -152,6 +156,7 @@ class LimitTest {
     @Test
     void phasesPastTheLimitAndOfACutOffSpanCountInTheTotals() {
         Trace t = Tempo.trace(SEARCH, opts(1));
+        Kept tKept = Kept.of(t);
         Span s = t;
         spans(s, LOAD, 0, 1);       // the first is recorded, the second cut off
         s.done(DECODE);             // names the time so far, cut off
@@ -171,13 +176,13 @@ class LimitTest {
         t.close();
         assertEquals(lines(
                 "search 0+21",
-                "  load 0+0"), tree(t));
-        assertEquals(12, t.cutOff()); // six loads, the decode span and five phases
-        assertEquals("count=7 sum=11 mean=1 min=0 max=4 waitSum=0 waitMax=0", t.total(LOAD).toString());
-        assertEquals("count=2 sum=7 mean=3 min=2 max=5 waitSum=0 waitMax=0", t.total(MATCH).toString());
-        assertEquals("count=2 sum=7 mean=3 min=1 max=6 waitSum=0 waitMax=0", t.total(RERANK).toString());
-        assertEquals("count=2 sum=6 mean=3 min=3 max=3 waitSum=0 waitMax=0", t.total(DECODE).toString());
-        assertEquals(0, t.misuses() + t.dropped());
+                "  load 0+0"), tree(tKept));
+        assertEquals(12, tKept.cutOff()); // six loads, the decode span and five phases
+        assertEquals("count=7 sum=11 mean=1 min=0 max=4 waitSum=0 waitMax=0", tKept.total(LOAD).toString());
+        assertEquals("count=2 sum=7 mean=3 min=2 max=5 waitSum=0 waitMax=0", tKept.total(MATCH).toString());
+        assertEquals("count=2 sum=7 mean=3 min=1 max=6 waitSum=0 waitMax=0", tKept.total(RERANK).toString());
+        assertEquals("count=2 sum=6 mean=3 min=3 max=3 waitSum=0 waitMax=0", tKept.total(DECODE).toString());
+        assertEquals(0, tKept.misuses() + tKept.dropped());
     }
 
     /** A lane takes the limit in batches and gives back what it holds as it goes idle: none is stranded. */
@@ -185,6 +190,7 @@ class LimitTest {
     void idleLanesGiveBackTheRowsTheyHold() throws Exception {
         int limit = 4096, lanes = 10; // batches of 4
         Trace t = Tempo.trace(SEARCH, opts(limit));
+        Kept tKept = Kept.of(t);
         Span s = t;
         Task[] hs = new Task[lanes];
         for (int i = 0; i < lanes; i++) hs[i] = Tempo.task(MATCH);
@@ -203,12 +209,12 @@ class LimitTest {
         for (int i = 0; i < 5_000; i++) s.span(LOAD).close();
         t.close();
         int[] rows = {0};
-        t.forEachSpan(v -> {
+        tKept.forEachSpan(v -> {
             if (v.name() == LOAD) rows[0]++;
         });
         assertEquals(limit - 2 * lanes, rows[0]);
-        assertEquals(5_000 + lanes - rows[0], t.cutOff());
-        assertEquals(5_000 + lanes, t.total(LOAD).count());
+        assertEquals(5_000 + lanes - rows[0], tKept.cutOff());
+        assertEquals(5_000 + lanes, tKept.total(LOAD).count());
         assertEquals(0, t.ctx().unspent());
     }
 
@@ -219,6 +225,7 @@ class LimitTest {
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
             Trace t = Tempo.trace(SEARCH, new Options().limit(limit));
+            Kept tKept = Kept.of(t);
             CountDownLatch go = new CountDownLatch(1);
             List<Future<?>> fs = new ArrayList<>();
             for (int i = 0; i < tasks; i++) {
@@ -235,17 +242,16 @@ class LimitTest {
             for (Future<?> f : fs) f.get();
             t.close();
             int[] rows = {0};
-            t.forEachSpan(v -> {
+            tKept.forEachSpan(v -> {
                 if (v.name() == LOAD) rows[0]++;
             });
-            assertEquals(tasks * perTask, rows[0] + t.cutOff());
-            assertTrue(t.cutOff() > 0);
+            assertEquals(tasks * perTask, rows[0] + tKept.cutOff());
+            assertTrue(tKept.cutOff() > 0);
             assertEquals(limit, 2 * tasks + rows[0] + t.ctx().unspent()); // every lane is idle: nothing is held
             // the handoffs took theirs first; the workers and the request thread each hold less than a batch
             assertTrue(rows[0] >= limit - 2 * tasks - (threads + 1) * (batch - 1), "recorded " + rows[0]);
-            assertEquals(tasks * perTask, t.total(LOAD).count());
-            assertEquals(0, t.misuses() + t.dropped());
-            t.release();
+            assertEquals(tasks * perTask, tKept.total(LOAD).count());
+            assertEquals(0, tKept.misuses() + tKept.dropped());
         } finally {
             pool.shutdown();
         }
@@ -260,6 +266,7 @@ class LimitTest {
             reads[0]++;
             return cpu.t;
         }).cpu(true));
+        Kept tKept = Kept.of(t);
         Span s = t;
         int before = reads[0];
         for (long d : new long[] {3, 4}) {
@@ -272,8 +279,8 @@ class LimitTest {
         s.span(LOAD).close();
         t.add(LOAD, 10);         // lane-less, beside the cut-off spans
         t.close();
-        assertEquals("count=4 sum=17 mean=4 min=0 max=10 waitSum=0 waitMax=0", t.total(LOAD).toString());
-        assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
+        assertEquals("count=4 sum=17 mean=4 min=0 max=10 waitSum=0 waitMax=0", tKept.total(LOAD).toString());
+        assertEquals(tKept.total(LOAD).toString(), tKept.snapshot().total(LOAD).toString());
     }
 
     /** Spans cut off in many nested Trace Blocks are events on their lane: nothing is left out of the totals. */
@@ -281,30 +288,33 @@ class LimitTest {
     void spansCutOffInManyNestedTraceBlocksAreAllCounted() {
         Trace t = Tempo.trace(SEARCH, opts(0)); // the nested Trace Blocks are cut off too
         int opened = 5_000;
+        Kept tKept = Kept.of(t);
         for (int i = 0; i < opened; i++) {
             Trace m = Tempo.trace(MATCH);
+            Kept mKept = Kept.of(m);
             Span x = m.span(LOAD);
             clock.add(1);
             x.close();
             m.close();
-            if (i == 0) assertEquals("count=1 sum=1 mean=1 min=1 max=1 waitSum=0 waitMax=0", m.total(LOAD).toString());
+            if (i == 0) assertEquals("count=1 sum=1 mean=1 min=1 max=1 waitSum=0 waitMax=0", mKept.total(LOAD).toString());
         }
         t.close();
         int[] rows = {0};
-        t.forEachSpan(v -> {
+        tKept.forEachSpan(v -> {
             if (v.name() == LOAD) rows[0]++;
         });
         assertEquals(0, rows[0]);
-        assertEquals(2 * opened, t.cutOff());
-        assertEquals(0, t.dropped());
-        assertEquals("count=5000 sum=5000 mean=1 min=1 max=1 waitSum=0 waitMax=0", t.total(LOAD).toString());
-        assertEquals(0, t.misuses());
+        assertEquals(2 * opened, tKept.cutOff());
+        assertEquals(0, tKept.dropped());
+        assertEquals("count=5000 sum=5000 mean=1 min=1 max=1 waitSum=0 waitMax=0", tKept.total(LOAD).toString());
+        assertEquals(0, tKept.misuses());
     }
 
     @Test
     void traceAggregateSumsInPlaceWhatTheSnapshotSums() {
         Trace t = Tempo.trace(SEARCH, opts(7)); // two spans, two tasks (two rows each) and one span
         Span s = t;
+        Kept tKept = Kept.of(t);
         Span a = s.span(MATCH);
         clock.add(3);
         a.close();
@@ -329,23 +339,21 @@ class LimitTest {
         assertEquals(expected, t.snapshot().total("match").toString());
         open.close();
         t.close();
-        assertEquals("count=7 sum=47 mean=6 min=1 max=20 waitSum=10 waitMax=6", t.total(MATCH).toString());
-        assertEquals(0, t.misuses() + t.dropped());
-        t.release();
-        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", t.total(MATCH).toString());
+        assertEquals("count=7 sum=47 mean=6 min=1 max=20 waitSum=10 waitMax=6", tKept.total(MATCH).toString());
+        assertEquals(0, tKept.misuses() + tKept.dropped());
     }
 
     /** Trace.total reads the lanes in place: one result object per call, however large the trace. */
     @Test
     void traceAggregateCopiesNothing() {
         Trace t = Tempo.trace(SEARCH, opts(100));
+        Kept tKept = Kept.of(t);
         Span s = t;
         for (int i = 0; i < 5_000; i++) {
             s.span(MATCH).set(DECODE, i).close();
             spans(s, LOAD, 1);
         }
         t.add(LOAD, 1);
-        t.close();
         int calls = 1_000;
         Runnable reads = () -> {
             for (int i = 0; i < calls; i++) t.total(LOAD);
@@ -354,12 +362,14 @@ class LimitTest {
         long bytes = allocatedBy(reads);
         assertTrue(bytes <= 72L * calls, bytes + " B for " + calls + " calls");
         assertEquals("count=5001 sum=5001 mean=1 min=1 max=1 waitSum=0 waitMax=0", t.total(LOAD).toString());
-        t.release();
+        t.close();
+        assertEquals("count=5001 sum=5001 mean=1 min=1 max=1 waitSum=0 waitMax=0", tKept.total(LOAD).toString());
     }
 
     @Test
     void cutOffSpansAllocateNothingOnceWarm() {
         Trace t = Tempo.trace(SEARCH, opts(0));
+        Kept tKept = Kept.of(t);
         Span s = t;
         Runnable cuts = () -> {
             for (int i = 0; i < 10_000; i++) {
@@ -371,8 +381,8 @@ class LimitTest {
         for (int i = 0; i < 3; i++) cuts.run();
         assertEquals(0, allocatedBy(cuts));
         t.close();
-        assertEquals(80_000, t.cutOff());
-        assertEquals(40_000, t.total(LOAD).count());
+        assertEquals(80_000, tKept.cutOff());
+        assertEquals(40_000, tKept.total(LOAD).count());
     }
 
     // ---- tasks past the limit -----------------------------------------------------------------------
@@ -385,6 +395,7 @@ class LimitTest {
     @Test
     void tasksPastTheLimitAreCutOffWithTheirWaitsInTheTotals() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(2));
+        Kept tKept = Kept.of(t);
         Span s = t;
         RunnableTask first = Tempo.runnable(MATCH, () -> clock.add(1)); // the limit: its record and its run
         Task[] load = new Task[3];
@@ -423,14 +434,14 @@ class LimitTest {
         t.close();
         assertEquals(lines(
                 "search 0+85",
-                "  match 0+1 handoff~84 @w1"), tree(t));
-        assertEquals("count=3 sum=30 mean=10 min=5 max=15 waitSum=110 waitMax=40", t.total(LOAD).toString());
-        assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
-        assertEquals("count=3 sum=5 mean=1 min=0 max=4 waitSum=91 waitMax=84", t.total(MATCH).toString());
-        assertEquals(t.total(MATCH).toString(), t.snapshot().total(MATCH).toString());
-        assertEquals(6, t.cutOff()); // the three loads, rerank and the two handoffs under it
-        assertTrue(t.toHeader().contains(";x=0.6;"), t.toHeader());
-        assertEquals(0, t.misuses() + t.dropped());
+                "  match 0+1 handoff~84 @w1"), tree(tKept));
+        assertEquals("count=3 sum=30 mean=10 min=5 max=15 waitSum=110 waitMax=40", tKept.total(LOAD).toString());
+        assertEquals(tKept.total(LOAD).toString(), tKept.snapshot().total(LOAD).toString());
+        assertEquals("count=3 sum=5 mean=1 min=0 max=4 waitSum=91 waitMax=84", tKept.total(MATCH).toString());
+        assertEquals(tKept.total(MATCH).toString(), tKept.snapshot().total(MATCH).toString());
+        assertEquals(6, tKept.cutOff()); // the three loads, rerank and the two handoffs under it
+        assertTrue(tKept.toHeader().contains(";x=0.6;"), tKept.toHeader());
+        assertEquals(0, tKept.misuses() + tKept.dropped());
     }
 
     /**
@@ -442,6 +453,7 @@ class LimitTest {
     void aTaskSubmittedUnderACutOffRecordStaysCutOffWhereverItRuns() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(4096)); // lanes take batches of 4
         Task w = Tempo.task(MATCH);
+        Kept tKept = Kept.of(t);
         CountDownLatch holding = new CountDownLatch(1), go = new CountDownLatch(1);
         Throwable[] failed = {null};
         Thread worker = new Thread(() -> {
@@ -472,13 +484,13 @@ class LimitTest {
         }
         m.close();
         t.close();
-        String tree = tree(t);
+        String tree = tree(tKept);
         assertFalse(tree.contains("decode") || tree.contains("rerank"), tree);
         assertEquals(3, t.ctx().unspent());
         assertEquals(2, rb.cutOff());        // the handoff and the decode in its task
         assertEquals(1, t.ctx().total(DECODE.id, rb).count());
-        assertEquals(2, t.total(DECODE).count());
-        assertEquals(0, t.misuses() + t.dropped());
+        assertEquals(2, tKept.total(DECODE).count());
+        assertEquals(0, tKept.misuses() + tKept.dropped());
     }
 
     /**
@@ -489,6 +501,7 @@ class LimitTest {
     @Test
     void allThatOpensInACutOffTaskIsCutOff() {
         Trace t = Tempo.trace(SEARCH, opts(1));
+        Kept tKept = Kept.of(t);
         Span m = t.span(MATCH);              // the limit's one row
         Task h = Tempo.task(LOAD);           // past it
         try (Span r = h.tryBegin()) {        // inline under match
@@ -503,12 +516,12 @@ class LimitTest {
         t.close();
         assertEquals(lines(
                 "search 0+0",
-                "  match 0+0"), tree(t));
-        assertEquals(5, t.cutOff()); // load, decode, the nested Trace Block, the decode in it, the task
-        assertEquals(1, t.total(LOAD).count());
-        assertEquals(2, t.total(DECODE).count());
-        assertEquals(2, t.total(RERANK).count()); // the nested Trace Block and the task
-        assertEquals(0, t.misuses() + t.dropped());
+                "  match 0+0"), tree(tKept));
+        assertEquals(5, tKept.cutOff()); // load, decode, the nested Trace Block, the decode in it, the task
+        assertEquals(1, tKept.total(LOAD).count());
+        assertEquals(2, tKept.total(DECODE).count());
+        assertEquals(2, tKept.total(RERANK).count()); // the nested Trace Block and the task
+        assertEquals(0, tKept.misuses() + tKept.dropped());
     }
 
     /**
@@ -519,6 +532,7 @@ class LimitTest {
     void cutOffTasksThatNeverRanCountOnlyTheirWaits() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(1).cpu(false)); // rerank's
         Span rerank = t.span(RERANK);
+        Kept tKept = Kept.of(t);
         clock.add(10_000);
         Task a = Tempo.task(LOAD);
         clock.add(10_000);
@@ -543,14 +557,14 @@ class LimitTest {
         t.close();
         assertEquals(lines(
                 "search 0+100000",
-                "  rerank 0+90000"), tree(t));
-        assertTrue(t.toHeader().contains(";x=0.6;"), t.toHeader());
-        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=50000 waitMax=30000", t.total(LOAD).toString());
-        assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
-        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", t.total(MATCH).toString());
-        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=5000 waitMax=5000", t.snapshot().total(DECODE).toString());
-        assertEquals(6, t.cutOff());
-        assertEquals(0, t.misuses() + t.dropped());
+                "  rerank 0+90000"), tree(tKept));
+        assertTrue(tKept.toHeader().contains(";x=0.6;"), tKept.toHeader());
+        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=50000 waitMax=30000", tKept.total(LOAD).toString());
+        assertEquals(tKept.total(LOAD).toString(), tKept.snapshot().total(LOAD).toString());
+        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", tKept.total(MATCH).toString());
+        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=5000 waitMax=5000", tKept.snapshot().total(DECODE).toString());
+        assertEquals(6, tKept.cutOff());
+        assertEquals(0, tKept.misuses() + tKept.dropped());
     }
 
     /**
@@ -560,6 +574,7 @@ class LimitTest {
     @Test
     void aCutOffTaskOnAnotherThreadCutsOffItsSpansAndTasks() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(0).cpu(false));
+        Kept tKept = Kept.of(t);
         Task h = Tempo.task(MATCH);
         Task[] g = new Task[1];
         assertNull(onThread("w1", () -> {
@@ -583,14 +598,14 @@ class LimitTest {
         }));
         clock.add(6_000);
         t.close();
-        assertEquals(lines("search 0+30000"), tree(t));
-        assertTrue(t.toHeader().contains(";x=0.4;"), t.toHeader());
-        assertEquals("count=1 sum=8000 mean=8000 min=8000 max=8000 waitSum=10000 waitMax=10000", t.total(MATCH).toString());
-        assertEquals(1, t.total(DECODE).count());
-        assertEquals("count=2 sum=7000 mean=3500 min=3000 max=4000 waitSum=2000 waitMax=2000", t.total(LOAD).toString());
-        assertEquals(t.total(LOAD).toString(), t.snapshot().total(LOAD).toString());
-        assertEquals(4, t.cutOff());
-        assertEquals(0, t.misuses() + t.dropped());
+        assertEquals(lines("search 0+30000"), tree(tKept));
+        assertTrue(tKept.toHeader().contains(";x=0.4;"), tKept.toHeader());
+        assertEquals("count=1 sum=8000 mean=8000 min=8000 max=8000 waitSum=10000 waitMax=10000", tKept.total(MATCH).toString());
+        assertEquals(1, tKept.total(DECODE).count());
+        assertEquals("count=2 sum=7000 mean=3500 min=3000 max=4000 waitSum=2000 waitMax=2000", tKept.total(LOAD).toString());
+        assertEquals(tKept.total(LOAD).toString(), tKept.snapshot().total(LOAD).toString());
+        assertEquals(4, tKept.cutOff());
+        assertEquals(0, tKept.misuses() + tKept.dropped());
     }
 
     /** Tasks cut off in different phases of a span count in its totals alike, wherever they ran. */
@@ -598,6 +613,7 @@ class LimitTest {
     void tasksCutOffAcrossPhasesCountInTheTotals() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(1)); // too few rows for a task (two), enough for the phase
         Span s = t;
+        Kept tKept = Kept.of(t);
         Task h1 = Tempo.task(LOAD);
         clock.add(5);
         Span x = h1.tryBegin(); // caller-runs
@@ -620,10 +636,10 @@ class LimitTest {
         t.close();
         assertEquals(lines(
                 "search 0+22",
-                "  decode 0+20 phase"), tree(t));
-        assertEquals("count=3 sum=13 mean=4 min=0 max=8 waitSum=8 waitMax=5", t.total(LOAD).toString());
-        assertEquals(3, t.cutOff());
-        assertEquals(0, t.misuses() + t.dropped());
+                "  decode 0+20 phase"), tree(tKept));
+        assertEquals("count=3 sum=13 mean=4 min=0 max=8 waitSum=8 waitMax=5", tKept.total(LOAD).toString());
+        assertEquals(3, tKept.cutOff());
+        assertEquals(0, tKept.misuses() + tKept.dropped());
     }
 
     /** Pool threads run tasks past the limit while a render loops: each task is counted once, nothing is lost. */
@@ -633,41 +649,42 @@ class LimitTest {
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
             Trace t = Tempo.trace(SEARCH, new Options().limit(limit).cpu(false));
+            Kept tKept = Kept.of(t);
             java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
             java.util.concurrent.atomic.AtomicReference<Throwable> thrown = new java.util.concurrent.atomic.AtomicReference<>();
-            Thread renderer = new Thread(() -> {
-                try {
-                    while (!stop.get()) {
-                        TempoTest.assertWellFormed(t);
-                        WireDecoder.decode(t.toHeader());
-                    }
-                } catch (Throwable e) {
-                    thrown.set(e);
-                }
-            }, "renderer");
-            renderer.start();
             List<Runnable> submitted = new ArrayList<>(); // all submitted first: the limit goes to the first handoffs
             for (int i = 0; i < tasks; i++) submitted.add(Tempo.runnable(MATCH, () -> Tempo.current().span(LOAD).close()));
-            List<Future<?>> fs = new ArrayList<>();
-            for (Runnable task : submitted) fs.add(pool.submit(task));
-            for (Future<?> f : fs) f.get();
-            stop.set(true);
-            renderer.join();
+            Thread runner = new Thread(() -> {
+                try {
+                    List<Future<?>> fs = new ArrayList<>();
+                    for (Runnable task : submitted) fs.add(pool.submit(task));
+                    for (Future<?> f : fs) f.get();
+                } catch (Throwable e) {
+                    thrown.set(e);
+                } finally {
+                    stop.set(true);
+                }
+            }, "runner");
+            runner.start();
+            while (!stop.get()) { // the trace's thread renders while the tasks commit on the pool
+                TempoTest.assertWellFormed(t);
+                WireDecoder.decode(t.toHeader());
+            }
+            runner.join();
             t.close();
             if (thrown.get() != null) throw new AssertionError(thrown.get());
             long[] handoffs = {0};
-            t.forEachSpan(v -> {
+            tKept.forEachSpan(v -> {
                 if (v.handoff()) handoffs[0]++;
             });
             assertEquals(recorded, handoffs[0]);
-            assertEquals(2 * tasks - recorded, t.cutOff()); // the handoffs past the limit, and the spans in all of them
-            assertEquals(tasks, t.total(MATCH).count());
-            assertEquals(tasks, t.total(LOAD).count());
-            Map<String, Object> doc = WireDecoder.decode(t.toHeader());
+            assertEquals(2 * tasks - recorded, tKept.cutOff()); // the handoffs past the limit, and the spans in all of them
+            assertEquals(tasks, tKept.total(MATCH).count());
+            assertEquals(tasks, tKept.total(LOAD).count());
+            Map<String, Object> doc = WireDecoder.decode(tKept.toHeader());
             assertEquals(0L, doc.get("folded"));
             assertEquals((long) (2 * tasks - recorded), doc.get("dropped"));
-            assertEquals(0, t.misuses());
-            t.release();
+            assertEquals(0, tKept.misuses());
         } finally {
             pool.shutdown();
         }
@@ -677,6 +694,7 @@ class LimitTest {
     @Test
     void cutOffTasksPastTheLaneCapAreCountedOnce() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(0).lanes(2).cpu(false));
+        Kept tKept = Kept.of(t);
         Task a = Tempo.task(MATCH), b = Tempo.task(MATCH), c = Tempo.task(MATCH);
         clock.add(4_000);
         assertNull(onThread("w1", () -> a.tryBegin().close()));
@@ -684,12 +702,12 @@ class LimitTest {
         assertNull(onThread("w2", () -> assertSame(NOOP, b.tryBegin())));
         c.tryBegin().close(); // caller-runs
         t.close();
-        assertEquals(lines("search 0+7000"), tree(t));
-        assertEquals(0, t.dropped());
-        assertEquals(3, t.cutOff());
-        assertEquals("count=2 sum=0 mean=0 min=0 max=0 waitSum=18000 waitMax=7000", t.total(MATCH).toString());
-        assertTrue(t.toHeader().contains(";x=0.3;"), t.toHeader());
-        assertEquals(0, t.misuses());
+        assertEquals(lines("search 0+7000"), tree(tKept));
+        assertEquals(0, tKept.dropped());
+        assertEquals(3, tKept.cutOff());
+        assertEquals("count=2 sum=0 mean=0 min=0 max=0 waitSum=18000 waitMax=7000", tKept.total(MATCH).toString());
+        assertTrue(tKept.toHeader().contains(";x=0.3;"), tKept.toHeader());
+        assertEquals(0, tKept.misuses());
     }
 
     // ---- the lane limit ------------------------------------------------------------------------------
@@ -703,6 +721,7 @@ class LimitTest {
     void bodiesPastTheLaneLimitAreCutOffAndTimed() throws Exception {
         List<String> out = new ArrayList<>();
         Trace t = Tempo.trace(SEARCH, opts(7).lanes(1).cpu(false)).printOnClose(out::add, "req");
+        Kept tKept = Kept.of(t);
         RunnableTask r = Tempo.runnable(MATCH, () -> {
             Tempo.span(LOAD).close(); // the thread has no lane: nothing to open it in
             clock.add(5);
@@ -733,18 +752,17 @@ class LimitTest {
                 "  decode 25+0",
                 "  decode 25+0",
                 "  decode 25+0",
-                "  decode 25+0"), tree(t));
+                "  decode 25+0"), tree(tKept));
         assertEquals(0, t.ctx().unspent());
-        assertEquals(4, t.cutOff());
-        assertEquals(0, t.dropped() + t.misuses());
-        assertEquals("count=3 sum=23 mean=7 min=5 max=11 waitSum=23 waitMax=14", t.total(MATCH).toString());
-        assertEquals(Tempo.Total.EMPTY.toString(), t.total(LOAD).toString());
-        assertEquals(t.total(MATCH).toString(), t.snapshot().total(MATCH).toString());
+        assertEquals(4, tKept.cutOff());
+        assertEquals(0, tKept.dropped() + tKept.misuses());
+        assertEquals("count=3 sum=23 mean=7 min=5 max=11 waitSum=23 waitMax=14", tKept.total(MATCH).toString());
+        assertEquals(Tempo.Total.EMPTY.toString(), tKept.total(LOAD).toString());
+        assertEquals(tKept.total(MATCH).toString(), tKept.snapshot().total(MATCH).toString());
         assertNull(r.get(0, TimeUnit.SECONDS));
         assertEquals(1, c.get(0, TimeUnit.SECONDS));
-        assertTrue(t.toHeader().contains(";x=0.4;"), t.toHeader());
+        assertTrue(tKept.toHeader().contains(";x=0.4;"), tKept.toHeader());
         assertEquals(List.of("req: 2.5E-8s; 1 span cut off at the limit of 7; 3 tasks cut off at the limit of 1 lane"), out);
-        t.release();
     }
 
     /**
@@ -754,6 +772,7 @@ class LimitTest {
     @Test
     void aBodyPastTheLaneLimitRunsOutsideTheTraceItsThreadIsIn() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(1_000).lanes(1).cpu(false));
+        Kept tKept = Kept.of(t);
         RunnableTask r = Tempo.runnable(MATCH, () -> {
             assertSame(NOOP, Tempo.current());
             Tempo.span(LOAD).close();
@@ -762,21 +781,20 @@ class LimitTest {
         });
         assertNull(onThread("w1", () -> {
             Trace other = Tempo.trace(RERANK, opts(1_000).cpu(false));
+            Kept otherKept = Kept.of(other);
             r.run(); // inline, in the other trace
             Tempo.span(DECODE).close(); // back in it
             other.close();
-            assertEquals(lines("rerank 0+5", "  decode 5+0"), tree(other));
-            for (Name n : new Name[] {LOAD, INDEX, MATCH}) assertEquals(Tempo.Total.EMPTY.toString(), other.total(n).toString());
-            assertEquals(0, other.cutOff() + other.dropped() + other.misuses());
-            other.release();
+            assertEquals(lines("rerank 0+5", "  decode 5+0"), tree(otherKept));
+            for (Name n : new Name[] {LOAD, INDEX, MATCH}) assertEquals(Tempo.Total.EMPTY.toString(), otherKept.total(n).toString());
+            assertEquals(0, otherKept.cutOff() + otherKept.dropped() + otherKept.misuses());
         }));
         t.close();
-        assertEquals(1, t.cutOff());
-        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=0 waitMax=0", t.total(MATCH).toString());
-        assertEquals(Tempo.Total.EMPTY.toString(), t.total(LOAD).toString());
-        assertEquals(Tempo.Total.EMPTY.toString(), t.total(INDEX).toString());
-        assertEquals(0, t.dropped() + t.misuses());
-        t.release();
+        assertEquals(1, tKept.cutOff());
+        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=0 waitMax=0", tKept.total(MATCH).toString());
+        assertEquals(Tempo.Total.EMPTY.toString(), tKept.total(LOAD).toString());
+        assertEquals(Tempo.Total.EMPTY.toString(), tKept.total(INDEX).toString());
+        assertEquals(0, tKept.dropped() + tKept.misuses());
     }
 
     /**
@@ -787,6 +805,7 @@ class LimitTest {
     @Test
     void strictTasksPastTheLaneLimitThrowAndCompleteTheirFuture() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(1_000).lanes(1).strict(true).cpu(false));
+        Kept tKept = Kept.of(t);
         int[] ran = {0};
         RunnableTask r = Tempo.runnable(MATCH, () -> ran[0]++);
         Tempo.CallableTask<Integer> c = Tempo.callable(MATCH, () -> ran[0]++);
@@ -811,10 +830,9 @@ class LimitTest {
         assertTrue(x.isCancelled());
         assertEquals(0, ran[0]);
         t.close();
-        assertEquals(5, t.misuses());
-        assertEquals(0, t.cutOff());
-        assertEquals(Tempo.Total.EMPTY.toString(), t.total(MATCH).toString()); // neither waits nor runs
-        t.release();
+        assertEquals(5, tKept.misuses());
+        assertEquals(0, tKept.cutOff());
+        assertEquals(Tempo.Total.EMPTY.toString(), tKept.total(MATCH).toString()); // neither waits nor runs
     }
 
     /** A task of a nested Trace Block past the lane limit is cut off in it and in the outer trace, its wait and run in both totals. */
@@ -822,23 +840,24 @@ class LimitTest {
     void aTaskOfANestedTraceBlockPastTheLaneLimitCountsInIt() throws Exception {
         List<String> out = new ArrayList<>();
         Trace t = Tempo.trace(SEARCH, opts(1_000).lanes(1).cpu(false)).printOnClose(out::add, "req");
+        Kept tKept = Kept.of(t);
         Trace in = Tempo.trace(RERANK).printOnClose(out::add, "rerank");
+        Kept inKept = Kept.of(in);
         RunnableTask r = Tempo.runnable(MATCH, () -> clock.add(5));
         clock.add(2);
         assertNull(onThread("w1", r));
         in.close();
         t.close();
-        assertEquals(1, in.cutOff());
-        assertEquals(1, t.cutOff());
-        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=2 waitMax=2", in.total(MATCH).toString());
-        assertEquals(in.total(MATCH).toString(), in.snapshot().total(MATCH).toString());
-        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=2 waitMax=2", t.total(MATCH).toString());
-        assertTrue(in.toHeader().contains(";x=0.1;"), in.toHeader());
-        assertTrue(t.toHeader().contains(";x=0.1;"), t.toHeader());
+        assertEquals(1, inKept.cutOff());
+        assertEquals(1, tKept.cutOff());
+        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=2 waitMax=2", inKept.total(MATCH).toString());
+        assertEquals(inKept.total(MATCH).toString(), inKept.snapshot().total(MATCH).toString());
+        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=2 waitMax=2", tKept.total(MATCH).toString());
+        assertTrue(inKept.toHeader().contains(";x=0.1;"), inKept.toHeader());
+        assertTrue(tKept.toHeader().contains(";x=0.1;"), tKept.toHeader());
         assertEquals(List.of(
                 "rerank: 7.0E-9s; 1 task cut off at the limit of 1 lane",
                 "req: 7.0E-9s; 1 task cut off at the limit of 1 lane"), out);
-        t.release();
     }
 
     // ---- the limit itself ----------------------------------------------------------------------------
@@ -847,12 +866,12 @@ class LimitTest {
     @Test
     void theDefaultLimitIsAHundredThousandRows() {
         Trace t = Tempo.trace(SEARCH, new Options().clock(clock));
+        Kept tKept = Kept.of(t);
         for (int i = 0; i < 100_005; i++) Tempo.span(LOAD).close();
         t.close();
-        assertEquals(5, t.cutOff());
-        assertEquals(100_005, t.total(LOAD).count());
-        assertEquals(0, t.misuses() + t.dropped() + t.ctx().unspent());
-        t.release();
+        assertEquals(5, tKept.cutOff());
+        assertEquals(100_005, tKept.total(LOAD).count());
+        assertEquals(0, tKept.misuses() + tKept.dropped() + t.ctx().unspent());
     }
 
     /**
@@ -862,6 +881,7 @@ class LimitTest {
     @Test
     void aTaskTakesTwoRowsAtItsSubmitSoItsBeginNeverFails() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts(3).cpu(false));
+        Kept tKept = Kept.of(t);
         Task h = Tempo.task(MATCH);   // rows 1 and 2
         Tempo.span(LOAD).close();     // row 3: the limit is spent
         Tempo.span(LOAD).close();     // cut off
@@ -872,12 +892,12 @@ class LimitTest {
         }));
         t.close();
         int[] drawn = {0, 0};
-        t.forEachSpan(v -> drawn[v.name() == MATCH ? 0 : 1]++);
+        tKept.forEachSpan(v -> drawn[v.name() == MATCH ? 0 : 1]++);
         assertEquals(1, drawn[0]);    // the handoff and its run, one record
         assertEquals(2, drawn[1]);    // the root and the first load
-        assertEquals(1, t.cutOff());
-        assertEquals(2, t.total(LOAD).count());
-        assertEquals(0, t.misuses() + t.dropped() + t.ctx().unspent());
+        assertEquals(1, tKept.cutOff());
+        assertEquals(2, tKept.total(LOAD).count());
+        assertEquals(0, tKept.misuses() + tKept.dropped() + t.ctx().unspent());
     }
 
     /**
@@ -887,6 +907,7 @@ class LimitTest {
     @Test
     void strictModeThrowsAtARecordPastTheLimitAndChangesNothing() {
         Trace t = Tempo.trace(SEARCH, opts(3).strict(true));
+        Kept tKept = Kept.of(t);
         Span m = Tempo.span(MATCH);  // row 1
         m.phase(DECODE);             // row 2
         clock.add(2);
@@ -907,10 +928,10 @@ class LimitTest {
                 "search 0+3",
                 "  match 0+3",
                 "    decode 0+3 phase",
-                "    load 2+0"), tree(t));
-        assertEquals(0, t.cutOff());
-        assertEquals(6, t.misuses());
-        assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", t.total(DECODE).toString());
+                "    load 2+0"), tree(tKept));
+        assertEquals(0, tKept.cutOff());
+        assertEquals(6, tKept.misuses());
+        assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", tKept.total(DECODE).toString());
     }
 
     /**
@@ -920,6 +941,7 @@ class LimitTest {
     @Test
     void aNestedTraceBlocksStrictIsIgnoredUnderACutOffSpan() {
         Trace t = Tempo.trace(SEARCH, opts(0));
+        Kept tKept = Kept.of(t);
         Span x = Tempo.span(MATCH); // cut off
         Trace in = Tempo.trace(INDEX, new Options().strict(true));
         assertSame(in, Tempo.current());
@@ -929,8 +951,8 @@ class LimitTest {
         assertSame(x, Tempo.current());
         x.close();
         t.close();
-        assertEquals(3, t.cutOff());
-        assertEquals(1, t.misuses());
+        assertEquals(3, tKept.cutOff());
+        assertEquals(1, tKept.misuses());
     }
 
     /**
@@ -957,8 +979,6 @@ class LimitTest {
                     "5.0E-9s; 1 span cut off at the limit of 1,000",
                     "req: 5.0E-9s; 1,236 spans cut off at the limit of 1,000", // the loads, the nested Trace Block and its load
                     "small: 0.0s"), out);
-            t.release();
-            whole.release();
         } finally {
             Locale.setDefault(was);
         }
@@ -976,32 +996,35 @@ class LimitTest {
     @Test
     void attributesPastTheLanesRoomAreDroppedAndCounted() {
         Trace t = Tempo.trace(SEARCH, opts(1).cpu(false));
+        Kept tKept = Kept.of(t);
         for (int i = 0; i < 5_000; i++) Tempo.span(LOAD).close(); // a row, the rest cut off: events for the totals only
         for (int i = 0; i < 10_000; i++) t.set(BYTES, i);         // two rows: room for 8,208 events
         assertEquals(10_000 - (8_208 - 4_104), t.dropped());       // the cut-off loads took 4,104 events
         t.close();
-        String tree = tree(t);
+        String tree = tree(tKept);
         assertTrue(tree.contains(" bytes=4103\n  load 0+0") && !tree.contains("bytes=4104"), tree);
-        assertEquals(5_000, t.total(LOAD).count());
-        assertEquals(0, t.misuses());
+        assertEquals(5_000, tKept.total(LOAD).count());
+        assertEquals(0, tKept.misuses());
     }
 
-    /** Like every read of a trace, {@code cutOff()} is 0 once the trace is released, of its nested Trace Blocks too. */
+    /** Like every read of a trace, {@code cutOff()} is 0 through its handles once the trace has closed, misuse, of its nested Trace Blocks too. */
     @Test
-    void cutOffIsZeroOnceReleased() {
+    void cutOffIsZeroOnceClosed() {
         Trace t = Tempo.trace(SEARCH, opts(0));
+        Kept tKept = Kept.of(t);
         Tempo.span(LOAD).close();
         Trace in = Tempo.trace(RERANK); // cut off: the limit is 0
         Tempo.span(LOAD).close();
+        Kept inKept = Kept.of(in);
         in.close();
         t.close();
-        assertEquals(1, in.cutOff());
-        assertEquals(3, t.cutOff()); // a load, the nested Trace Block and its load
-        assertEquals(3, t.snapshot().cutOff());
-        t.release();
+        assertEquals(1, inKept.cutOff());
+        assertEquals(3, tKept.cutOff()); // a load, the nested Trace Block and its load
+        assertEquals(3, tKept.snapshot().cutOff());
         assertEquals(0, t.cutOff());
         assertEquals(0, in.cutOff());
         assertEquals(0, t.snapshot().cutOff());
+        assertEquals(3, tKept.misuses());
     }
 
 }

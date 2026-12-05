@@ -61,12 +61,16 @@ public final class AttributesAndFailures {
         // foreign thread, closing a span while a child is still open) throws AssertionError where Tempo
         // detects it, instead of being healed and counted; so do set, fail and cancel after close (see
         // thumbnails below). In production leave it off.
-        Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.strict(true));
+        // Its onClose reads the request back as the trace closes, while it still reads.
+        Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.strict(true).onClose(AttributesAndFailures::respond));
         try (t) {
             upload();
         }
-
         Demo.check(Tempo.current() == Tempo.NOOP, "once the trace closed, Tempo.current() is NOOP again");
+    }
+
+    /** The finished request, read back as its trace closes, and its response. */
+    static void respond(Tempo.Trace t) {
         Demo.check(Demo.count(t, PARSE) == 1, "the trace holds exactly one parse, the one decode called");
         int decode = Demo.id(t, DECODE);
         Demo.check(Demo.count(t, v -> v.name() == PARSE && v.parent() == decode) == 1,
@@ -200,18 +204,20 @@ public final class AttributesAndFailures {
     static void strictAndHealed() {
         // Without strict, as in production: the request is unharmed. The open span is ended at its
         // parent's close, flagged healed and counted as misuse: flag m in Tempo-Timing.
-        Tempo.Trace t = Tempo.trace(STATUS);
+        // Read as the trace closes: render has closed, healing the lookup, before the root does.
+        Tempo.Trace t = Tempo.trace(STATUS, Tempo.Options.DEFAULTS.onClose(x -> {
+            Demo.check(Demo.count(x, v -> v.name() == LOOKUP && v.healed()) == 1,
+                    "the lookup left open is healed when render closes");
+            Demo.check(Demo.count(x, v -> v.name() == RENDER && !v.healed()) == 1, "render itself closed normally");
+            Demo.check(x.toHeader().contains("^m"), "Tempo-Timing shows the healed span with flag m");
+            Demo.say("GET /status Tempo-Timing: " + x.toHeader());
+        }));
         try (t) {
             Tempo.run(RENDER, () -> {
                 leakyLookup("logo");
                 Demo.cpu(200);
             });
         }
-        Demo.check(Demo.count(t, v -> v.name() == LOOKUP && v.healed()) == 1,
-                "the lookup left open is healed when render closes");
-        Demo.check(Demo.count(t, v -> v.name() == RENDER && !v.healed()) == 1, "render itself closed normally");
-        Demo.check(t.toHeader().contains("^m"), "Tempo-Timing shows the healed span with flag m");
-        Demo.say("GET /status Tempo-Timing: " + t.toHeader());
 
         // With strict, as in a test: the same close throws, naming the mistake.
         String error = null;

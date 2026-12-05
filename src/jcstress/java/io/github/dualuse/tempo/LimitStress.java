@@ -48,12 +48,12 @@ public final class LimitStress {
 
         @Actor
         public void first() {
-            a = ctx.credits(2);
+            a = ctx.credits(2, ctx.gen);
         }
 
         @Actor
         public void second() {
-            b = ctx.credits(2);
+            b = ctx.credits(2, ctx.gen);
         }
 
         @Arbiter
@@ -75,17 +75,17 @@ public final class LimitStress {
     @State
     public static class TakeAndRefund {
         final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().limit(3));
-        final int held = ctx.credits(2); // the other lane's: one is left
+        final int held = ctx.credits(2, ctx.gen); // the other lane's: one is left
         int got;
 
         @Actor
         public void take() {
-            got = ctx.credits(2);
+            got = ctx.credits(2, ctx.gen);
         }
 
         @Actor
         public void refund() {
-            ctx.refund(held);
+            ctx.refund(held, ctx.gen);
         }
 
         @Arbiter
@@ -106,7 +106,7 @@ public final class LimitStress {
     @State
     public static class Spans {
         final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().limit(5).cpu(false));
-        final Tempo.Lane a = lane(ctx), b = lane(ctx);
+        final Tempo.Lane root = lane(ctx), a = lane(ctx), b = lane(ctx); // a and b task lanes: their close keeps the trace open
 
         @Actor
         public void first() {
@@ -139,8 +139,8 @@ public final class LimitStress {
     @State
     public static class BlockGiveBack {
         final Tempo.Context ctx = new Tempo.Context(new Tempo.Options().limit(2048).cpu(false));
-        final int spent = ctx.credits(2045);
-        final Tempo.Lane a = lane(ctx), b = lane(ctx);
+        final int spent = ctx.credits(2045, ctx.gen);
+        final Tempo.Lane root = lane(ctx), a = lane(ctx), b = lane(ctx); // a and b task lanes: their close keeps the trace open
 
         @Actor
         public void one() {

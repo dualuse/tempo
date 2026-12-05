@@ -24,9 +24,9 @@ public final class HandleStress {
     }
 
     /**
-     * The owner calls {@code set} on a closed span while release() retires its lane. The set is refused and
-     * counted as misuse once, whether the lane has retired or not, never recorded; the handle stays its
-     * depth's own, and the lane retires. Result: 2 refused and counted once; the handle still the lane's (1);
+     * The owner calls {@code set} on a closed span of its task lane, idle, while the trace's close retires
+     * the lane. The set is refused and counted as misuse once, whether the lane has retired or not, never
+     * recorded; the handle stays its depth's own, and the lane retires. Result: 2 refused and counted once; the handle still the lane's (1);
      * retired (1).
      */
     @JCStressTest
@@ -35,7 +35,7 @@ public final class HandleStress {
     @State
     public static class StaleSet {
         final Tempo.Context ctx = new Tempo.Context(new Tempo.Options());
-        final Tempo.Lane lane = lane(ctx);
+        final Tempo.Lane root = lane(ctx), lane = lane(ctx); // lane: a task lane, id 1
         final Tempo.Span h;
 
         {
@@ -52,13 +52,13 @@ public final class HandleStress {
         }
 
         @Actor
-        public void release() {
-            ctx.release();
+        public void close() {
+            ctx.close();
         }
 
         @Arbiter
         public void arbiter(III_Result r) {
-            r.r1 = lane.eventCount + 2 * ctx.misuses.get();
+            r.r1 = lane.eventCount + 2 * ctx.misuses();
             r.r2 = h.lane == lane ? 1 : 0;
             r.r3 = lane.retired() ? 1 : 0;
         }
@@ -102,7 +102,7 @@ public final class HandleStress {
         public void arbiter(III_Result r) {
             r.r1 = issued == h ? 1 : 0;
             r.r2 = (int) ctx.total(M.id).count();
-            r.r3 = ctx.misuses.get();
+            r.r3 = ctx.misuses();
         }
     }
 }

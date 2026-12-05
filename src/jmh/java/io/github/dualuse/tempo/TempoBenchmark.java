@@ -29,7 +29,7 @@ import java.util.function.Supplier;
 /**
  * Recording cost. Run with {@code -prof gc} and read {@code gc.alloc.rate.norm} (B/op).
  *
- * <p>The cycling benchmarks close, release and replace their trace every {@code cycle} operations,
+ * <p>The cycling benchmarks close (which releases) and replace their trace every {@code cycle} operations,
  * so their B/op includes the per-trace setup divided by {@code cycle}. {@link CostGate} separates
  * the two and gates them in CI ({@code ./gradlew jmhGate}), together with the times of the cost promises
  * as ratios to {@link #baselineNanoTime()} in the same run.
@@ -77,13 +77,11 @@ public class TempoBenchmark {
         @TearDown(Level.Trial)
         public void tearDown() {
             trace.close();
-            trace.release();
         }
 
         Tempo.Trace cycled() {
             if (++used == cycle) {
                 trace.close();
-                trace.release();
                 trace = Tempo.trace(ROOT, UNLIMITED);
                 used = 0;
             }
@@ -94,7 +92,7 @@ public class TempoBenchmark {
     /**
      * Like {@link Cycling} with traces of 10,000 and 100,000 spans, whose lane grows its chunk directory
      * past the 64 chunks of 256 rows it starts with. The thread keeps the grown directory for its next
-     * lane (up to {@code Kit.KEEP_CHUNKS} entries) and the pool the chunks, so the next trace grows nothing.
+     * lane (up to {@code Lane.KEEP_CHUNKS} entries) and the pool the chunks, so the next trace grows nothing.
      */
     @State(Scope.Thread)
     public static class Large {
@@ -111,13 +109,11 @@ public class TempoBenchmark {
         @TearDown(Level.Trial)
         public void tearDown() {
             trace.close();
-            trace.release();
         }
 
         Tempo.Trace cycled() {
             if (++used == cycle) {
                 trace.close();
-                trace.release();
                 trace = Tempo.trace(ROOT, UNLIMITED);
                 used = 0;
             }
@@ -144,13 +140,11 @@ public class TempoBenchmark {
         @TearDown(Level.Trial)
         public void tearDown() {
             trace.close();
-            trace.release();
         }
 
         Tempo.Trace cycled() {
             if (++used == cycle) {
                 trace.close();
-                trace.release();
                 trace = Tempo.trace(ROOT, UNLIMITED);
                 used = 0;
             }
@@ -171,7 +165,6 @@ public class TempoBenchmark {
         @TearDown(Level.Trial)
         public void tearDown() {
             trace.close();
-            trace.release();
         }
     }
 
@@ -188,7 +181,6 @@ public class TempoBenchmark {
         @TearDown(Level.Trial)
         public void tearDown() {
             trace.close();
-            trace.release();
         }
     }
 
@@ -213,14 +205,12 @@ public class TempoBenchmark {
         public void tearDown() {
             block.close();
             trace.close();
-            trace.release();
         }
 
         void cycle() {
             if (++used == cycle) {
                 block.close();
                 trace.close();
-                trace.release();
                 trace = Tempo.trace(ROOT, UNLIMITED);
                 block = Tempo.trace(BLOCK);
                 used = 0;
@@ -246,14 +236,12 @@ public class TempoBenchmark {
         public void tearDown() {
             block.close();
             trace.close();
-            trace.release();
         }
 
         void cycle() {
             if (++used == cycle) {
                 block.close();
                 trace.close();
-                trace.release();
                 trace = Tempo.trace(ROOT, UNLIMITED);
                 block = Tempo.trace(BLOCK);
                 used = 0;
@@ -281,13 +269,11 @@ public class TempoBenchmark {
         @TearDown(Level.Trial)
         public void tearDown() {
             trace.close();
-            trace.release();
         }
 
         void cycle() {
             if (++used == cycle) {
                 trace.close();
-                trace.release();
                 trace = Tempo.trace(ROOT, UNLIMITED);
                 used = 0;
             }
@@ -546,7 +532,6 @@ public class TempoBenchmark {
             if (trace == null || ++used == cycle) {
                 if (trace != null) {
                     trace.close();
-                    trace.release();
                 }
                 trace = Tempo.trace(ROOT, UNLIMITED);
                 used = 0;
@@ -570,13 +555,9 @@ public class TempoBenchmark {
             return h;
         }
 
-        @TearDown(Level.Trial)
-        public void tearDown() {
-            if (trace != null) trace.release();
-        }
     }
 
-    /** A drawn bare task, begun by hand on the worker: 48 B, the one {@code Task} (cost promise 2). */
+    /** A drawn bare task, begun by hand on the worker: 64 B, the one {@code Task} (cost promise 2). */
     @Benchmark
     @Group("across")
     public void submit(Pipe p, Control c) {
@@ -592,8 +573,9 @@ public class TempoBenchmark {
     }
 
     /**
-     * A closed trace of 300 spans to render: 30 spans of 9 children each, a long attribute on every third
-     * child and a double on every fifth. The header limit is raised so the whole value is written.
+     * A trace of 300 spans to render: 30 spans of 9 children each, a long attribute on every third child and
+     * a double on every fifth. The header limit is raised so the whole value is written. Its root stays open
+     * until the trial ends, as a render happens on the trace's thread before it closes.
      */
     @State(Scope.Thread)
     public static class Rendered {
@@ -613,13 +595,12 @@ public class TempoBenchmark {
                     }
                 }
             }
-            trace.close();
             snapshot = trace.snapshot();
         }
 
         @TearDown(Level.Trial)
         public void tearDown() {
-            trace.release();
+            trace.close();
         }
     }
 
@@ -645,7 +626,7 @@ public class TempoBenchmark {
     }
 
     /**
-     * A closed trace of 10,000 and 100,000 rows, shaped like {@link Rendered}: {@code rows / 10} spans of 9
+     * A trace of 10,000 and 100,000 rows, open as {@link Rendered}'s, shaped like it: {@code rows / 10} spans of 9
      * children each, a long attribute on every third child and a double on every fifth. Unlimited, so every
      * span is a row; the default header limit of 3,000 bytes, so {@link #toHeaderLarge} goes down the ladder.
      */
@@ -668,12 +649,11 @@ public class TempoBenchmark {
                     }
                 }
             }
-            trace.close();
         }
 
         @TearDown(Level.Trial)
         public void tearDown() {
-            trace.release();
+            trace.close();
         }
     }
 
@@ -696,6 +676,5 @@ public class TempoBenchmark {
     public void traceLifecycle() {
         Tempo.Trace t = Tempo.trace(ROOT, UNLIMITED);
         t.close();
-        t.release();
     }
 }

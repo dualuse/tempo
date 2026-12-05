@@ -182,7 +182,7 @@ public final class IngestPipeline {
     }
 
     static void upload(List<Worker> decoders, Worker describer, Worker writer) throws Exception {
-        Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.limit(LIMIT).headerBytes(HEADER_BYTES));
+        Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.limit(LIMIT).headerBytes(HEADER_BYTES).onClose(IngestPipeline::report));
         try (t) {
             t.set(FRAMES, FRAME_COUNT);
             BlockingQueue<Frame> toDecode = new ArrayBlockingQueue<>(QUEUE), toDescribe = new ArrayBlockingQueue<>(QUEUE),
@@ -214,6 +214,10 @@ public final class IngestPipeline {
                 for (Job j : stages) j.done.get();
             }
         }
+    }
+
+    /** Reads the finished trace back as it closes, while it still reads: the response and what the checks claim. */
+    static void report(Tempo.Trace t) {
 
         // The numbers a client logs, from the totals: every frame counts, drawn as a row or cut off.
         StringBuilder body = new StringBuilder("{\"frames\":").append(FRAME_COUNT).append(",\"summary\":{");
@@ -232,7 +236,7 @@ public final class IngestPipeline {
         body.append('}');
 
         // A response holds a snapshot, never the trace. The header keeps to its byte limit.
-        Tempo.Snapshot snap = t.snapshot();
+        Tempo.Trace snap = t; // rendered as the trace closes
         String header = snap.toHeader();
 
         int headerBytes = Demo.bytes(header);
@@ -245,7 +249,6 @@ public final class IngestPipeline {
         Demo.body(body);
 
         check(t, header, headerBytes, headerSpans, recorded);
-        t.release(); // the snapshot stays readable
     }
 
     /**

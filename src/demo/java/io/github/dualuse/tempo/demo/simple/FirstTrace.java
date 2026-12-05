@@ -34,13 +34,17 @@ public final class FirstTrace {
 
     public static void main(String[] args) throws Exception {
         // The trace's root span opens here, on this thread; strict turns any misuse into an AssertionError.
-        // It is declared before the try so that it can still be read after it closed.
-        Tempo.Trace t = Tempo.trace("GET /hello", Tempo.Options.DEFAULTS.strict(true));
+        // Its onClose consumer runs as it closes, while it is still readable: it checks and responds.
+        Tempo.Trace t = Tempo.trace("GET /hello", Tempo.Options.DEFAULTS.strict(true).onClose(FirstTrace::respond));
         try (t) {
             handle("name=Ada");
         }
-        // Closed, but still readable: everything below reads the finished trace.
+        // Closed: its buffers went back to the thread's pools, and its handle reads nothing any more.
+        Demo.check(Tempo.current() == Tempo.NOOP, "outside the trace a span opens nothing: Tempo.current() is NOOP");
+    }
 
+    /** Reads the finished trace back, as it closes, and sends the response. */
+    static void respond(Tempo.Trace t) {
         String thread = Thread.currentThread().getName();
         int lookup = Demo.id(t, LOOKUP);
         for (Tempo.Name n : new Tempo.Name[] {HELLO, PARSE, LOOKUP, LOAD, RENDER, STORE})
@@ -51,21 +55,15 @@ public final class FirstTrace {
         Demo.check(Demo.attribute(t, LOAD, BYTES) == 5, "load carries bytes=5");
         Demo.check(Demo.count(t, v -> !thread.equals(v.thread())) == 0, "every span ran on " + thread);
         Demo.check(Demo.count(t, v -> v.failed() || v.open()) == 0, "no span failed or was left open");
-        Demo.check(Tempo.current() == Tempo.NOOP, "outside the trace a span opens nothing: Tempo.current() is NOOP");
 
         Demo.say("Runtime: the total in seconds, plus the root's phases (none here; see StopwatchSteps).");
         Demo.say("Server-Timing: the same in milliseconds, W3C format, shown by the browser's dev tools.");
         Demo.say("Tempo-Timing: the whole tree in one line (FORMAT.md); pipe this output into tools/tempo.");
         Demo.say("Tempo-Link: the same tree as a link that opens Tempo Timeline in the browser;");
         Demo.say("  the trace rides in the URL fragment, which the browser never sends: nothing is uploaded.");
-        Demo.say("After responding, t.release() (optional) hands the trace's buffers back to a pool;");
-        Demo.say("  every read of the trace is empty afterwards.");
+        Demo.say("Closing the trace hands its buffers back to the thread's pools, so the next request allocates");
+        Demo.say("  nothing: render the headers before it closes, or as here in its Options.onClose consumer.");
         Demo.respond(t);
-
-        // Optional: hands the buffers back to a pool for the next request. Every read is empty afterwards,
-        // so render the headers (or take t.snapshot()) first.
-        t.release();
-        Demo.check(t.toHeader().isEmpty(), "a released trace reads empty");
     }
 
     /** The request handler. It receives no span: each span it opens nests under the innermost open one. */
@@ -76,8 +74,8 @@ public final class FirstTrace {
             return query.substring(query.indexOf('=') + 1);
         });
 
-        // try-with-resources for a block. The handle belongs to this thread and to this span until the
-        // trace is released, so use it inside the block (set and fail also work right after it closes).
+        // try-with-resources for a block. The handle belongs to this thread and to this span while it is
+        // open, so use it inside the block.
         String greeting;
         try (Tempo.Span lookup = Tempo.span("lookup")) {
             Demo.cpu(100);

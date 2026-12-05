@@ -58,63 +58,66 @@ class BlockTest {
     @Test
     void aBlockCountsItsOwnSubtreeAndTheRequestCountsEverything() {
         Trace req = Tempo.trace(SEARCH, opts().limit(2));
+        Kept reqKept = Kept.of(req);
         span(LOAD, 100);                 // the request's, before the nested Trace Block
         Trace in = Tempo.trace(RERANK);
+        Kept inKept = Kept.of(in);
         span(LOAD, 30);
         span(LOAD, 5);                   // past the limit: cut off, an event of the nested Trace Block
         in.add(LOAD, 2);                 // measured elsewhere, under the nested Trace Block
         in.close();
-        assertEquals("count=3 sum=37 mean=12 min=2 max=30 waitSum=0 waitMax=0", in.total(LOAD).toString());
-        assertEquals(in.total(LOAD).toString(), in.snapshot().total(LOAD).toString()); // a snapshot reads the same
-        assertEquals(1, in.total(RERANK).count()); // the nested Trace Block's own root is in its subtree
-        assertEquals(0, in.total(SEARCH).count());
+        assertEquals("count=3 sum=37 mean=12 min=2 max=30 waitSum=0 waitMax=0", inKept.total(LOAD).toString());
+        assertEquals(inKept.total(LOAD).toString(), inKept.snapshot().total(LOAD).toString()); // a snapshot reads the same
+        assertEquals(1, inKept.total(RERANK).count()); // the nested Trace Block's own root is in its subtree
+        assertEquals(0, inKept.total(SEARCH).count());
         span(LOAD, 7);                   // the request's, after the nested Trace Block, at its depth
-        assertEquals(0, in.total(LOAD).count()); // its handle is the load's now: no trace, misuse
+        assertEquals(0, inKept.total(LOAD).count()); // its handle is the load's now: no trace, misuse
         assertEquals(1, req.misuses());
         req.add(LOAD, 1);
         req.close();
-        assertEquals("count=6 sum=145 mean=24 min=1 max=100 waitSum=0 waitMax=0", req.total(LOAD).toString());
-        assertEquals(req.total(LOAD).toString(), req.snapshot().total(LOAD).toString());
-        req.release();
+        assertEquals("count=6 sum=145 mean=24 min=1 max=100 waitSum=0 waitMax=0", reqKept.total(LOAD).toString());
+        assertEquals(reqKept.total(LOAD).toString(), reqKept.snapshot().total(LOAD).toString());
     }
 
     @Test
     void sequentialBlocksEachCountTheirOwn() {
         Trace req = Tempo.trace(SEARCH, opts().limit(16));
+        Kept reqKept = Kept.of(req);
         List<String> totals = new ArrayList<>();
         for (int i = 0; i < 40; i++) {
             Trace in = Tempo.trace(RERANK);
+            Kept inKept = Kept.of(in);
             in.phase(DECODE);
             span(LOAD, i + 1);
             in.done();
             in.close();
-            totals.add(in.total(LOAD).count() + "/" + in.total(LOAD).sum() + "/" + in.total(DECODE).count());
+            totals.add(inKept.total(LOAD).count() + "/" + inKept.total(LOAD).sum() + "/" + inKept.total(DECODE).count());
         }
         req.close();
         for (int i = 0; i < 40; i++) assertEquals("1/" + (i + 1) + "/1", totals.get(i));
-        assertEquals("count=40 sum=820 mean=20 min=1 max=40 waitSum=0 waitMax=0", req.total(LOAD).toString());
-        req.release();
+        assertEquals("count=40 sum=820 mean=20 min=1 max=40 waitSum=0 waitMax=0", reqKept.total(LOAD).toString());
     }
 
     @Test
     void cutOffSpansCountPerBlock() {
         Trace req = Tempo.trace(SEARCH, opts().limit(1));
+        Kept reqKept = Kept.of(req);
         Trace in = Tempo.trace(RERANK);       // the one row
         span(MATCH, 3);
+        Kept inKept = Kept.of(in);
         try (Span s = Tempo.span(MATCH)) {    // a phase of a cut-off span counts in its scope too
             s.phase(DECODE);
             clock.add(4);
         }
         in.close();
-        assertEquals("count=2 sum=7 mean=3 min=3 max=4 waitSum=0 waitMax=0", in.total(MATCH).toString());
-        assertEquals(1, in.total(DECODE).count());
-        assertEquals(lines("rerank 0+7"), tree(in));
+        assertEquals("count=2 sum=7 mean=3 min=3 max=4 waitSum=0 waitMax=0", inKept.total(MATCH).toString());
+        assertEquals(1, inKept.total(DECODE).count());
+        assertEquals(lines("rerank 0+7"), tree(inKept));
         span(MATCH, 10);
         span(MATCH, 20);
         req.close();
-        assertEquals("count=4 sum=37 mean=9 min=3 max=20 waitSum=0 waitMax=0", req.total(MATCH).toString());
-        assertEquals(1, req.total(DECODE).count());
-        req.release();
+        assertEquals("count=4 sum=37 mean=9 min=3 max=20 waitSum=0 waitMax=0", reqKept.total(MATCH).toString());
+        assertEquals(1, reqKept.total(DECODE).count());
     }
 
     /**
@@ -125,24 +128,20 @@ class BlockTest {
     @Test
     void aBlocksTotalReadsTheBlockNotTheRequest() {
         Trace req = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE)); // every span a row
-        Trace[] blocks = new Trace[2];
         long[] bytes = new long[2];
         for (int k = 0; k < 2; k++) {
             for (int i = 0; i < (k == 0 ? 100 : 10_000); i++) span(MATCH, 1);
-            Trace in = blocks[k] = Tempo.trace(RERANK);
+            Trace in = Tempo.trace(RERANK);
             in.add(LOAD, 2);                           // an entry of the nested Trace Block
             for (int i = 0; i < 3; i++) span(LOAD, 1);
             in.close();
             in.total(LOAD);
-            bytes[k] = allocatedBy(() -> in.total(LOAD));
-        }
-        req.close();
-        assertEquals(bytes[0], bytes[1], "bytes of a nested Trace Block's total read after 100 and after 10,000 spans");
-        for (Trace in : blocks) {
+            bytes[k] = allocatedBy(() -> in.total(LOAD)); // read after its close, until its depth opens again
             assertEquals("count=4 sum=5 mean=1 min=1 max=2 waitSum=0 waitMax=0", in.total(LOAD).toString());
             assertEquals(in.total(LOAD).toString(), in.snapshot().total(LOAD).toString());
         }
-        req.release();
+        req.close();
+        assertEquals(bytes[0], bytes[1], "bytes of a nested Trace Block's total read after 100 and after 10,000 spans");
     }
 
     /**
@@ -158,6 +157,7 @@ class BlockTest {
             for (int seed = 0; seed < 24; seed++) {
                 java.util.Random random = new java.util.Random(seed);
                 Trace req = Tempo.trace(SEARCH, opts().cpu(false).limit(seed % 3 == 0 ? 0 : 6 + seed));
+                Kept reqKept = Kept.of(req);
                 String what = "seed " + seed;
                 List<RunnableTask> later = new ArrayList<>();
                 List<java.util.concurrent.Future<?>> running = new ArrayList<>();
@@ -219,10 +219,9 @@ class BlockTest {
                     in.close();
                     assertTotalsMatchSnapshot(in, what);
                 }
+                assertTotalsMatchSnapshot(req, what); // while open: a read of the trace is its own thread's while it is open
                 req.close();
-                assertTotalsMatchSnapshot(req, what);
-                assertEquals(0, req.misuses(), what);
-                req.release();
+                assertEquals(0, reqKept.misuses(), what);
             }
         } finally {
             pool.shutdown();
@@ -240,27 +239,30 @@ class BlockTest {
     @Test
     void blocksNestAndEachCountsItsOwnSubtree() {
         Trace req = Tempo.trace(SEARCH, opts());
+        Kept reqKept = Kept.of(req);
         Trace a = Tempo.trace(INDEX);
+        Kept aKept = Kept.of(a);
         span(LOAD, 1);
         Trace b = Tempo.trace(SHARD);
+        Kept bKept = Kept.of(b);
         span(LOAD, 2);
         b.close();
-        assertEquals("count=1 sum=2 mean=2 min=2 max=2 waitSum=0 waitMax=0", b.total(LOAD).toString());
+        assertEquals("count=1 sum=2 mean=2 min=2 max=2 waitSum=0 waitMax=0", bKept.total(LOAD).toString());
         assertEquals(lines(
                 "shard 0+2",
-                "  load 0+2"), tree(b));
+                "  load 0+2"), tree(bKept));
         span(LOAD, 4);
         a.close();
-        assertEquals("count=3 sum=7 mean=2 min=1 max=4 waitSum=0 waitMax=0", a.total(LOAD).toString());
+        assertEquals("count=3 sum=7 mean=2 min=1 max=4 waitSum=0 waitMax=0", aKept.total(LOAD).toString());
         assertEquals(lines(
                 "index 0+7",
                 "  load 0+1",
                 "  shard 1+2",
                 "    load 1+2",
-                "  load 3+4"), tree(a));
+                "  load 3+4"), tree(aKept));
         span(LOAD, 8);
         req.close();
-        assertEquals("count=4 sum=15 mean=3 min=1 max=8 waitSum=0 waitMax=0", req.total(LOAD).toString());
+        assertEquals("count=4 sum=15 mean=3 min=1 max=8 waitSum=0 waitMax=0", reqKept.total(LOAD).toString());
         assertEquals(lines(
                 "search 0+15",
                 "  index 0+7",
@@ -268,8 +270,7 @@ class BlockTest {
                 "    shard 1+2",
                 "      load 1+2",
                 "    load 3+4",
-                "  load 7+8"), tree(req));
-        req.release();
+                "  load 7+8"), tree(reqKept));
     }
 
     // ---- nested Trace Blocks and tasks on other threads -----------------------------------------------
@@ -278,7 +279,9 @@ class BlockTest {
     @Test
     void aBlocksTasksCountAfterTheBlockClosed() throws Exception {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false));
+        Kept reqKept = Kept.of(req);
         Trace in = Tempo.trace(RERANK);
+        Kept inKept = Kept.of(in);
         clock.add(10);
         RunnableTask r = Tempo.runnable(MATCH, () -> span(LOAD, 5));
         clock.add(20);
@@ -287,12 +290,11 @@ class BlockTest {
         assertNull(onThread("worker-1", r::run));
         assertNull(onThread("worker-1", outside::run));
         req.close();
-        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=0 waitMax=0", in.total(LOAD).toString());
-        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=20 waitMax=20", in.total(MATCH).toString());
-        assertEquals("count=2 sum=6 mean=3 min=1 max=5 waitSum=25 waitMax=20", req.total(MATCH).toString());
-        assertEquals(in.total(MATCH).toString(), in.snapshot().total(MATCH).toString());
-        assertEquals(0, req.misuses() + req.dropped());
-        req.release();
+        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=0 waitMax=0", inKept.total(LOAD).toString());
+        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=20 waitMax=20", inKept.total(MATCH).toString());
+        assertEquals("count=2 sum=6 mean=3 min=1 max=5 waitSum=25 waitMax=20", reqKept.total(MATCH).toString());
+        assertEquals(inKept.total(MATCH).toString(), inKept.snapshot().total(MATCH).toString());
+        assertEquals(0, reqKept.misuses() + reqKept.dropped());
     }
 
     /**
@@ -315,21 +317,22 @@ class BlockTest {
         for (int kind = 0; kind < 2; kind++) {
             Trace req = Tempo.trace(SEARCH, opts().cpu(false).limit(kind == 1 ? 2 : 512)); // 2: the two rows, no task
             Trace b1 = Tempo.trace(INDEX);
+            Kept reqKept = Kept.of(req);
             RunnableTask t = Tempo.runnable(MATCH, () -> span(LOAD, 3));
             b1.close();
             Trace b2 = Tempo.trace(SHARD);
+            Kept b2Kept = Kept.of(b2);
             clock.add(2);
             t.run();
             b2.close();
             req.close();
             String what = "kind " + kind;
-            assertEquals("0/0", b2.total(MATCH).count() + "/" + b2.total(LOAD).count(), what);
-            assertEquals("1/1", req.total(MATCH).count() + "/" + req.total(LOAD).count(), what);
-            assertEquals(b2.total(LOAD).toString(), b2.snapshot().total(LOAD).toString(), what);
-            assertEquals(req.total(LOAD).toString(), req.snapshot().total(LOAD).toString(), what);
-            assertEquals(trees[kind], tree(req), what);
-            assertEquals(0, req.misuses() + req.dropped(), what);
-            req.release();
+            assertEquals("0/0", b2Kept.total(MATCH).count() + "/" + b2Kept.total(LOAD).count(), what);
+            assertEquals("1/1", reqKept.total(MATCH).count() + "/" + reqKept.total(LOAD).count(), what);
+            assertEquals(b2Kept.total(LOAD).toString(), b2Kept.snapshot().total(LOAD).toString(), what);
+            assertEquals(reqKept.total(LOAD).toString(), reqKept.snapshot().total(LOAD).toString(), what);
+            assertEquals(trees[kind], tree(reqKept), what);
+            assertEquals(0, reqKept.misuses() + reqKept.dropped(), what);
         }
     }
 
@@ -341,48 +344,52 @@ class BlockTest {
     @Test
     void aCutOffTaskCancelledAfterItsBlockCountsItsWaitThereUntilItsDepthIsPushedAgain() {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false).limit(0));
+        Kept reqKept = Kept.of(req);
         Trace b1 = Tempo.trace(INDEX);
+        Kept b1Kept = Kept.of(b1);
         RunnableTask t = Tempo.runnable(MATCH, () -> fail("cancelled"));
         RunnableTask u = Tempo.runnable(MATCH, () -> fail("cancelled"));
         b1.close();
         clock.add(3);
         assertTrue(t.cancel());
-        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=3 waitMax=3", b1.total(MATCH).toString());
-        assertEquals(b1.total(MATCH).toString(), b1.snapshot().total(MATCH).toString());
+        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=3 waitMax=3", b1Kept.total(MATCH).toString());
+        assertEquals(b1Kept.total(MATCH).toString(), b1Kept.snapshot().total(MATCH).toString());
         Trace b2 = Tempo.trace(SHARD);
+        Kept b2Kept = Kept.of(b2);
         clock.add(7);
         assertTrue(u.cancel());
         b2.close();
         req.close();
-        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", b2.total(MATCH).toString());
-        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=13 waitMax=10", req.total(MATCH).toString());
-        for (Trace b : new Trace[] {req, b2}) assertEquals(b.total(MATCH).toString(), b.snapshot().total(MATCH).toString());
-        assertEquals(0, req.misuses());
-        req.release();
+        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", b2Kept.total(MATCH).toString());
+        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=13 waitMax=10", reqKept.total(MATCH).toString());
+        for (Kept b : new Kept[] {reqKept, b2Kept}) assertEquals(b.total(MATCH).toString(), b.snapshot().total(MATCH).toString());
+        assertEquals(0, reqKept.misuses());
     }
 
     /** A task of the request run inline inside a nested Trace Block is the request's, not the nested Trace Block's. */
     @Test
     void aRequestsTaskRunInsideABlockIsNotTheBlocks() {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false));
+        Kept reqKept = Kept.of(req);
         RunnableTask t = Tempo.runnable(MATCH, () -> {
             span(LOAD, 3);
             span(DECODE, 4);
         });
         Trace in = Tempo.trace(RERANK);
+        Kept inKept = Kept.of(in);
         t.run();
         in.close();
         req.close();
-        assertEquals("0/0/0", in.total(MATCH).count() + "/" + in.total(LOAD).count() + "/" + in.total(DECODE).count());
-        assertEquals("1/1/1", req.total(MATCH).count() + "/" + req.total(LOAD).count() + "/" + req.total(DECODE).count());
-        assertEquals(lines("rerank 0+7"), tree(in));
-        req.release();
+        assertEquals("0/0/0", inKept.total(MATCH).count() + "/" + inKept.total(LOAD).count() + "/" + inKept.total(DECODE).count());
+        assertEquals("1/1/1", reqKept.total(MATCH).count() + "/" + reqKept.total(LOAD).count() + "/" + reqKept.total(DECODE).count());
+        assertEquals(lines("rerank 0+7"), tree(inKept));
     }
 
     @Test
     void aCutOffTaskInABlockCountsInTheBlock() {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false).limit(0));
         Trace in = Tempo.trace(RERANK);
+        Kept inKept = Kept.of(in);
         RunnableTask r = Tempo.runnable(MATCH, () -> span(LOAD, 5));
         clock.add(20);
         RunnableTask cancelled = Tempo.runnable(MATCH, () -> fail("cancelled"));
@@ -391,9 +398,8 @@ class BlockTest {
         r.run();                                       // inline, cut off
         in.close();
         req.close();
-        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=26 waitMax=23", in.total(MATCH).toString()); // the cancelled one waited 3
-        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=0 waitMax=0", in.total(LOAD).toString());
-        req.release();
+        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=26 waitMax=23", inKept.total(MATCH).toString()); // the cancelled one waited 3
+        assertEquals("count=1 sum=5 mean=5 min=5 max=5 waitSum=0 waitMax=0", inKept.total(LOAD).toString());
     }
 
     /**
@@ -403,16 +409,18 @@ class BlockTest {
     @Test
     void aBlockInACutOffTaskIsCutOff() throws Exception {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false).limit(0));
+        Kept reqKept = Kept.of(req);
         List<String> read = Collections.synchronizedList(new ArrayList<>()); // on the worker, its thread, once it closed
         RunnableTask r = Tempo.runnable(MATCH, () -> {
             clock.add(1);
             Trace in = Tempo.trace(RERANK);
+            Kept inKept = Kept.of(in);
             in.phase(DECODE);
             span(LOAD, 3);
             in.done();
             in.close();
-            Collections.addAll(read, tree(in), in.toHeader(), "" + in.elapsedNanos(), in.toRuntime(-1), in.total(LOAD).toString(),
-                    in.total(DECODE).toString(), "" + in.cutOff());
+            Collections.addAll(read, tree(inKept), inKept.toHeader(), "" + inKept.elapsedNanos(), inKept.toRuntime(-1), inKept.total(LOAD).toString(),
+                    inKept.total(DECODE).toString(), "" + inKept.cutOff());
             clock.add(1);
         });
         RunnableTask other = Tempo.runnable(MATCH, () -> clock.add(2));
@@ -427,12 +435,11 @@ class BlockTest {
                 "count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0",
                 "count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0",
                 "2"), read); // its cut-offs: the phase and the load
-        assertEquals(lines("search 0+17"), tree(req));
-        assertEquals("count=2 sum=7 mean=3 min=2 max=5 waitSum=25 waitMax=15", req.total(MATCH).toString());
-        assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", req.total(LOAD).toString());
-        assertEquals(5, req.cutOff()); // and the two tasks and the nested Trace Block
-        assertEquals(0, req.misuses() + req.dropped());
-        req.release();
+        assertEquals(lines("search 0+17"), tree(reqKept));
+        assertEquals("count=2 sum=7 mean=3 min=2 max=5 waitSum=25 waitMax=15", reqKept.total(MATCH).toString());
+        assertEquals("count=1 sum=3 mean=3 min=3 max=3 waitSum=0 waitMax=0", reqKept.total(LOAD).toString());
+        assertEquals(5, reqKept.cutOff()); // and the two tasks and the nested Trace Block
+        assertEquals(0, reqKept.misuses() + reqKept.dropped());
     }
 
     // ---- the nested Trace Block's options -------------------------------------------------------------
@@ -445,12 +452,14 @@ class BlockTest {
     @Test
     void aNestedTraceBlocksLimitIsASubCapUnderTheTracesLimit() {
         Trace req = Tempo.trace(SEARCH, opts().limit(4));
+        Kept reqKept = Kept.of(req);
         span(MATCH, 1);
         Trace in = Tempo.trace(RERANK, new Options().limit(100)); // its row and two loads: the trace's limit is spent
         for (int i = 0; i < 3; i++) span(LOAD, 1);
+        Kept inKept = Kept.of(in);
         in.close();
-        assertEquals(1, in.cutOff());
-        assertEquals(3, in.total(LOAD).count());
+        assertEquals(1, inKept.cutOff());
+        assertEquals(3, inKept.total(LOAD).count());
         span(MATCH, 1);
         req.close();
         assertEquals(lines(
@@ -458,14 +467,15 @@ class BlockTest {
                 "  match 0+1",
                 "  rerank 1+3",
                 "    load 1+1",
-                "    load 2+1"), tree(req));
-        assertEquals(2, req.cutOff()); // the last load and the last match
-        assertEquals(2, req.total(MATCH).count());
+                "    load 2+1"), tree(reqKept));
+        assertEquals(2, reqKept.cutOff()); // the last load and the last match
+        assertEquals(2, reqKept.total(MATCH).count());
         assertEquals(0, req.ctx().unspent());
-        req.release();
 
         Trace wide = Tempo.trace(SEARCH, opts());
+        Kept wideKept = Kept.of(wide);
         Trace capped = Tempo.trace(RERANK, new Options().limit(3));
+        Kept cappedKept = Kept.of(capped);
         span(LOAD, 1);
         Trace inner = Tempo.trace(INDEX);   // a row of the sub-cap, which it shares
         span(LOAD, 1);
@@ -474,19 +484,18 @@ class BlockTest {
         inner.close();
         span(LOAD, 1);                      // past it too
         capped.close();
-        assertEquals(2, capped.cutOff());
-        assertEquals(4, capped.total(LOAD).count());
+        assertEquals(2, cappedKept.cutOff());
+        assertEquals(4, cappedKept.total(LOAD).count());
         assertEquals(lines(
                 "rerank 0+4",
                 "  load 0+1",
                 "  index 1+2",
-                "    load 1+1"), tree(capped));
+                "    load 1+1"), tree(cappedKept));
         span(MATCH, 1);                     // the trace's again: drawn
         wide.close();
-        assertEquals(2, wide.cutOff());
-        assertEquals(1, wide.total(MATCH).count());
-        assertEquals(0, wide.misuses());
-        wide.release();
+        assertEquals(2, wideKept.cutOff());
+        assertEquals(1, wideKept.total(MATCH).count());
+        assertEquals(0, wideKept.misuses());
     }
 
     /** What a nested Trace Block's Options leave unset comes from the request; what they set applies. */
@@ -494,46 +503,47 @@ class BlockTest {
     void aBlockInheritsWhatItsOptionsLeaveUnset() {
         TempoTest.Clock cpu = new TempoTest.Clock();
         Trace req = Tempo.trace(SEARCH, opts().cpuClock(cpu).cpu(true).limit(600).headerBytes(256));
+        Kept reqKept = Kept.of(req);
         Trace in = Tempo.trace(RERANK, new Options());
+        Kept inKept = Kept.of(in);
         for (int i = 0; i < 550; i++) span(LOAD, 1); // the request's limit of 600, not the default
         in.close();
         assertEquals(0, req.cutOff());
         assertEquals(49, req.ctx().unspent()); // the nested Trace Block's row and its loads; a lane takes one row at a time at this limit
         assertTrue(in.measuresCpu());
-        assertTrue(in.toHeader().length() <= 256 && in.toHeader().contains("x="), in.toHeader());
-        assertEquals(0, in.cutOff());
+        assertTrue(inKept.toHeader().length() <= 256 && inKept.toHeader().contains("x="), inKept.toHeader());
+        assertEquals(0, inKept.cutOff());
 
         Trace own = Tempo.trace(INDEX, new Options().headerBytes(3000).cpu(false)); // in's depth: its handle and record
         for (int i = 0; i < 4; i++) span(MATCH, 1);
+        Kept ownKept = Kept.of(own);
         for (int i = 0; i < 46; i++) span(LOAD, 1);
         own.close();
         req.close();
-        assertEquals(2, req.cutOff()); // the request's limit: 551 rows before, 49 left for own's row and 48 spans
-        assertEquals(2, own.cutOff());
+        assertEquals(2, reqKept.cutOff()); // the request's limit: 551 rows before, 49 left for own's row and 48 spans
+        assertEquals(2, ownKept.cutOff());
         assertEquals(0, req.ctx().unspent());
         assertFalse(own.measuresCpu());
         // its own header limit: no ladder; the spans cut off in it count as dropped
-        assertTrue(own.toHeader().length() > 256 && own.toHeader().contains(";x=0.2;"), own.toHeader());
-        req.release();
+        assertTrue(ownKept.toHeader().length() > 256 && ownKept.toHeader().contains(";x=0.2;"), ownKept.toHeader());
 
         Trace strict = Tempo.trace(SEARCH, opts().strict(true));
         Trace lenient = Tempo.trace(RERANK, new Options());
         assertThrows(AssertionError.class, () -> Tempo.span((Name) null));
         lenient.close();
         strict.close();
-        strict.release();
     }
 
     /** A nested Trace Block takes strictness from the trace: its own setting is ignored, either way. */
     @Test
     void aNestedTraceBlockTakesStrictnessFromTheTrace() {
         Trace req = Tempo.trace(SEARCH, opts());
+        Kept reqKept = Kept.of(req);
         Trace in = Tempo.trace(RERANK, new Options().strict(true));
         Tempo.span((Name) null).close(); // the request is lenient: healed as ?, counted
         in.close();
         req.close();
-        assertEquals(1, req.misuses());
-        req.release();
+        assertEquals(1, reqKept.misuses());
 
         Trace strict = Tempo.trace(SEARCH, opts().strict(true));
         Trace lenient = Tempo.trace(RERANK, new Options().strict(false));
@@ -543,13 +553,13 @@ class BlockTest {
         assertThrows(AssertionError.class, () -> kept.set(DECODE, 1)); // a strict trace lends every span a handle of its own
         lenient.close();
         strict.close();
-        strict.release();
     }
 
     @Test
     void cpuCarriesIntoTheBlocksTasks() throws Exception {
         TempoTest.Clock cpu = new TempoTest.Clock();
         Trace req = Tempo.trace(SEARCH, opts().cpuClock(cpu).cpu(false));
+        Kept reqKept = Kept.of(req);
         Trace in = Tempo.trace(RERANK, new Options().strict(true).cpu(true)); // its strict is ignored
         RunnableTask misused = Tempo.runnable(MATCH, () -> Tempo.span((Name) null).close());
         RunnableTask measured = Tempo.runnable(MATCH, () -> cpu.add(7));
@@ -563,24 +573,24 @@ class BlockTest {
         assertNull(onThread("worker-1", outside::run));
         req.close();
         StringBuilder b = new StringBuilder();
-        req.forEachSpan(v -> b.append(v.name()).append('=').append(v.cpuNanos()).append(' '));
+        reqKept.forEachSpan(v -> b.append(v.name()).append('=').append(v.cpuNanos()).append(' '));
         assertEquals("search=-1 rerank=0 match=0 ?=-1 match=7 match=-1 ?=-1 ", b.toString());
-        assertEquals(2, req.misuses());
-        req.release();
+        assertEquals(2, reqKept.misuses());
     }
 
     @Test
     void aBlockWritesItsOutputWithItsOwnLimit() {
         Trace req = Tempo.trace(SEARCH, opts().wallClock(() -> 1794567890123L));
+        Kept reqKept = Kept.of(req);
         Trace in = Tempo.trace(RERANK, new Options().headerBytes(256));
+        Kept inKept = Kept.of(in);
         for (int i = 0; i < 40; i++) span(LOAD, 1);
         in.close();
         req.close();
-        assertTrue(in.toHeader().length() <= 256, in.toHeader());
-        assertTrue(in.toHeader().contains("x="), in.toHeader());           // past its limit: the ladder
-        assertTrue(req.toHeader().length() > 256 && !req.toHeader().contains("x="), req.toHeader());
-        assertEquals(in.toHeader(), in.snapshot().toHeader());
-        req.release();
+        assertTrue(inKept.toHeader().length() <= 256, inKept.toHeader());
+        assertTrue(inKept.toHeader().contains("x="), inKept.toHeader());           // past its limit: the ladder
+        assertTrue(reqKept.toHeader().length() > 256 && !reqKept.toHeader().contains("x="), reqKept.toHeader());
+        assertEquals(inKept.toHeader(), inKept.snapshot().toHeader());
     }
 
     @Test
@@ -594,7 +604,6 @@ class BlockTest {
         in.close();
         req.close();
         assertEquals(List.of("rerank: 0.002s = 0.002s (load)"), out);
-        req.release();
     }
 
     /** CPU time is off by default; a nested Trace Block takes the request's setting unless it sets its own. */
@@ -606,6 +615,7 @@ class BlockTest {
         Trace inner = Tempo.trace(INDEX);                         // unset: the enclosing nested Trace Block's, on
         Span load = Tempo.span(LOAD).cpu();                       // asks, and is measured
         cpu.add(3);
+        Kept reqKept = Kept.of(req);
         load.close();
         assertTrue(inner.measuresCpu());
         inner.close();
@@ -616,18 +626,17 @@ class BlockTest {
         off.close();
         req.close();
         assertFalse(req.measuresCpu() || off.measuresCpu());
-        assertEquals("search=-1 rerank=3 index=3 load=3 match=-1 decode=-1", TempoTest.cpus(req));
+        assertEquals("search=-1 rerank=3 index=3 load=3 match=-1 decode=-1", TempoTest.cpus(reqKept));
 
         Trace measured = Tempo.trace(SEARCH, opts().cpuClock(cpu).cpu(true));
+        Kept measuredKept = Kept.of(measured);
         Trace taken = Tempo.trace(RERANK);                        // unset: the request's, on
         Trace own = Tempo.trace(INDEX, new Options().cpu(false)); // its own: off
         cpu.add(2);
         own.close();
         taken.close();
         measured.close();
-        assertEquals("search=2 rerank=2 index=-1", TempoTest.cpus(measured));
-        req.release();
-        measured.release();
+        assertEquals("search=2 rerank=2 index=-1", TempoTest.cpus(measuredKept));
     }
 
     // ---- top-level and nested, the same code ---------------------------------------------------------
@@ -644,18 +653,16 @@ class BlockTest {
         String nested = block(req);
         req.close();
         assertEquals(top, nested);
-        req.release();
     }
 
     private String block(Trace outer) {
         Trace in = Tempo.trace(INDEX, outer == null ? opts().limit(2) : new Options().limit(2));
+        Kept k = Kept.of(in);
         in.phase(DECODE);
         for (int i = 1; i <= 4; i++) span(LOAD, i);
         in.done();
         in.close();
-        String r = tree(in) + in.total(LOAD) + " runtime=" + in.toRuntime(9);
-        if (outer == null) in.release();
-        return r;
+        return TempoTest.tree(k) + k.total(LOAD) + " runtime=" + k.toRuntime(9);
     }
 
     // ---- cost ----------------------------------------------------------------------------------------
@@ -681,7 +688,6 @@ class BlockTest {
             });
             in.close();
             req.close();
-            req.release();
             warm = round >= 3 && nested == 0 && spans == 0;
             if (round == 7) {
                 assertEquals(0, nested, "bytes allocated by " + n + " nested Trace Blocks");
@@ -704,28 +710,29 @@ class BlockTest {
             for (Options o : new Options[] {opts().cpu(false), opts().cpu(false).limit(5_000)}) {
                 String what = "limit " + o.limit;
                 Trace req = Tempo.trace(SEARCH, o);
+                Kept reqKept = Kept.of(req);
                 String[] calls = new String[n];
                 for (int i = 0; i < n; i++) {
                     Trace in = Tempo.trace(RERANK);
+                    Kept inKept = Kept.of(in);
                     RunnableTask t = Tempo.runnable(MATCH, () -> clock.add(1));
                     pool.execute(t);
                     t.get();
                     in.close();
-                    calls[i] = in.total(MATCH) + " " + in.total(RERANK).count(); // until the next call takes its depth
+                    calls[i] = inKept.total(MATCH) + " " + inKept.total(RERANK).count(); // until the next call takes its depth
                 }
                 req.close();
-                assertEquals("count=" + n + " sum=" + n + " mean=1 min=1 max=1 waitSum=0 waitMax=0", req.total(MATCH).toString(), what);
-                assertEquals(n, req.total(RERANK).count(), what);
-                assertEquals(0, req.dropped() + req.misuses(), what);
+                assertEquals("count=" + n + " sum=" + n + " mean=1 min=1 max=1 waitSum=0 waitMax=0", reqKept.total(MATCH).toString(), what);
+                assertEquals(n, reqKept.total(RERANK).count(), what);
+                assertEquals(0, reqKept.dropped() + reqKept.misuses(), what);
                 // 1,666 calls fit 4,998 rows; the next two draw their row but not their task, the rest nothing
-                assertEquals(o.limit == 5_000 ? 2 + 2 * (n - 1_668) : 0, req.cutOff(), what);
+                assertEquals(o.limit == 5_000 ? 2 + 2 * (n - 1_668) : 0, reqKept.cutOff(), what);
                 int[] rows = {0};
-                req.forEachSpan(v -> rows[0]++);
+                reqKept.forEachSpan(v -> rows[0]++);
                 assertEquals(o.limit == 5_000 ? 1 + 2 * 1_666 + 2 : 1 + 2 * n, rows[0], what); // a handoff and its task are one span
-                assertEquals(req.total(MATCH).toString(), req.snapshot().total(MATCH).toString(), what);
+                assertEquals(reqKept.total(MATCH).toString(), reqKept.snapshot().total(MATCH).toString(), what);
                 String call = "count=1 sum=1 mean=1 min=1 max=1 waitSum=0 waitMax=0 1";
                 for (int i = 0; i < n; i++) assertEquals(call, calls[i], what + ", call " + i);
-                req.release();
             }
         } finally {
             pool.shutdown();
@@ -737,18 +744,19 @@ class BlockTest {
     void addsInManyBlocksEachCountInTheirOwn() {
         int n = 2_000;
         Trace req = Tempo.trace(SEARCH, opts());
+        Kept reqKept = Kept.of(req);
         for (int i = 0; i < n; i++) {
             Trace in = Tempo.trace(RERANK);
+            Kept inKept = Kept.of(in);
             in.add(MATCH, i + 1);                // an event on the nested Trace Block's row
             in.close();
-            Tempo.Total t = in.total(MATCH);     // until the next one takes its depth
+            Tempo.Total t = inKept.total(MATCH);     // until the next one takes its depth
             assertEquals(1 + "/" + (i + 1), t.count() + "/" + t.sum());
-            if (i == 7) assertEquals(t.toString(), in.snapshot().total(MATCH).toString());
+            if (i == 7) assertEquals(t.toString(), inKept.snapshot().total(MATCH).toString());
         }
         req.close();
-        assertEquals("count=2000 sum=2001000 mean=1000 min=1 max=2000 waitSum=0 waitMax=0", req.total(MATCH).toString());
-        assertEquals(req.total(MATCH).toString(), req.snapshot().total(MATCH).toString());
-        req.release();
+        assertEquals("count=2000 sum=2001000 mean=1000 min=1 max=2000 waitSum=0 waitMax=0", reqKept.total(MATCH).toString());
+        assertEquals(reqKept.total(MATCH).toString(), reqKept.snapshot().total(MATCH).toString());
     }
 
     /**
@@ -761,10 +769,14 @@ class BlockTest {
         for (int limit : new int[] {100_000, 1}) {
             String what = "limit " + limit;
             Trace req = Tempo.trace(SEARCH, opts().limit(limit));
+            Kept reqKept = Kept.of(req);
             Trace outer = Tempo.trace(INDEX);             // the one row at limit 1
             Span cut = Tempo.span(DECODE);                // cut off at limit 1: all below is too
             Trace inner = Tempo.trace(SHARD);
+            Kept innerKept = Kept.of(inner);
+            Kept outerKept = Kept.of(outer);
             Trace innermost = Tempo.trace(RERANK);
+            Kept innermostKept = Kept.of(innermost);
             outer.add(LOAD, 1);
             inner.add(LOAD, 2);
             innermost.add(LOAD, 4);
@@ -774,15 +786,14 @@ class BlockTest {
             cut.close();
             outer.close();
             req.close();
-            assertEquals("4/15", outer.total(LOAD).count() + "/" + outer.total(LOAD).sum(), what);
-            assertEquals("3/14", inner.total(LOAD).count() + "/" + inner.total(LOAD).sum(), what);
-            assertEquals("2/12", innermost.total(LOAD).count() + "/" + innermost.total(LOAD).sum(), what);
-            assertEquals("4/15", req.total(LOAD).count() + "/" + req.total(LOAD).sum(), what);
-            for (Trace b : new Trace[] {req, outer, inner, innermost}) {
+            assertEquals("4/15", outerKept.total(LOAD).count() + "/" + outerKept.total(LOAD).sum(), what);
+            assertEquals("3/14", innerKept.total(LOAD).count() + "/" + innerKept.total(LOAD).sum(), what);
+            assertEquals("2/12", innermostKept.total(LOAD).count() + "/" + innermostKept.total(LOAD).sum(), what);
+            assertEquals("4/15", reqKept.total(LOAD).count() + "/" + reqKept.total(LOAD).sum(), what);
+            for (Kept b : new Kept[] {reqKept, outerKept, innerKept, innermostKept}) {
                 assertEquals(b.total(LOAD).toString(), b.snapshot().total(LOAD).toString(), what);
             }
-            assertEquals(limit == 1 ? 4 : 0, req.cutOff(), what);
-            req.release();
+            assertEquals(limit == 1 ? 4 : 0, reqKept.cutOff(), what);
         }
     }
 
@@ -793,35 +804,38 @@ class BlockTest {
     @Test
     void nestedTraceBlocksCutOffCountOnlyTheirOwn() {
         Trace req = Tempo.trace(SEARCH, opts().limit(0));
+        Kept reqKept = Kept.of(req);
         Span cut = Tempo.span(DECODE);
         Trace a = Tempo.trace(INDEX);
+        Kept aKept = Kept.of(a);
         span(LOAD, 1);
         Trace b = Tempo.trace(SHARD);
+        Kept bKept = Kept.of(b);
         span(LOAD, 2);
         a.add(MATCH, 3);                                 // a's, from inside b
         b.close();
-        assertEquals("1/2 0/0 1/2", b.total(LOAD).count() + "/" + b.total(LOAD).sum() + " " + b.total(MATCH).count() + "/"
-                + b.total(MATCH).sum() + " " + b.total(SHARD).count() + "/" + b.total(SHARD).sum());
+        assertEquals("1/2 0/0 1/2", bKept.total(LOAD).count() + "/" + bKept.total(LOAD).sum() + " " + bKept.total(MATCH).count() + "/"
+                + bKept.total(MATCH).sum() + " " + bKept.total(SHARD).count() + "/" + bKept.total(SHARD).sum());
         a.close();
         assertEquals(Lane.FRAME, a.row);
-        assertEquals("2/3 1/3 1/3", a.total(LOAD).count() + "/" + a.total(LOAD).sum() + " " + a.total(MATCH).count() + "/"
-                + a.total(MATCH).sum() + " " + a.total(INDEX).count() + "/" + a.total(INDEX).sum());
+        assertEquals("2/3 1/3 1/3", aKept.total(LOAD).count() + "/" + aKept.total(LOAD).sum() + " " + aKept.total(MATCH).count() + "/"
+                + aKept.total(MATCH).sum() + " " + aKept.total(INDEX).count() + "/" + aKept.total(INDEX).sum());
         for (Trace x : new Trace[] {a, b}) {
             for (Name n : new Name[] {LOAD, MATCH, INDEX, SHARD}) assertEquals(x.total(n).toString(), x.snapshot().total(n).toString());
         }
         Trace c = Tempo.trace(INDEX);                    // after a, at its depth: its record, reset
         span(LOAD, 4);
+        Kept cKept = Kept.of(c);
         c.close();
-        assertEquals("1/4 0/0 1/4", c.total(LOAD).count() + "/" + c.total(LOAD).sum() + " " + c.total(MATCH).count() + "/"
-                + c.total(MATCH).sum() + " " + c.total(INDEX).count() + "/" + c.total(INDEX).sum());
+        assertEquals("1/4 0/0 1/4", cKept.total(LOAD).count() + "/" + cKept.total(LOAD).sum() + " " + cKept.total(MATCH).count() + "/"
+                + cKept.total(MATCH).sum() + " " + cKept.total(INDEX).count() + "/" + cKept.total(INDEX).sum());
         cut.close();
         req.close();
-        assertEquals("count=3 sum=7 mean=2 min=1 max=4 waitSum=0 waitMax=0", req.total(LOAD).toString());
-        for (Trace x : new Trace[] {req, c}) {
+        assertEquals("count=3 sum=7 mean=2 min=1 max=4 waitSum=0 waitMax=0", reqKept.total(LOAD).toString());
+        for (Kept x : new Kept[] {reqKept, cKept}) {
             for (Name n : new Name[] {LOAD, MATCH, INDEX, SHARD}) assertEquals(x.total(n).toString(), x.snapshot().total(n).toString());
         }
-        assertEquals(0, req.misuses());
-        req.release();
+        assertEquals(0, reqKept.misuses());
     }
 
     /**
@@ -832,17 +846,18 @@ class BlockTest {
     void pastTheEventsALaneKeepsForTheTotalsTheyStayExact() {
         int n = 10_000;
         Trace req = Tempo.trace(SEARCH, opts().limit(0));
+        Kept reqKept = Kept.of(req);
         for (int i = 0; i < n; i++) span(LOAD, 1);
         Trace in = Tempo.trace(RERANK);
+        Kept inKept = Kept.of(in);
         for (int i = 0; i < n; i++) span(LOAD, 2);
         in.close();
         assertTrue(req.lane.eventCount <= 4 * req.lane.rowCount + Lane.ROOM, req.lane.eventCount + " events");
         req.close();
-        assertEquals("count=20000 sum=30000 mean=1 min=1 max=2 waitSum=0 waitMax=0", req.total(LOAD).toString());
-        assertEquals("count=10000 sum=20000 mean=2 min=2 max=2 waitSum=0 waitMax=0", in.total(LOAD).toString());
-        assertEquals(req.total(LOAD).toString(), req.snapshot().total(LOAD).toString());
-        assertEquals(in.total(LOAD).toString(), in.snapshot().total(LOAD).toString());
-        req.release();
+        assertEquals("count=20000 sum=30000 mean=1 min=1 max=2 waitSum=0 waitMax=0", reqKept.total(LOAD).toString());
+        assertEquals("count=10000 sum=20000 mean=2 min=2 max=2 waitSum=0 waitMax=0", inKept.total(LOAD).toString());
+        assertEquals(reqKept.total(LOAD).toString(), reqKept.snapshot().total(LOAD).toString());
+        assertEquals(inKept.total(LOAD).toString(), inKept.snapshot().total(LOAD).toString());
     }
 
     /**
@@ -854,26 +869,27 @@ class BlockTest {
     void eventsForTheTotalsLeaveRoomForATaskOnALargeLane() {
         int rows = 270_000, adds = 1_100_000; // more than the room: the rest goes to the lane-less totals
         Trace req = Tempo.trace(SEARCH, opts().limit(Integer.MAX_VALUE).cpu(false));
+        Kept reqKept = Kept.of(req);
         for (int i = 0; i < rows; i++) span(LOAD, 1);
         Trace in = Tempo.trace(RERANK);
+        Kept inKept = Kept.of(in);
         for (int i = 0; i < adds; i++) in.add(MATCH, 1);
         assertTrue(req.lane.eventCount <= 4 * req.lane.rowCount + Lane.ROOM, req.lane.eventCount + " events");
         Tempo.runnable(DECODE, () -> span(LOAD, 2)).run();
         in.close();
         req.close();
-        assertEquals(0, req.dropped());
-        assertEquals(1, req.total(DECODE).count());
-        assertEquals(1, in.total(DECODE).count());
-        assertEquals(adds, in.total(MATCH).count());
-        assertEquals(adds, req.total(MATCH).count());
-        assertEquals(rows + 1, req.total(LOAD).count());
-        assertEquals(1, in.total(LOAD).count());
+        assertEquals(0, reqKept.dropped());
+        assertEquals(1, reqKept.total(DECODE).count());
+        assertEquals(1, inKept.total(DECODE).count());
+        assertEquals(adds, inKept.total(MATCH).count());
+        assertEquals(adds, reqKept.total(MATCH).count());
+        assertEquals(rows + 1, reqKept.total(LOAD).count());
+        assertEquals(1, inKept.total(LOAD).count());
         int[] drawn = {0};
-        req.forEachSpan(v -> {
+        reqKept.forEachSpan(v -> {
             if (v.name() == DECODE) drawn[0]++;
         });
         assertTrue(drawn[0] > 0, "the task is drawn");
-        req.release();
     }
 
     /**
@@ -884,8 +900,11 @@ class BlockTest {
     @Test
     void anAddToAnOuterBlockFromATaskOfAnInnerOneOnAnotherThreadCountsInTheOuterOnly() throws Exception {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false));
+        Kept reqKept = Kept.of(req);
         Trace outer = Tempo.trace(INDEX);
+        Kept outerKept = Kept.of(outer);
         Trace inner = Tempo.trace(SHARD);
+        Kept innerKept = Kept.of(inner);
         RunnableTask task = Tempo.runnable(MATCH, () -> {
             outer.add(LOAD, 1);
             inner.add(LOAD, 2);
@@ -894,11 +913,10 @@ class BlockTest {
         outer.close();
         assertNull(onThread("worker-1", task::run));
         req.close();
-        assertEquals("2/3", outer.total(LOAD).count() + "/" + outer.total(LOAD).sum());
-        assertEquals("1/2", inner.total(LOAD).count() + "/" + inner.total(LOAD).sum());
-        assertEquals("2/3", req.total(LOAD).count() + "/" + req.total(LOAD).sum());
-        for (Trace b : new Trace[] {req, outer, inner}) assertEquals(b.total(LOAD).toString(), b.snapshot().total(LOAD).toString());
-        req.release();
+        assertEquals("2/3", outerKept.total(LOAD).count() + "/" + outerKept.total(LOAD).sum());
+        assertEquals("1/2", innerKept.total(LOAD).count() + "/" + innerKept.total(LOAD).sum());
+        assertEquals("2/3", reqKept.total(LOAD).count() + "/" + reqKept.total(LOAD).sum());
+        for (Kept b : new Kept[] {reqKept, outerKept, innerKept}) assertEquals(b.total(LOAD).toString(), b.snapshot().total(LOAD).toString());
     }
 
     /** The key of an event for the totals only keeps its name and the two depths that decide its nested Trace Blocks cut off. */
@@ -944,7 +962,6 @@ class BlockTest {
                 }
             });
             req.close();
-            req.release();
             if (round >= 3 && both == tasks + blocks && blocks % n == 0 && tasks % n == 0) return;
             if (round == 9) assertEquals(tasks + blocks, both, "bytes of " + n + " nested Trace Block calls with a task each");
         }
@@ -954,8 +971,11 @@ class BlockTest {
     @Test
     void addCountsInTheBlockFromInsideItsTasksAndAfter() throws Exception {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false));
+        Kept reqKept = Kept.of(req);
         Trace outer = Tempo.trace(INDEX);
+        Kept outerKept = Kept.of(outer);
         Trace in = Tempo.trace(RERANK);
+        Kept inKept = Kept.of(in);
         in.add(LOAD, 1);                               // in the nested Trace Block: its lane's entry
         Tempo.current().add(LOAD, 2);
         RunnableTask task = Tempo.runnable(MATCH, () -> Tempo.current().add(LOAD, 4));
@@ -966,12 +986,11 @@ class BlockTest {
         assertNull(onThread("worker-2", () -> in.add(LOAD, 16))); // a thread outside the trace
         req.add(LOAD, 32);
         req.close();
-        assertEquals("count=5 sum=31 mean=6 min=1 max=16 waitSum=0 waitMax=0", in.total(LOAD).toString());
-        assertEquals("count=5 sum=31 mean=6 min=1 max=16 waitSum=0 waitMax=0", outer.total(LOAD).toString());
-        assertEquals("count=6 sum=63 mean=10 min=1 max=32 waitSum=0 waitMax=0", req.total(LOAD).toString());
-        assertEquals(in.total(LOAD).toString(), in.snapshot().total(LOAD).toString());
-        assertEquals(req.total(LOAD).toString(), req.snapshot().total(LOAD).toString());
-        req.release();
+        assertEquals("count=5 sum=31 mean=6 min=1 max=16 waitSum=0 waitMax=0", inKept.total(LOAD).toString());
+        assertEquals("count=5 sum=31 mean=6 min=1 max=16 waitSum=0 waitMax=0", outerKept.total(LOAD).toString());
+        assertEquals("count=6 sum=63 mean=10 min=1 max=32 waitSum=0 waitMax=0", reqKept.total(LOAD).toString());
+        assertEquals(inKept.total(LOAD).toString(), inKept.snapshot().total(LOAD).toString());
+        assertEquals(reqKept.total(LOAD).toString(), reqKept.snapshot().total(LOAD).toString());
     }
 
     /** A nested Trace Block and an add in it allocate nothing, also in a nested Trace Block called hundreds of times. */
@@ -992,7 +1011,6 @@ class BlockTest {
                 }
             });
             req.close();
-            req.release();
             if (round >= 3 && adds == 0 && blocks == 0) return;
             if (round == 9) assertEquals("0 0", blocks + " " + adds, "bytes of " + n + " nested Trace Block calls, and with an add each");
         }
@@ -1008,6 +1026,7 @@ class BlockTest {
         int n = 200;
         for (int round = 0; round < 10; round++) {
             Trace req = Tempo.trace(SEARCH, opts().limit(2 * n + 2)); // a row for each nested Trace Block, none in them
+            Kept reqKept = Kept.of(req);
             try (Trace in = Tempo.trace(RERANK)) {
                 Tempo.span(LOAD).close();
             }
@@ -1024,9 +1043,8 @@ class BlockTest {
                 }
             });
             req.close();
-            assertEquals(n + 1, req.total(LOAD).count());
-            assertEquals(2 * n, req.cutOff()); // each load and its phase
-            req.release();
+            assertEquals(n + 1, reqKept.total(LOAD).count());
+            assertEquals(2 * n, reqKept.cutOff()); // each load and its phase
             if (round >= 3 && cut == blocks && blocks % n == 0) return;
             if (round == 9) assertEquals(blocks, cut, "bytes of " + n + " nested Trace Block calls with a span cut off each");
         }
@@ -1042,17 +1060,19 @@ class BlockTest {
     @Test
     void aNestedTraceBlockIsItsDepthsHandle() {
         Trace req = Tempo.trace(SEARCH, opts());
+        Kept reqKept = Kept.of(req);
         Trace in = Tempo.trace(RERANK);
+        Kept inKept = Kept.of(in);
         span(LOAD, 2);
         in.close();
-        assertEquals("count=1 sum=2 mean=2 min=2 max=2 waitSum=0 waitMax=0", in.total(LOAD).toString()); // until its depth opens again
+        assertEquals("count=1 sum=2 mean=2 min=2 max=2 waitSum=0 waitMax=0", inKept.total(LOAD).toString()); // until its depth opens again
         in.close();                                      // closing it again does nothing
         assertEquals(0, req.misuses());
         Span s = Tempo.span(MATCH);
         assertSame(in, s);                               // the depth's handle, now the match's
         s.close();
-        assertEquals(Tempo.Total.EMPTY.toString(), in.total(LOAD).toString()); // a span read as a trace: empty, misuse
-        assertEquals("", in.toHeader());
+        assertEquals(Tempo.Total.EMPTY.toString(), inKept.total(LOAD).toString()); // a span read as a trace: empty, misuse
+        assertEquals("", inKept.toHeader());
         assertEquals(2, req.misuses());
         Trace again = Tempo.trace(INDEX);
         assertSame(in, again);
@@ -1063,8 +1083,7 @@ class BlockTest {
                 "  rerank 0+2",
                 "    load 0+2",
                 "  match 2+0",
-                "  index 2+0"), tree(req));
-        req.release();
+                "  index 2+0"), tree(reqKept));
     }
 
     /**
@@ -1075,6 +1094,7 @@ class BlockTest {
     @Test
     void anOuterHandleIsBlockedWhileANestedTraceBlockIsOpen() {
         Trace req = Tempo.trace(SEARCH, opts());
+        Kept reqKept = Kept.of(req);
         Span outer = Tempo.span(LOAD);
         Trace in = Tempo.trace(RERANK);
         assertSame(NOOP, req.span(MATCH));
@@ -1096,19 +1116,18 @@ class BlockTest {
                 "  load 0+0 decode=2",
                 "    rerank 0+0",
                 "      match 0+0 healed",
-                "      decode 0+0"), tree(req));
-        assertEquals(2, req.total(MATCH).count());       // the add and the healed match
-        req.release();
+                "      decode 0+0"), tree(reqKept));
+        assertEquals(2, reqKept.total(MATCH).count());       // the add and the healed match
 
         Trace strict = Tempo.trace(SEARCH, opts().strict(true));
+        Kept strictKept = Kept.of(strict);
         Trace nested = Tempo.trace(RERANK);
         assertThrows(AssertionError.class, () -> strict.span(MATCH));
         assertThrows(AssertionError.class, () -> strict.set(DECODE, 1));
         assertSame(nested, Tempo.current());
         nested.close();
         strict.close();
-        assertEquals(2, strict.misuses());
-        strict.release();
+        assertEquals(2, strictKept.misuses());
     }
 
     /**
@@ -1120,6 +1139,7 @@ class BlockTest {
     void closingAnOuterHandleClosesTheNestedTraceBlocksLeftOpenAboveIt() {
         List<String> out = new ArrayList<>();
         Trace req = Tempo.trace(SEARCH, opts());
+        Kept reqKept = Kept.of(req);
         Trace a = Tempo.trace(INDEX).printOnClose(out::add, "a");
         Tempo.span(LOAD);                                 // left open
         Tempo.trace(RERANK).printOnClose(out::add, "b"); // left open too
@@ -1127,21 +1147,19 @@ class BlockTest {
         req.close();
         assertSame(NOOP, Tempo.current());
         assertEquals(List.of("b: 0.001s", "a: 0.001s"), out);
-        assertEquals(3, req.misuses());                   // two nested Trace Blocks and one heal of spans
+        assertEquals(3, reqKept.misuses());                   // two nested Trace Blocks and one heal of spans
         assertEquals(lines(
                 "search 0+1000000",
                 "  index 0+1000000 healed",
                 "    load 0+1000000 healed",
-                "      rerank 0+1000000 healed"), tree(req));
+                "      rerank 0+1000000 healed"), tree(reqKept));
         assertSame(NOOP, a.span(LOAD));                   // closed: misuse
-        req.release();
 
         Trace strict = Tempo.trace(SEARCH, opts().strict(true));
         Tempo.trace(INDEX);
         assertThrows(AssertionError.class, strict::close); // thrown once it closed
         assertSame(NOOP, Tempo.current());
         assertEquals(1, strict.misuses());
-        strict.release();
     }
 
     /**
@@ -1169,7 +1187,6 @@ class BlockTest {
             assertEquals(1, req.misuses());              // the nested Trace Block left open
             assertSame(req, Tempo.current());
             req.close();
-            req.release();
         }
     }
 
@@ -1183,6 +1200,7 @@ class BlockTest {
         Context[] inner = new Context[1];
         Span[] current = new Span[1];
         Trace req = Tempo.trace(SEARCH, opts());
+        Kept reqKept = Kept.of(req);
         Tempo.trace(RERANK).printOnClose(line -> {
             current[0] = Tempo.current();
             out.add(line);
@@ -1201,30 +1219,31 @@ class BlockTest {
         assertSame(NOOP, current[0]);
         assertNotNull(inner[0]);
         assertNotSame(req.ctx(), inner[0]);
-        assertEquals(0, inner[0].misuses.get());
-        assertEquals(2, req.misuses());                  // the nested Trace Block left open, and one heal of spans
-        req.release();
+        assertEquals(0, inner[0].misuses());
+        assertEquals(2, reqKept.misuses());                  // the nested Trace Block left open, and one heal of spans
     }
 
     /** A nested Trace Block past the depth cap is the inert NOOP: it records nothing, and closing it does nothing. */
     @Test
     void aNestedTraceBlockPastTheDepthCapIsNoop() {
         Trace req = Tempo.trace(SEARCH, opts());
+        Kept reqKept = Kept.of(req);
         for (int d = 1; d < Lane.MAX_DEPTH; d++) Tempo.span(LOAD);
         Trace in = Tempo.trace(RERANK);
+        Kept inKept = Kept.of(in);
         assertSame(NOOP, in);
         in.close();
-        assertEquals(0, in.total(LOAD).count());
+        assertEquals(0, inKept.total(LOAD).count());
         req.close();
-        assertEquals(1, req.dropped());
-        assertEquals(1, req.misuses());                   // the spans left open, healed
-        req.release();
+        assertEquals(1, reqKept.dropped());
+        assertEquals(1, reqKept.misuses());                   // the spans left open, healed
     }
 
     /** A nested Trace Block reads only on its thread: elsewhere it is empty, counted as misuse. */
     @Test
     void aNestedTraceBlockReadsOnlyOnItsThread() throws Exception {
         Trace req = Tempo.trace(SEARCH, opts());
+        Kept reqKept = Kept.of(req);
         Trace in = Tempo.trace(RERANK);
         span(LOAD, 1);
         String[] read = new String[2];
@@ -1238,8 +1257,7 @@ class BlockTest {
         assertEquals(1, in.total(LOAD).count());
         in.close();
         req.close();
-        assertNull(onThread("worker-1", () -> assertEquals(1, req.total(LOAD).count()))); // the trace's root: any thread
-        req.release();
+        assertNull(onThread("worker-1", () -> assertEquals(1, reqKept.total(LOAD).count()))); // the trace's root: any thread
     }
 
     /**
@@ -1249,24 +1267,26 @@ class BlockTest {
     @Test
     void aReusedRecordStartsEmpty() throws Exception {
         Trace req = Tempo.trace(SEARCH, opts());
+        Kept reqKept = Kept.of(req);
         Trace in = Tempo.trace(RERANK);
+        Kept inKept = Kept.of(in);
         assertNull(onThread("worker-1", () -> in.add(LOAD, 4))); // lane-less: no lane of this trace there
         in.close();
-        assertEquals("1/4", in.total(LOAD).count() + "/" + in.total(LOAD).sum());
+        assertEquals("1/4", inKept.total(LOAD).count() + "/" + inKept.total(LOAD).sum());
         Trace next = Tempo.trace(INDEX);
         assertSame(in, next);
         assertEquals("0/0", next.total(LOAD).count() + "/" + next.total(LOAD).sum());
         next.close();
         req.close();
-        assertEquals(1, req.total(LOAD).count());
-        assertEquals(0, req.misuses());
-        req.release();
+        assertEquals(1, reqKept.total(LOAD).count());
+        assertEquals(0, reqKept.misuses());
     }
 
     /** A task submitted under a sub-cap takes its two rows from it, at its submit; past it, the task is cut off. */
     @Test
     void aTaskTakesItsRowsFromTheSubCap() {
         Trace req = Tempo.trace(SEARCH, opts().cpu(false));
+        Kept reqKept = Kept.of(req);
         Trace in = Tempo.trace(RERANK, new Options().limit(3));
         RunnableTask drawn = Tempo.runnable(MATCH, () -> span(LOAD, 1));
         RunnableTask cut = Tempo.runnable(MATCH, () -> span(LOAD, 1)); // one row left: cut off
@@ -1281,8 +1301,7 @@ class BlockTest {
                 "search 0+2",
                 "  rerank 0+2",
                 "    match 0+1 handoff~0",
-                "      load 0+1"), tree(req));
-        req.release();
+                "      load 0+1"), tree(reqKept));
     }
 
     // ---- immutable options ---------------------------------------------------------------------------
@@ -1313,6 +1332,7 @@ class BlockTest {
     @Test
     void aBlockKeepsTheRequestsClockAndLanes() throws Exception {
         Trace req = Tempo.trace(SEARCH, opts().lanes(1));
+        Kept reqKept = Kept.of(req);
         Trace in = Tempo.trace(RERANK, new Options().clock(() -> 0).lanes(64));
         clock.add(5);
         in.close();
@@ -1321,9 +1341,8 @@ class BlockTest {
         req.close();
         assertEquals(lines(
                 "search 0+5",
-                "  rerank 0+5"), tree(req));
-        assertEquals(1, req.cutOff());
-        assertEquals(0, req.dropped());
-        req.release();
+                "  rerank 0+5"), tree(reqKept));
+        assertEquals(1, reqKept.cutOff());
+        assertEquals(0, reqKept.dropped());
     }
 }

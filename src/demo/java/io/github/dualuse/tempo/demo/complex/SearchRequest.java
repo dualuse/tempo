@@ -86,14 +86,11 @@ public final class SearchRequest {
             check(r, Thread.currentThread().getName());
             Demo.respond(r.runtime, r.serverTiming, r.tempoTiming, r.tempoLink);
 
-            // The cold read answers now. Its load sets bytes and closes its span in a trace the filter has
-            // released: both are no-ops. (It submits no match: the request stopped the fan-out.) A misuse
-            // would have thrown in the task under strict, and join() would rethrow it.
+            // The cold read answers now. Its load sets bytes and closes its span in a trace that has closed:
+            // a straggler, it records nothing. (It submits no match: the request stopped the fan-out.) A
+            // misuse would have thrown in the task under strict, and join() would rethrow it.
             service.coldStorage.countDown();
             r.leftBehind.join();
-            Demo.check(r.trace.toHeader().isEmpty(), "after release the trace reads empty: render from the snapshot");
-            Demo.check(r.snapshot.toHeader(r.timingBytes).equals(r.tempoTiming),
-                    "the snapshot taken for the response still renders the same header after release");
         } finally {
             service.coldStorage.countDown();
             Demo.shutdown(service.io, service.cpu);
@@ -118,18 +115,25 @@ public final class SearchRequest {
         // takes milliseconds), and the trace does it as it starts, on the request thread: in the first such
         // request of a JVM it shows in the root's own time, never as a task's queue wait.
         boolean detail = query.contains("tempo=1");
-        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true).headerBytes(TEMPO_BYTES).cpu(detail));
-        Response r;
+        // The headers are rendered as the trace closes, in its onClose, from the trace whole at that instant.
+        Response[] out = new Response[1];
+        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true).headerBytes(TEMPO_BYTES).cpu(detail)
+                .onClose(x -> render(out[0], x)));
         try (t) {
             t.phase(ROUTING); // the time before the handler
             Demo.cpu(1_000); // authenticate, match the route
-            r = handle(query);
+            out[0] = handle(query);
         }
-        // One snapshot for all four headers, so they agree. The tasks still running go on recording into
-        // the trace, but not into the snapshot.
-        Tempo.Snapshot s = t.snapshot();
-        r.trace = t;
-        r.snapshot = s;
+        // The cold load still runs: what it records after the close is lost, its trace's lanes retired.
+        return out[0];
+    }
+
+    /** Renders the four headers of {@code r} from its trace {@code s} as it closes, and keeps what the demo checks. */
+    static void render(Response r, Tempo.Trace s) {
+        r.scores = s.total(SCORE).count(); // first: tasks still running add to the totals and the rows while it reads
+        r.cutOff = s.cutOff();
+        r.rows = Row.all(s);
+        s.forEachTop((name, start, dur) -> r.tops.add(name));
         r.runtime = s.toRuntime(3);
         r.serverTiming = s.toServerTiming();
         // Runtime and Server-Timing first, then the Tempo headers from what is left. The two should carry the same
@@ -141,8 +145,6 @@ public final class SearchRequest {
         r.timingBytes = both ? TEMPO_BYTES : left;
         r.tempoTiming = both ? timing : s.toHeader(left);
         r.tempoLink = both ? link : null;
-        t.release(); // the cold load still runs: it keeps its lane until it ends, and what it records is lost
-        return r;
     }
 
     /**
@@ -294,8 +296,10 @@ public final class SearchRequest {
         List<Integer> hits;
         int cancelled;
         Rerank leftBehind;
-        Tempo.Trace trace;
-        Tempo.Snapshot snapshot;
+        List<Row> rows;                                  // the trace as it closed, read as SpanViews
+        int cutOff;
+        long scores;                                     // its total of score
+        final List<Tempo.Name> tops = new ArrayList<>(); // the root's phases
         String runtime, serverTiming, tempoTiming, tempoLink;
         int timingBytes; // what the shared limit left for Tempo-Timing
     }
@@ -323,7 +327,7 @@ public final class SearchRequest {
     // ------------------------------------------------------------------ what the demo claims
 
     static void check(Response r, String requestThread) {
-        List<Row> rows = Row.all(r.snapshot);
+        List<Row> rows = r.rows;
         Demo.check(r.hits.size() == WANTED, "the request found " + WANTED + " good hits and stopped");
 
         Demo.check(count(rows, v -> v.depth == 0 && requestThread.equals(v.thread)) == 1, "the root runs on " + requestThread);
@@ -353,7 +357,7 @@ public final class SearchRequest {
 
         // The limit, 100,000 rows by default, is a safety net far above this request: nothing is cut off, and
         // every score span that ended is a row (those still open in a straggler are rows the totals skip).
-        Demo.check(r.snapshot.cutOff() == 0 && count(rows, v -> v.name == SCORE) >= r.snapshot.total(SCORE).count(),
+        Demo.check(r.cutOff == 0 && count(rows, v -> v.name == SCORE) >= r.scores,
                 "within the limit nothing is cut off: every score span is a row");
         Demo.check(Demo.field(r.tempoTiming, "x") != null, "the header's ladder decides what fits and counts the rest in x=");
         int total = Demo.bytes(r.runtime) + Demo.bytes(r.serverTiming) + Demo.bytes(r.tempoTiming)
@@ -376,8 +380,7 @@ public final class SearchRequest {
                 "only pool threads had spans open at render: the request itself had ended");
 
         // The phases of the root, in order, routing first.
-        List<Tempo.Name> tops = new ArrayList<>();
-        r.snapshot.forEachTop((name, start, dur) -> tops.add(name));
+        List<Tempo.Name> tops = r.tops;
         Demo.check(tops.equals(List.of(ROUTING, DECODE, DESCRIBE, LOOKUP, RERANK)), "the phases are " + tops);
         Demo.check(inOrder(r.runtime, "(routing)", "(decode)", "(describe)", "(lookup)", "(rerank)"),
                 "Runtime lists the phases in order: " + r.runtime);
@@ -442,7 +445,7 @@ public final class SearchRequest {
             return attrs.getOrDefault(key, -1L);
         }
 
-        static List<Row> all(Tempo.Snapshot s) {
+        static List<Row> all(Tempo.Trace s) {
             List<Row> rows = new ArrayList<>();
             s.forEachSpan(v -> {
                 Row r = new Row();

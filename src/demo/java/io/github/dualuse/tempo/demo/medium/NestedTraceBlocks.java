@@ -18,7 +18,7 @@ import java.util.concurrent.Future;
  * other. Inside the request it joins the request's trace as a subtree, a nested Trace Block, and still
  * works for the renderer exactly as if it were top-level: its {@code total(name)} counts its own subtree
  * only, its tasks on the pool included; its {@code Options} (strict mode here) hold inside it and in its
- * tasks, all but the limit, which is the request's; and {@code printOnClose} logs its own runtime line.
+ * tasks, all but the limit, which is the request's; and a {@code Tempo.Printer} in its {@code Options.onClose} logs its own runtime line.
  * The request's totals still count everything, and its header shows the renderer's spans where they
  * ran. The renderer's settings are one shared, immutable {@code Options} constant.
  *
@@ -61,8 +61,9 @@ public final class NestedTraceBlocks {
         Demo.check(alone.decodes == PICTURES && alone.scales == PICTURES, "top-level, the renderer counts its own work");
 
         // 2. The request: it decodes the gallery index itself, then runs the renderer for what is missing.
-        Tempo.Trace t = Tempo.trace(GALLERY);
-        Rendered inside;
+        // Its onClose reads the request back as it closes.
+        Rendered[] inside = new Rendered[1];
+        Tempo.Trace t = Tempo.trace(GALLERY, Tempo.Options.DEFAULTS.onClose(x -> report(x, alone, inside[0], log)));
         try (t) {
             try (Tempo.Span s = Tempo.span(INDEX)) {
                 try (Tempo.Span d = Tempo.span(DECODE)) { // the request's own decode, not the renderer's
@@ -71,7 +72,7 @@ public final class NestedTraceBlocks {
                 }
                 s.set("missing", PICTURES);
             }
-            inside = Renderer.render(scale, PICTURES, log);
+            inside[0] = Renderer.render(scale, PICTURES, log);
             for (int i = 0; i < PICTURES; i++) {
                 try (Tempo.Span c = Tempo.span(CHECK)) {
                     c.set("picture", i);
@@ -80,7 +81,10 @@ public final class NestedTraceBlocks {
             }
         }
         Demo.shutdown(scalePool);
+    }
 
+    /** The request's trace {@code t}, read back as it closes, against what the renderer reported. */
+    static void report(Tempo.Trace t, Rendered alone, Rendered inside, List<String> log) {
         Demo.check(inside.decodes == alone.decodes && inside.scales == alone.scales,
                 "inside the request the renderer reports what it reports alone: its own totals");
         Demo.check(t.total(DECODE).count() == PICTURES + 1, "the request's totals count its own decode and the renderer's");
@@ -95,7 +99,7 @@ public final class NestedTraceBlocks {
         Demo.check(Demo.count(t, v -> v.name() == SCALE && !caller.equals(v.thread())) == PICTURES,
                 "the scale tasks ran on the pool");
         Demo.check(log.size() == 2 && log.get(0).startsWith("render: ") && log.get(1).startsWith("render: "),
-                "printOnClose logged one runtime line per render, top-level and nested alike");
+                "the printer logged one runtime line per render, top-level and nested alike");
 
         Demo.say("The renderer, alone (nightly) and inside GET /gallery, logged:");
         for (String line : log) Demo.say("  " + line);
@@ -104,7 +108,6 @@ public final class NestedTraceBlocks {
         Demo.say("GET /gallery counted " + t.total(DECODE).count() + " decodes, " + PICTURES + " of them the renderer's, and "
                 + t.total(CHECK).count() + " checks.");
         Demo.respond(t);
-        t.release();
     }
 
     /** What one run of the renderer reports about itself, read from its own trace. */
@@ -129,9 +132,10 @@ public final class NestedTraceBlocks {
      */
     static final class Renderer {
         static Rendered render(ExecutorService scale, int pictures, List<String> log) throws Exception {
-            Tempo.Trace in = Tempo.trace(RENDER, RENDERER);
-            in.printOnClose(log::add, "render");
+            // A printer writes one line as it closes, top-level or nested: in Options built per call, for this log
+            Tempo.Trace in = Tempo.trace(RENDER, RENDERER.onClose(Tempo.Printer.DEFAULT.to(log::add)));
             List<Future<?>> scaled = new ArrayList<>();
+            Rendered r;
             try (in) {
                 in.phase(READ);
                 for (int i = 0; i < pictures; i++) {
@@ -145,9 +149,8 @@ public final class NestedTraceBlocks {
                 for (Future<?> f : scaled) f.get();
                 in.phase(WRITE);
                 Tempo.run(STORE, () -> Demo.io(1));
+                r = new Rendered(in.total(DECODE).count(), in.total(SCALE).count()); // its own totals, read before it closes
             }
-            Rendered r = new Rendered(in.total(DECODE).count(), in.total(SCALE).count());
-            in.release(); // returns the buffers when the renderer ran alone; inside a request it does nothing
             return r;
         }
     }

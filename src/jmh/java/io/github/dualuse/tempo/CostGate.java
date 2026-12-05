@@ -46,8 +46,8 @@ import java.util.TreeMap;
  * <li>One object per task: the task is the one allocation of its submit, drawn or cut off, and through
  * {@code Tempo.executor}, where it is also the future. Gated at the size of that object
  * (64-bit JVM, compressed oops), which carries the stamp of the scope it was submitted in: a {@code Task}
- * without a body or a {@code SupplierTask}, 56 B; a {@code RunnableTask} or {@code CallableTask}, which is
- * also its future, 64 B. Gated run on the
+ * without a body, 64 B, a {@code SupplierTask} 72 B; a {@code RunnableTask} or {@code CallableTask}, which is
+ * also its future, 80 B. Gated run on the
  * submitting thread and, in the {@code across} groups, on a thread of its own, where a group op is half
  * a task. There the worker sets up its lane of each trace once: that per-trace setup is solved out of the
  * per-task figure and held to a ceiling of its own ({@code ACROSS_SETUP}, both threads together).
@@ -87,9 +87,9 @@ import java.util.TreeMap;
 public final class CostGate {
 
     static final double NOTHING = 0.01;  // B/op: allocates nothing
-    static final double TASK = 56, RUNNABLE_TASK = 64; // B per task: exactly one object (with its scope stamp)
+    static final double TASK = 64, SUPPLIER_TASK = 72, RUNNABLE_TASK = 80; // B per task: one object (scope stamp, context, gen)
     static final double NESTED = 0;      // B per nested Trace Block: its handle and scope record are pooled
-    static final double SETUP = 1024;    // B per trace start + close + release
+    static final double SETUP = 1024;    // B per trace start + close
     static final double ACROSS_SETUP = 1024; // B per trace of the across groups: the submitter's trace and the worker's lane
     static final double ENCODE = 6 * 1024, RENDER = 24 * 1024; // B per render of the 300-span trace
     static final double SNAPSHOT_ROW = 80, HEADER_ROW = 250; // B per row of a large trace, per snapshot and per render
@@ -134,7 +134,7 @@ public final class CostGate {
             new Gate(P1, "spanLarge", Unit.PER_OP, NOTHING),
 
             new Gate(P2, "task", Unit.PER_OP, TASK + NOTHING),
-            new Gate(P2, "supplierInline", Unit.PER_OP, TASK + NOTHING),
+            new Gate(P2, "supplierInline", Unit.PER_OP, SUPPLIER_TASK + NOTHING),
             new Gate(P2, "taskInline", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "callableInline", Unit.PER_OP, RUNNABLE_TASK + NOTHING),
             new Gate(P2, "taskCutOff", Unit.PER_OP, RUNNABLE_TASK + NOTHING),

@@ -59,6 +59,7 @@ class CancelTest {
     @Test
     void cancelReturnsWhetherItWon() {
         Trace t = traced();
+        Kept tKept = Kept.of(t);
         Task a = Tempo.task(MATCH), b = Tempo.task(LOAD), c = Tempo.task(DECODE);
         clock.add(3);
         assertTrue(a.cancel());               // won: recorded as cancelled before it began
@@ -71,25 +72,25 @@ class CancelTest {
         assertFalse(c.cancel());
         Task late = Tempo.task(MATCH), released = Tempo.task(MATCH);
         t.close();
-        assertEquals(0, t.misuses());
+        assertEquals(0, tKept.misuses());
         assertEquals(lines(
                 "search 0+3",
                 "  match 0+0 cancelled handoff~3",
                 "  load 0+0 cancelled handoff~3",
                 "  decode 0+0 handoff~3",
                 "  match 3+0 handoff~0 unstarted",
-                "  match 3+0 handoff~0 unstarted"), tree(t));
-        t.release();
+                "  match 3+0 handoff~0 unstarted"), tree(tKept));
         assertTrue(late.cancel());            // released: nothing recorded, and still the cancel wins
         assertNull(late.tryBegin());
         assertSame(NOOP, released.tryBegin()); // begun after release: recorded nowhere
         assertFalse(released.cancel());
-        assertEquals(0, t.misuses());
+        assertEquals(0, tKept.misuses());
     }
 
     @Test
     void beginAfterCancelIsTheCancelsWinNotMisuseAndBeginTwiceIsMisuse() {
         Trace t = traced();
+        Kept tKept = Kept.of(t);
         Task h = Tempo.task(MATCH);
         assertTrue(h.cancel());
         assertNull(h.tryBegin());             // the hand-written early return; no AssertionError under strict
@@ -101,26 +102,27 @@ class CancelTest {
         s.close();
         assertEquals("Tempo misuse: task begun twice", assertThrows(AssertionError.class, g::tryBegin).getMessage());
         t.close();
-        assertEquals(1, t.misuses());
+        assertEquals(1, tKept.misuses());
         assertEquals(lines(
                 "search 0+0",
                 "  match 0+0 cancelled handoff~0",
-                "  load 0+0 handoff~0"), tree(t));
+                "  load 0+0 handoff~0"), tree(tKept));
 
         Trace u = Tempo.trace(SEARCH, new Options().clock(clock));
+        Kept uKept = Kept.of(u);
         Task twice = Tempo.task(LOAD);
         twice.tryBegin().close();
         assertNull(twice.tryBegin());         // not strict: counted, and the work is not done twice
         RunnableTask r = Tempo.runnable(MATCH, () -> { });
         assertNull(r.tryBegin());             // a task with a body begins when it runs
         u.close();
-        assertEquals(2, u.misuses());
-        u.release();
+        assertEquals(2, uKept.misuses());
     }
 
     @Test
     void aTaskSkipsItsBodyWhenCancelledBeforeItBegan() throws Exception {
         Trace t = traced();
+        Kept tKept = Kept.of(t);
         AtomicInteger ran = new AtomicInteger();
         RunnableTask r = Tempo.runnable(MATCH, ran::incrementAndGet);
         CallableTask<Integer> c = Tempo.callable(LOAD, ran::incrementAndGet);
@@ -140,25 +142,25 @@ class CancelTest {
         assertThrows(CancellationException.class, r::get);
         assertThrows(CancellationException.class, c::get);
         t.close();
-        assertEquals(0, t.misuses());
+        assertEquals(0, tKept.misuses());
         assertEquals(lines(
                 "search 0+4",
                 "  match 0+0 cancelled handoff~4",
                 "  load 0+0 cancelled handoff~4",
-                "  decode 0+0 cancelled handoff~4"), tree(t));
+                "  decode 0+0 cancelled handoff~4"), tree(tKept));
 
         // A won cancel holds after release too: the body still does not run.
         Trace u = traced();
+        Kept uKept = Kept.of(u);
         RunnableTask skipped = Tempo.runnable(MATCH, ran::incrementAndGet), run = Tempo.runnable(LOAD, ran::incrementAndGet);
         assertTrue(skipped.cancel());
         u.close();
-        u.release();
         skipped.run();
         assertEquals(0, ran.get());
         run.run();                            // released, not cancelled: the body runs, recorded nowhere
         assertEquals(1, ran.get());
         assertNull(run.get());
-        assertEquals(0, u.misuses());
+        assertEquals(0, uKept.misuses());
     }
 
     @Test
@@ -166,6 +168,7 @@ class CancelTest {
         ThreadPoolExecutor pool = pool(1);
         try {
             Trace t = traced();
+            Kept tKept = Kept.of(t);
             CountDownLatch running = new CountDownLatch(1), finish = new CountDownLatch(1);
             AtomicInteger ran = new AtomicInteger();
             List<CallableTask<Integer>> tasks = new ArrayList<>();
@@ -193,13 +196,13 @@ class CancelTest {
             assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
             assertEquals(1, ran.get());
             t.close();
-            assertEquals(0, t.misuses());
+            assertEquals(0, tKept.misuses());
             assertEquals(lines(
                     "search 0+0",
                     "  match 0+0 handoff~0 @worker index=0",
                     "  match 0+0 cancelled handoff~0 index=1",
                     "  match 0+0 cancelled handoff~0 index=2",
-                    "  match 0+0 cancelled handoff~0 index=3"), tree(t));
+                    "  match 0+0 cancelled handoff~0 index=3"), tree(tKept));
         } finally {
             pool.shutdownNow();
         }
@@ -257,6 +260,7 @@ class CancelTest {
             for (int round = 0; round < rounds; round++) {
                 boolean traced = round % 4 != 3;
                 Trace t = traced ? Tempo.trace(SEARCH, strict().clock(Tempo.SYSTEM_CLOCK).limit(2 * tasks)) : null;
+                Kept tKept = Kept.of(t);
                 AtomicIntegerArray ran = new AtomicIntegerArray(tasks), cancelled = new AtomicIntegerArray(tasks);
                 AtomicInteger started = new AtomicInteger();
                 List<Task> pending = new ArrayList<>();
@@ -302,9 +306,9 @@ class CancelTest {
                     continue;
                 }
                 t.close();
-                assertEquals(0, t.misuses(), "round " + round);
+                assertEquals(0, tKept.misuses(), "round " + round);
                 int[] record = new int[tasks]; // 1 ran, 2 cancelled before it began
-                t.forEachSpan(v -> {
+                tKept.forEachSpan(v -> {
                     if (v.name() != MATCH) return;
                     assertTrue(v.handoff() && !v.neverStarted(), "every task began or was cancelled");
                     int n = (int) v.longAttribute(0);
@@ -320,7 +324,6 @@ class CancelTest {
                     if (cancelled.get(n) == 1) won++;
                     else lost++;
                 }
-                t.release();
             }
             assertTrue(won > 0 && lost > 0, won + " cancels won, " + lost + " lost"); // both sides of the race were taken
             assertTrue(untracedWon > 0 && untracedLost > 0, untracedWon + " untraced tasks stopped, " + untracedLost + " ran");

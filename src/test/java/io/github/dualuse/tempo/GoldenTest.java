@@ -166,11 +166,19 @@ class GoldenTest {
         }
 
         /**
-         * {@link Trace#toHeader()} on thread 0 at {@code us}; the trace's {@link Trace#toLink(String)} and its
-         * snapshot render the same value.
+         * {@link Trace#toHeader()} of the open trace on thread 0 at {@code us}; the trace's {@link
+         * Trace#toLink(String)} and its snapshot render the same value.
          */
         String render(long us, Trace t) {
-            Object[] r = on(0, us, () -> new Object[] {t.toHeader(), t.toLink(Tempo.Link.DEFAULT_LINK_BASE), t.snapshot()});
+            return render(on(0, us, () -> new Object[] {t.toHeader(), t.toLink(Tempo.Link.DEFAULT_LINK_BASE), t.snapshot()}));
+        }
+
+        /** {@link #render(long, Trace)} of a trace that has closed, as it closed. */
+        String render(long us, Kept k) {
+            return render(on(0, us, () -> new Object[] {k.toHeader(), k.toLink(Tempo.Link.DEFAULT_LINK_BASE), k.snapshot()}));
+        }
+
+        private String render(Object[] r) {
             String header = (String) r[0];
             try {
                 assertEquals(header, LinkTest.unpack((String) r[1], Tempo.Link.DEFAULT_LINK_BASE));
@@ -206,8 +214,9 @@ class GoldenTest {
     void singleRoot() {
         try (Script s = new Script("single-root")) {
             Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options()));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             s.run(0, 1500, t::close);
-            assertHeader("single-root", golden("single-root"), s.render(1500, t));
+            assertHeader("single-root", golden("single-root"), s.render(1500, kept));
         }
     }
 
@@ -218,6 +227,7 @@ class GoldenTest {
                 mean = Tempo.name("mean"), skew = Tempo.name("skew");
         try (Script s = new Script("attributes")) {
             Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options()));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span root = t;
             s.run(0, 0, () -> root.set(K, 10).set(offset, -42).set(zero, 0));
             Span index = s.on(0, 100, () -> root.span(INDEX).set(hits, 9007199254740991L).set(ratio, 0.5).set(delta, -0.25));
@@ -226,7 +236,7 @@ class GoldenTest {
                     .set(threshold, 0.000001).set(mean, 123456.789).set(skew, -3.141593).set(INDEX, 3));
             s.run(0, 9200, rerank::close);
             s.run(0, 10000, t::close);
-            assertHeader("attributes", golden("attributes"), s.render(10000, t));
+            assertHeader("attributes", golden("attributes"), s.render(10000, kept));
         }
     }
 
@@ -234,6 +244,7 @@ class GoldenTest {
     void handoff() {
         try (Script s = new Script("handoff")) {
             Trace t = s.cpu(-1).on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(true)));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span root = t;
             Span describe = s.cpu(0).on(0, 50, () -> root.span(DESCRIBE).cpu());
             Task infer1 = s.on(0, 100, () -> Tempo.task(INFER)), infer2 = s.on(0, 140, () -> Tempo.task(INFER));
@@ -263,7 +274,7 @@ class GoldenTest {
             s.cpu(2950).run(1, 37207, m2::close);
             s.run(0, 39100, rerank::close);
             s.cpu(-1).run(0, 40000, t::close);
-            assertHeader("handoff", golden("handoff"), s.render(40000, t));
+            assertHeader("handoff", golden("handoff"), s.render(40000, kept));
         }
     }
 
@@ -271,6 +282,7 @@ class GoldenTest {
     void handoffNotRun() {
         try (Script s = new Script("handoff-not-run")) {
             Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(true)));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span rerank = s.on(0, 1000, () -> t.span(RERANK));
             Task a = s.on(0, 1010, () -> Tempo.task(LOAD)), b = s.on(0, 1020, () -> Tempo.task(LOAD)),
                     c = s.on(0, 1030, () -> Tempo.task(LOAD)), d = s.on(0, 1040, () -> Tempo.task(LOAD));
@@ -289,7 +301,7 @@ class GoldenTest {
             Span encode = s.on(0, 28100, () -> t.span(ENCODE));
             s.run(0, 29600, encode::close);
             s.run(0, 30000, t::close);
-            assertHeader("handoff-not-run", golden("handoff-not-run"), s.render(30000, t));
+            assertHeader("handoff-not-run", golden("handoff-not-run"), s.render(30000, kept));
         }
     }
 
@@ -302,6 +314,7 @@ class GoldenTest {
         Name snake = Tempo.name("snake_case");
         try (Script s = new Script("names")) {
             Trace t = s.on(0, 0, () -> Tempo.trace(GET_SEARCH, s.options().cpu(false)));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span root = t;
             s.run(0, 0, () -> root.set(Tempo.name("bytes read"), 512).set(snake, 1));
             Span grosse = s.on(0, 10, () -> root.span(Tempo.name("Größe")));
@@ -319,7 +332,7 @@ class GoldenTest {
                 s.run(0, 3400 + 100 * i, x::close);
             }
             s.run(0, 9000, t::close);
-            assertHeader("names", closest, s.render(9000, t));
+            assertHeader("names", closest, s.render(9000, kept));
         }
     }
 
@@ -335,6 +348,7 @@ class GoldenTest {
                 + "/24.2s.7ps@3~0/27.7sk.asw;e=a";
         try (Script s = new Script("threads")) {
             Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(false)));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span root = t;
             Span decode = s.on(0, 10, () -> root.span(DECODE));
             s.run(0, 4010, decode::close);
@@ -360,7 +374,7 @@ class GoldenTest {
             s.run(0, 48400, match::close);
             s.run(0, 49200, index::close);
             s.run(0, 50000, t::close);
-            assertHeader("threads", closest, s.render(50000, t));
+            assertHeader("threads", closest, s.render(50000, kept));
         }
     }
 
@@ -382,6 +396,7 @@ class GoldenTest {
                 rows = Tempo.name("rows");
         try (Script s = new Script("phases")) {
             Trace t = s.on(0, 0, () -> Tempo.trace(batch, s.options().cpu(false)));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span root = t;
             s.run(0, 100, () -> root.phase(parse).set(rows, 1200));
             Span r = s.on(0, 150, () -> root.span(read));
@@ -408,7 +423,7 @@ class GoldenTest {
             String phases = "v1;w=mwevdy54;T=http-3:pool-1;N=PUT_%2Fbatch:parse:read:store:flush:compress:write:verify::"
                     + "open:copy:replay:fetch:apply:check:rows;S=00.0.2bc:f=1200/11.2s.dw^p/12.1e.ku/13.ci.xc^p/14.9q.18g@1~1e"
                     + "/25.1e.dw^p/26.dw.uk^p/17.nm.p0^p/18.2s.dw^f/29.0.2s^p/2a.2s.b4^p/1b.nm.14/2c.0.u^p/2d.u.a^p/1e.2s.1e^mp;e=f";
-            assertHeader("phases", phases, s.render(3000, t));
+            assertHeader("phases", phases, s.render(3000, kept));
             assertEquals(golden("phases").replace("00.0.2bc/11.2s.dw^p:f=1200", "00.0.2bc:f=1200/11.2s.dw^p")
                     .replace("18.2s.dw/", "18.2s.dw^f/").replace("2a.2s.b4^fp", "2a.2s.b4^p"), phases); // the vector, but for those two
             WireDecoder.decode(phases);
@@ -434,6 +449,7 @@ class GoldenTest {
                 + "/zz.0.1oak^p/310.1osw.1e/411.5.k/411.p.a/112.1tic.2bc/213.a.28k;e=15";
         try (Script s = new Script("deep-nesting")) {
             Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options()));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span[] level = new Span[35];
             level[0] = t;
             level[1] = s.on(0, 100, () -> level[0].span(DESCRIBE));
@@ -456,7 +472,7 @@ class GoldenTest {
             s.run(0, 87910, deflate::close);
             s.run(0, 88000, encode::close);
             s.run(0, 90000, t::close);
-            assertHeader("deep-nesting", closest, s.render(90000, t));
+            assertHeader("deep-nesting", closest, s.render(90000, kept));
         }
     }
 
@@ -507,6 +523,7 @@ class GoldenTest {
     void searchExampleRecordedInFull() {
         try (Script s = new Script("search-example")) {
             Trace t = s.cpu(-1).on(0, 0, () -> Tempo.trace(GET_SEARCH, s.options().cpu(true).limit(Integer.MAX_VALUE)));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span root = t;
             Span decode = s.on(0, 120, () -> root.span(DECODE));
             s.run(0, 8420, decode::close);
@@ -573,18 +590,17 @@ class GoldenTest {
                 + "/26.15e.go@3~b4/27.1dc.334@2~o*334/27.35w.334@2~o*334/27.1mc.334@1~o*334/27.1jk.334@2~o*334"
                 + "/27.208.334@1~o*334/27.15o.334@2~o*334/27.2e4.334@1~o*334/27.rs.334@2~o*334/27.2us.1mc@1~o*1mc"
                 + "/18.26l6.1jk;e=2b";
-            assertEquals(full, s.render(184200, t));
+            assertEquals(full, s.render(184200, kept));
             assertEquals(1538, full.length());
             assertEquals(83, ((List<?>) WireDecoder.decode(full).get("spans")).size());
-            assertEquals(0, t.cutOff() + t.dropped());
+            assertEquals(0, kept.cutOff() + kept.dropped());
             String fit = "v1;w=mwevdy2z;x=22.0;T=http-7:cpu-1:io-1;N="
                 + "GET_%2Fsearch:decode:describe:fingerprint:index:rerank:load:match:encode:k:score;S="
                 + "00.0.3y4o/11.3c.6ek/12.6fe.vsg*uxw/13.a.ho4@1~8m*gz4/14.vtk.nj8:9=40/15.nkm.26js"
                 + "/26.1e.1adg@2~1f9.b4*1mc+11.go.4pg.1ly4.0/26.a.5pk@2~4s8^f/27.4ry.794@1~k*77q:a=0.83"
                 + "/27.5sc.3cog@_~pf.1o*3c28+11.1mc.794.1t4g.1928/18.26l6.1jk;e=b";
-            assertEquals(fit, s.on(0, 184200, () -> t.toHeader(415)));
+            assertEquals(fit, s.on(0, 184200, () -> kept.toHeader(415)));
             assertEquals(352, fit.length());
-            t.release();
         }
     }
 
@@ -593,13 +609,14 @@ class GoldenTest {
     void fallback() {
         try (Script s = new Script("fallback")) {
             Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().headerBytes(255)));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             for (int i = 0; i < 100; i++) {
                 Span x = s.on(0, 100 + 1000 * i, () -> t.span(LOAD));
                 s.run(0, 600 + 1000 * i, x::close);
             }
             s.run(0, 207126, t::close);
-            assertHeader("fallback", golden("fallback"), s.render(207126, t));
-            Tempo.Snapshot snap = t.snapshot();
+            assertHeader("fallback", golden("fallback"), s.render(207126, kept));
+            Tempo.Snapshot snap = kept.snapshot();
             String full = Tempo.Header.of(snap, 1 << 16);
             assertEquals(939, full.length());
             assertEquals(full, Tempo.Header.of(snap, 939));

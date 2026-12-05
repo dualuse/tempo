@@ -114,7 +114,7 @@ public final class ScopeStress {
         public void arbiter(III_Result r) {
             r.r1 = (int) ctx.total(M.id).count();
             r.r2 = (int) ctx.total(M.id, lane.stopRecord(1)).count();
-            r.r3 = ctx.misuses.get();
+            r.r3 = ctx.misuses();
         }
     }
 
@@ -156,7 +156,58 @@ public final class ScopeStress {
         public void arbiter(III_Result r) {
             r.r1 = (int) ctx.total(M.id).count();
             r.r2 = (int) ctx.total(M.id, lane.stopRecord(1)).count();
-            r.r3 = ctx.misuses.get();
+            r.r3 = ctx.misuses();
+        }
+    }
+
+    /**
+     * A worker runs a task of trace A, whose body records one span X, while the owner closes A and starts
+     * trace B in the same pooled context, with the same pooled lane. The task records in A or nothing; B
+     * never shows its rows, its queue wait, its credits or a misuse. Result: X counted in B; B's registry
+     * holds its root lane alone (1); B's limit untouched, no wait and no misuse in B (1).
+     */
+    @JCStressTest
+    @Outcome(id = "0, 1, 1", expect = ACCEPTABLE, desc = "B untouched by the straggler")
+    @Outcome(expect = FORBIDDEN, desc = "B shows the straggler's rows, total, credits, lane or misuse")
+    @State
+    public static class StragglerVsReuse {
+        final Tempo.Options options = new Tempo.Options().clock(new AtomicLong()::incrementAndGet).cpu(false);
+        final Tempo.ThreadSlot slot = new Tempo.ThreadSlot();
+        final Tempo.Context ctx = slot.takeContext();
+        final Tempo.Lane root;
+        final Tempo.RunnableTask task;
+
+        {
+            ctx.start(options, 0);
+            root = slot.takeLane(ctx, ctx.gen);
+            ctx.register(root, root.gen);
+            ctx.scope.lane = root;
+            root.openRoot(N, 0, -1);
+            task = new Tempo.RunnableTask(root, N, () -> Tempo.span(X).close());
+        }
+
+        @Actor
+        public void owner() {
+            root.close(0); // A closes: its context and lane go back to the slot
+            Tempo.Context b = slot.takeContext();
+            b.start(options, 0);
+            Tempo.Lane l = slot.takeLane(b, b.gen);
+            b.register(l, l.gen);
+            b.scope.lane = l;
+            l.openRoot(N, 0, -1);
+        }
+
+        @Actor
+        public void worker() {
+            task.run();
+        }
+
+        @Arbiter
+        public void arbiter(III_Result r) {
+            r.r1 = (int) ctx.total(X.id).count(); // ctx is B's now: the slot's one context
+            r.r2 = ctx.count();
+            r.r3 = ctx.unspent() == options.limit && ctx.total(N.id).waitSum() == 0 && ctx.misuses() == 0
+                    && (int) ctx.lanesById()[0].committed() == 0 ? 1 : 0; // B's lane: its root's row, no event
         }
     }
 }

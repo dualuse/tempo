@@ -18,7 +18,7 @@ import java.util.Locale;
  * Spans opened during a step stay children of the job. A checksum library that times itself
  * hands over its {@code System.nanoTime()} readings, and {@code add} puts what they measured into the
  * job's totals. The archive
- * step is an unnamed span ({@code Tempo.span()}), labelled only by its phases. {@code printOnClose}
+ * step is an unnamed span ({@code Tempo.span()}), labelled only by its phases. a {@code Tempo.Printer} in {@code Options.onClose}
  * writes the old log line, {@code forEachTop} reads the steps back.
  *
  * <pre>
@@ -47,12 +47,16 @@ public final class StopwatchSteps {
     public static void main(String[] args) throws Exception {
         List<String> log = new ArrayList<>(); // stands in for the job's logger
         Checksum checksum = new Checksum();
-        Tempo.Trace t = Tempo.trace(IMPORT, Tempo.Options.DEFAULTS.strict(true));
-        // The old stopwatch logged one line at the end of the job; this does the same when the trace closes.
-        t.printOnClose(line -> {
+        // The old stopwatch logged one line at the end of the job; a Printer does the same when the trace
+        // closes, and the report reads the finished trace there too, while it is still readable.
+        Tempo.Printer printer = Tempo.Printer.DEFAULT.to(line -> {
             log.add(line);
             Demo.say(line);
-        }, "import");
+        });
+        Tempo.Trace t = Tempo.trace(IMPORT, Tempo.Options.DEFAULTS.strict(true).onClose(trace -> {
+            printer.accept(trace);
+            report(trace, log, checksum);
+        }));
 
         try (t) {
             // Fetch runs from here to done(FETCH). The trace is the job's span, so its phases are the job's
@@ -97,6 +101,10 @@ public final class StopwatchSteps {
                 Demo.io(3);
             }
         } // the root closes here, and the log line is written
+    }
+
+    /** Reads the finished job back as its trace closes: the steps, the headers, and what the checks claim. */
+    static void report(Tempo.Trace t, List<String> log, Checksum checksum) {
 
         // forEachTop walks the steps: the same numbers the Runtime header prints.
         List<String> steps = new ArrayList<>();
@@ -126,7 +134,7 @@ public final class StopwatchSteps {
                         && serverTiming.contains(", total;dur="),
                 "Server-Timing lists the same steps by name, then the total: " + serverTiming);
         Demo.check(log.size() == 1 && log.get(0).startsWith("import: ") && log.get(0).contains("s (parse)"),
-                "printOnClose logged one line, prefixed import: " + log);
+                "the printer logged one line, prefixed import: " + log);
 
         Demo.check(Demo.count(t, v -> (v.name() == DOWNLOAD || v.name() == UNPACK) && v.parent() == 0) == 2,
                 "download and unpack, opened during the fetch phase, are children of the job");
@@ -152,8 +160,6 @@ public final class StopwatchSteps {
                 "the unnamed span has the empty name and two phases, compress and copy, to label it");
         Demo.check(t.total(COMPRESS).count() == 1 && t.total(STORE).count() == 1,
                 "phases count towards the totals of their names");
-
-        t.release();
     }
 
     /** Download the file; it opens its span under whatever span its caller has open. */

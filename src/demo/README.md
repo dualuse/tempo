@@ -72,8 +72,8 @@ totals, headers, nested Trace Blocks), and the complex ones combine them into a 
 
 | Demo | What it teaches | Tempo API it introduces |
 |---|---|---|
-| `FirstTrace` | One request recorded as a trace: spans opened with static calls, a nested span, a number on a span, the four response headers. | `Tempo.trace`, `Options.strict`, `Tempo.span` / `run` / `call`, `Span.set`, `Trace.forEachSpan`, `release` |
-| `StopwatchSteps` | A job that used to time itself with a stopwatch: phases named before or after they run, times a library measured itself from `System.nanoTime()` readings added to the totals, an unnamed span labelled by its phases, and the `Runtime` and `Server-Timing` headers from the phases. | `phase`, `done` / `done(name)`, `Span.add`, `Tempo.span()`, `printOnClose`, `forEachTop`, `toRuntime`, `toServerTiming` |
+| `FirstTrace` | One request recorded as a trace: spans opened with static calls, a nested span, a number on a span, the four response headers. | `Tempo.trace`, `Options.strict`, `Tempo.span` / `run` / `call`, `Span.set`, `Trace.forEachSpan`, `Options.onClose` |
+| `StopwatchSteps` | A job that used to time itself with a stopwatch: phases named before or after they run, times a library measured itself from `System.nanoTime()` readings added to the totals, an unnamed span labelled by its phases, and the `Runtime` and `Server-Timing` headers from the phases. | `phase`, `done` / `done(name)`, `Span.add`, `Tempo.span()`, `Options.onClose` with a `Tempo.Printer`, `forEachTop`, `toRuntime`, `toServerTiming` |
 | `AttributesAndFailures` | Numbers on spans, failed and cancelled work, shared code that opens its own span or annotates its caller's span, and what happens to a span left open. | long and double attributes, `fail`, `cancel`, `Tempo.current`, `Tempo.NOOP`, healed misuse (`m`) versus `strict` |
 
 ### Medium: one concept each
@@ -83,8 +83,8 @@ totals, headers, nested Trace Blocks), and the complex ones combine them into a 
 | `LimitAndCutOff` | The limit as a safety net, the same for every request: a hot loop drawn whole and folded into the header at output, 3,000 bytes or more when the client asks for it, a runaway loop cut off past the limit, and totals that count every span whatever the trace drew. | `Options.limit`, `Options.headerBytes`, `Trace.cutOff`, `Trace.total`, `Total.mean`, `x=` |
 | `WorkerPool` | Work submitted to thread pools: queue wait, CPU time per task, a blocking join, and the ways a task ends without running on the pool (caller-runs, rejected, cancelled through its future by an early exit). | `Tempo.executor`, `Future.cancel`, `waiting`, `Tempo.current` in a task, `Options.cpu` |
 | `MetricsAndTotals` | Spans that also feed a service's metrics once the trace is done, totals of spans and of pool tasks, with the tasks' queue wait, and a measurement taken elsewhere. | `Trace.forEachSpan`, `Trace.total` (`count`, `mean`, `waitSum`, `waitMax`), `Span.add`, `Trace.elapsedNanos` |
-| `ResponseHeaders` | Getting a trace out of a service: four headers under one byte limit, a link to a self-hosted viewer, reading a trace in code. | `toHeader(maxBytes)`, `toLink(base)`, `snapshot`, `x=folded.dropped` |
-| `NestedTraceBlocks` | A component that starts its own trace, run alone by a nightly job and inside a request: as a nested Trace Block of the request it keeps its own totals and settings (all but the limit, which is the request's), its tasks on a pool included, and logs the same report either way. | `Tempo.trace` inside a trace as a nested Trace Block, its `total`, a shared immutable `Options` constant (`strict`), `printOnClose` |
+| `ResponseHeaders` | Getting a trace out of a service: four headers under one byte limit, a link to a self-hosted viewer, reading a trace in code. | `toHeader(maxBytes)`, `toLink(base)`, `Options.onClose`, `x=folded.dropped` |
+| `NestedTraceBlocks` | A component that starts its own trace, run alone by a nightly job and inside a request: as a nested Trace Block of the request it keeps its own totals and settings (all but the limit, which is the request's), its tasks on a pool included, and logs the same report either way. | `Tempo.trace` inside a trace as a nested Trace Block, its `total`, a shared immutable `Options` constant (`strict`), `Options.onClose` with a `Tempo.Printer` |
 
 ### Complex: a service
 

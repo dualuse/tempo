@@ -53,6 +53,7 @@ class LifetimeTest {
     @Test
     void aSnapshotStaysCompleteAfterReleaseAndTheReuseOfItsChunks() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts().limit(2));
+        Kept tKept = Kept.of(t);
         Span s = t.set(BYTES, 7);
         s.phase(DECODE);
         s.span(LOAD).close();
@@ -72,7 +73,7 @@ class LifetimeTest {
         clock.add(5);
         open.close();
         t.close();
-        Snapshot snap = t.snapshot();
+        Snapshot snap = tKept.snapshot();
         String expected = lines(
                 "search 0+12 bytes=7",
                 "  decode 0+2 phase",
@@ -82,9 +83,7 @@ class LifetimeTest {
                 "search 0+7 open bytes=7",
                 "  decode 0+2 phase",
                 "  load 0+0"), tree(early));
-        t.release();
-        t.release();
-        assertEquals("", tree(t));
+        assertEquals("", tree(t)); // the closed trace's handle reads empty
         assertEquals("", tree(t.snapshot()));
         assertEquals(0, t.total(LOAD).count());
         assertEquals(0, t.elapsedNanos());
@@ -97,7 +96,6 @@ class LifetimeTest {
         assertEquals("count=3 sum=5 mean=1 min=0 max=5 waitSum=0 waitMax=0", snap.total(LOAD).toString());
         assertEquals(3, snap.dropped()); // the load, the match and the nested Trace Block cut off
         assertEquals(3, snap.cutOff());
-        other.release();
     }
 
     @Test
@@ -110,24 +108,22 @@ class LifetimeTest {
                 for (int i = 0; i < 1_000; i++) w.span(LOAD).set(BYTES, i).close();
             }
         }));
-        t.close();
         Retained before = Retained.of(t);
         assertEquals(12, before.count(Tempo.Rows.class));
-        t.release();
+        t.close();
         Retained after = Retained.of(t);
         for (Tempo.Lane l : t.ctx().lanesById()) assertTrue(l.retired());
         assertEquals(0, after.count(Tempo.Rows.class), after.toString());
-        assertEquals(0, after.count(Tempo.Events.class), after.toString());
-        assertTrue(after.bytes <= 16 * 1024, "released trace of two lanes: " + after);
+        assertEquals(0, after.count(Tempo.Events.class), after.toString()); // what it still reaches is pooled, without chunks
         assertTrue(before.bytes > 100 * 1024, "before release: " + before);
     }
 
     /**
-     * Pool threads serve 1,000 traces, half of them released, half left to the GC; afterwards no idle
-     * thread holds more than 16 KB through its slot.
+     * Pool threads serve 1,000 traces; afterwards no idle thread holds a chunk through its slot, only its pooled
+     * lanes with their handles, records and directories, and the contexts they reference, pooled too.
      */
     @Test
-    void anIdlePoolThreadRetainsAtMost16KB() throws Exception {
+    void anIdlePoolThreadRetainsNoChunk() throws Exception {
         int threads = 4;
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
@@ -141,7 +137,6 @@ class LifetimeTest {
                 }
                 for (Future<?> f : fs) f.get();
                 t.close();
-                if (k % 2 == 0) t.release();
             }
             CyclicBarrier all = new CyclicBarrier(threads);
             List<Future<Retained>> slots = new ArrayList<>();
@@ -153,8 +148,7 @@ class LifetimeTest {
             }
             for (Future<Retained> f : slots) {
                 Retained r = f.get();
-                assertTrue(r.bytes <= 16 * 1024, r.toString());
-                assertEquals(0, r.count(Tempo.Lane.class), r.toString());
+                assertEquals(0, r.count(Tempo.Rows.class) + r.count(Tempo.Events.class), r.toString()); // no chunk: all back in the pools
             }
         } finally {
             pool.shutdown();
@@ -249,6 +243,7 @@ class LifetimeTest {
             for (int k = 0; k < traces && failed.get() == null; k++) {
                 long stamp = k;
                 Trace t = Tempo.trace(SEARCH, new Options().limit(64));
+                Kept tKept = Kept.of(t);
                 t.set(STAMP, stamp);
                 recent.set(k % recent.length(), t);
                 List<Future<?>> fs = new ArrayList<>();
@@ -268,11 +263,10 @@ class LifetimeTest {
                 });
                 fs.get(0).get(); // the rest straggle past the release
                 t.close();
-                Snapshot snap = t.snapshot();
+                Snapshot snap = tKept.snapshot();
                 assertEquals(stamp, oneStamp(snap));
                 kept.add(snap);
                 records.add(count(snap));
-                t.release();
                 all.addAll(fs);
                 RunnableTask old = previous; // released before this trace's tasks ran on the pool
                 if (old != null) {
@@ -325,6 +319,7 @@ class LifetimeTest {
     void aLaneFoundIdleWasCopiedComplete() throws Exception {
         for (int round = 0; round < 4; round++) {
             Trace t = Tempo.trace(SEARCH);
+            Kept tKept = Kept.of(t);
             int n = 3_000;
             Task[] hs = new Task[n];
             for (int i = 0; i < n; i++) hs[i] = Tempo.task(MATCH);
@@ -373,8 +368,7 @@ class LifetimeTest {
             reader.join();
             t.close();
             if (failed.get() != null) throw new AssertionError(failed.get());
-            assertEquals(0, t.misuses() + t.dropped());
-            t.release();
+            assertEquals(0, tKept.misuses() + tKept.dropped());
         }
     }
 
@@ -406,7 +400,6 @@ class LifetimeTest {
             assertTrue(Tempo.Shape.of(l, idle).live);
             assertFalse(Tempo.Shape.of(l).live);
             t.close();
-            t.release();
             assertNull(Tempo.Shape.of(l));
         } finally {
             pool.shutdown();
@@ -436,7 +429,6 @@ class LifetimeTest {
                     return s != NOOP;
                 });
                 go.set(true);
-                t.release();
                 if (task.get()) begun++;
                 else refused++;
                 for (Tempo.Lane l : t.ctx().lanesById()) {

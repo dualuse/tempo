@@ -49,32 +49,30 @@ public final class LimitAndCutOff {
     static final int LIMIT = 2_000, COARSE_BYTES = 3_000, DETAILED_BYTES = 16_000;
 
     public static void main(String[] args) throws Exception {
-        Tempo.Trace coarse = serve("q=desk+lamp");
-        Tempo.Trace detailed = serve("q=desk+lamp&tempo=1");
-        Tempo.Trace runaway = serve("q=*");
+        Served coarse = serve("q=desk+lamp");
+        Served detailed = serve("q=desk+lamp&tempo=1");
+        Served runaway = serve("q=*");
 
-        String thread = Thread.currentThread().getName();
-        for (Tempo.Trace t : new Tempo.Trace[] {coarse, detailed, runaway}) {
-            Demo.check(Demo.count(t, v -> !thread.equals(v.thread()) || v.misuse() || v.healed()) == 0,
-                    "every span ran on " + thread + " and was used correctly");
-            Tempo.Total score = t.total(SCORE);
-            Demo.check(score.count() == candidates(t) && score.mean() == score.sum() / score.count()
+        for (Served t : new Served[] {coarse, detailed, runaway}) {
+            Demo.check(t.misused == 0, "every span ran on the request thread and was used correctly");
+            Tempo.Total score = t.score;
+            Demo.check(score.count() == t.candidates && score.mean() == score.sum() / score.count()
                             && score.min() <= score.mean() && score.mean() <= score.max(),
                     "total(score) counts all " + score.count() + " scores, drawn or cut off, and its mean is their sum over their count");
         }
-        for (Tempo.Trace t : new Tempo.Trace[] {coarse, detailed}) {
-            Demo.check(t.cutOff() == 0 && Demo.count(t, SCORE) == 2 * CANDIDATES_PER_TERM && Demo.count(t, ENCODE) == 1,
+        for (Served t : new Served[] {coarse, detailed}) {
+            Demo.check(t.cutOff == 0 && t.scoreRows == 2 * CANDIDATES_PER_TERM && t.encodeRows == 1,
                     "within the safety net nothing is cut off: every score is a row, and encode too");
         }
-        String coarseHeader = coarse.toHeader(), detailedHeader = detailed.toHeader();
+        String coarseHeader = coarse.header, detailedHeader = detailed.header;
         Demo.check(Demo.bytes(coarseHeader) <= COARSE_BYTES && Demo.folded(coarseHeader) > 0 && Demo.dropped(coarseHeader) == 0,
                 "the coarse header fits " + COARSE_BYTES + " bytes: the ladder folds score rows at output (x=), none were cut off");
         Demo.check(Demo.bytes(detailedHeader) <= DETAILED_BYTES && Demo.folded(detailedHeader) < Demo.folded(coarseHeader)
                         && coarseHeader.length() < detailedHeader.length(),
                 "the detailed header, " + DETAILED_BYTES + " bytes at most, carries more of the same rows");
         checkCutOff(runaway);
-        Demo.check(rankHas(coarse, CANDIDATES) && !rankHas(coarse, P99), "coarse: rank has candidates, but p99 was not computed");
-        Demo.check(rankHas(detailed, P99), "detailed: rank has p99");
+        Demo.check(coarse.hasCandidates && !coarse.hasP99, "coarse: rank has candidates, but p99 was not computed");
+        Demo.check(detailed.hasP99, "detailed: rank has p99");
 
         Demo.say("Three requests through the same handler (Tempo-Timing bytes, folded at output, rows, score rows, cut off):");
         story("q=desk+lamp          ", coarse);
@@ -82,21 +80,26 @@ public final class LimitAndCutOff {
         story("q=*                  ", runaway);
         Demo.say("The output decides what a response carries; the limit only caps the runaway, whose encode is cut off.");
         Demo.say(String.format(Locale.ROOT, "Every trace counts all its scores, drawn or not: mean %.1f us, %.1f us, %.1f us.",
-                coarse.total(SCORE).mean() / 1e3, detailed.total(SCORE).mean() / 1e3, runaway.total(SCORE).mean() / 1e3));
+                coarse.score.mean() / 1e3, detailed.score.mean() / 1e3, runaway.score.mean() / 1e3));
 
         Demo.say("The response to the first request:");
-        Demo.respond(coarse);
+        Demo.respond(coarse.runtime, coarse.serverTiming, coarse.header, coarse.link);
     }
 
-    /** The filter in front of every handler: it picks the options, then starts the trace (lenient: strict throws past the limit). */
-    static Tempo.Trace serve(String query) {
+    /**
+     * The filter in front of every handler: it picks the options, then starts the trace (lenient: strict throws
+     * past the limit). What the demo reads of the trace, read as it closes.
+     */
+    static Served serve(String query) {
         boolean detail = "1".equals(param(query, "tempo")); // a real service honours it for trusted callers only
-        Tempo.Options options = Tempo.Options.DEFAULTS.limit(LIMIT).headerBytes(detail ? DETAILED_BYTES : COARSE_BYTES);
-        Tempo.Trace t = Tempo.trace(SEARCH, options);
-        try (t) {
+        String thread = Thread.currentThread().getName();
+        Served[] served = new Served[1];
+        Tempo.Options options = Tempo.Options.DEFAULTS.limit(LIMIT).headerBytes(detail ? DETAILED_BYTES : COARSE_BYTES)
+                .onClose(t -> served[0] = new Served(t, thread));
+        try (Tempo.Trace t = Tempo.trace(SEARCH, options)) {
             search(query, detail);
         }
-        return t;
+        return served[0];
     }
 
     /** The handler. Nothing in it depends on the options except the p99, which only a request that opted in pays for. */
@@ -139,35 +142,50 @@ public final class LimitAndCutOff {
 
     // ------------------------------------------------------------------ reading the traces back
 
-    /** The scores the handler ran, as its rank span says. */
-    private static long candidates(Tempo.Trace t) {
-        return Demo.attribute(t, RANK, CANDIDATES);
+    /** What the demo reads of one request's trace, as it closes: its response and what the checks compare. */
+    static final class Served {
+        final String header, runtime, serverTiming, link;
+        final int spans, scoreRows, encodeRows, cutOff, misused;
+        final long candidates; // the scores the handler ran, as its rank span says
+        final Tempo.Total score, encode;
+        final boolean hasCandidates, hasP99;
+
+        Served(Tempo.Trace t, String thread) {
+            header = t.toHeader();
+            runtime = t.toRuntime(3);
+            serverTiming = t.toServerTiming();
+            link = t.toLink();
+            spans = Demo.count(t, v -> true);
+            scoreRows = Demo.count(t, SCORE);
+            encodeRows = Demo.count(t, ENCODE);
+            cutOff = t.cutOff();
+            misused = Demo.count(t, v -> !thread.equals(v.thread()) || v.misuse() || v.healed());
+            candidates = Demo.attribute(t, RANK, CANDIDATES);
+            score = t.total(SCORE);
+            encode = t.total(ENCODE);
+            hasCandidates = rankHas(t, CANDIDATES);
+            hasP99 = rankHas(t, P99);
+        }
     }
 
     /** The runaway: the limit's rows, the rest of the score loop and encode cut off: in the totals, not drawn. */
-    private static void checkCutOff(Tempo.Trace t) {
-        int rootId = 0;
-        long[] rows = {0};
-        t.forEachSpan(v -> {
-            if (v.id() != rootId) rows[0]++;
-        });
-        Demo.check(rows[0] == LIMIT, "runaway: exactly the limit of " + LIMIT + " spans are rows under the root");
-        Demo.check(t.total(SCORE).count() == ALL_DOCUMENTS && Demo.count(t, SCORE) < ALL_DOCUMENTS,
+    private static void checkCutOff(Served t) {
+        Demo.check(t.spans - 1 == LIMIT, "runaway: exactly the limit of " + LIMIT + " spans are rows under the root");
+        Demo.check(t.score.count() == ALL_DOCUMENTS && t.scoreRows < ALL_DOCUMENTS,
                 "runaway: the totals count all " + ALL_DOCUMENTS + " scores, the rows fewer");
-        Demo.check(Demo.count(t, ENCODE) == 0 && t.total(ENCODE).count() == 1, "runaway: encode, past the limit, is cut off and counted");
-        Demo.check(t.cutOff() == cutOff(t) && Demo.dropped(t.toHeader()) == cutOff(t),
+        Demo.check(t.encodeRows == 0 && t.encode.count() == 1, "runaway: encode, past the limit, is cut off and counted");
+        Demo.check(t.cutOff == cutOff(t) && Demo.dropped(t.header) == cutOff(t),
                 "runaway: Trace.cutOff() counts every span cut off, as x= in its header does as dropped");
     }
 
     /** Spans cut off past the limit: the scores and encodes the totals count but the trace does not draw. */
-    private static long cutOff(Tempo.Trace t) {
-        return t.total(SCORE).count() - Demo.count(t, SCORE) + t.total(ENCODE).count() - Demo.count(t, ENCODE);
+    private static long cutOff(Served t) {
+        return t.score.count() - t.scoreRows + t.encode.count() - t.encodeRows;
     }
 
-    private static void story(String query, Tempo.Trace t) {
-        String header = t.toHeader();
+    private static void story(String query, Served t) {
         Demo.say(String.format(Locale.ROOT, "  %s %5d bytes %5d folded %5d rows %5d score rows %6d cut off", query,
-                Demo.bytes(header), Demo.folded(header), Demo.count(t, v -> true), Demo.count(t, SCORE), t.cutOff()));
+                Demo.bytes(t.header), Demo.folded(t.header), t.spans, t.scoreRows, t.cutOff));
     }
 
     private static boolean rankHas(Tempo.Trace t, Tempo.Name key) {

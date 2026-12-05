@@ -135,11 +135,12 @@ class HeaderTest {
     @Test
     void attributesKeepTheFirstPositionAndTheLastValueAndDropNonFiniteOnes() {
         Trace t = Tempo.trace(SEARCH, opts());
+        Kept tKept = Kept.of(t);
         t.set(BYTES, 1).set(RATIO, 2.5).set(BYTES, 3).set(NAN, Double.NaN).set(SCORE, 1.0).set(SCORE, Double.POSITIVE_INFINITY);
         clock.add(5000);
         t.close();
         assertEquals("v1;w=mwevdy2z;x=0.2;T=" + name(Thread.currentThread().getName()) + ";N=search:bytes:ratio;"
-                + "S=00.0.5:1=3:2=2.5;e=1", t.toHeader());
+                + "S=00.0.5:1=3:2=2.5;e=1", tKept.toHeader());
     }
 
     /**
@@ -150,6 +151,7 @@ class HeaderTest {
     @Test
     void inlineHandoffIsAPlainChildWhateverItsWait() {
         Trace t = Tempo.trace(SEARCH, opts().cpu(false));
+        Kept tKept = Kept.of(t);
         Span root = t;
         clock.add(1000);
         Task now = Tempo.task(LOAD);
@@ -170,13 +172,14 @@ class HeaderTest {
         clock.add(1000);
         c.close();
         t.close();
-        assertTrue(t.toHeader().endsWith(";S=00.0.a/11.1.2/12.5.1/13.1.1~2/14.1.0;e=5"), t.toHeader());
+        assertTrue(tKept.toHeader().endsWith(";S=00.0.a/11.1.2/12.5.1/13.1.1~2/14.1.0;e=5"), tKept.toHeader());
     }
 
     /** Rejected or cancelled on the submitting thread before it began, a task keeps its wait, even of 0 ns. */
     @Test
     void taskRejectedOnTheSubmittingThreadKeepsItsWait() {
         Trace t = Tempo.trace(SEARCH, opts().cpu(false));
+        Kept tKept = Kept.of(t);
         clock.add(1000);
         Tempo.task(LOAD).reject();
         Task h = Tempo.task(MATCH);
@@ -184,13 +187,14 @@ class HeaderTest {
         h.cancel();
         clock.add(1000);
         t.close();
-        assertTrue(t.toHeader().endsWith(";S=00.0.2/11.1.0~0^c/12.0.0~0^c;e=3"), t.toHeader());
+        assertTrue(tKept.toHeader().endsWith(";S=00.0.2/11.1.0~0^c/12.0.0~0^c;e=3"), tKept.toHeader());
     }
 
     /** A task cancelled before it began nominally sits on its parent's thread, whichever thread cancelled it. */
     @Test
     void taskCancelledBeforeItBeganSitsOnItsParentsThread() throws InterruptedException {
         Trace t = Tempo.trace(SEARCH, opts().cpu(false));
+        Kept tKept = Kept.of(t);
         clock.add(1000);
         Task h = Tempo.task(LOAD);
         clock.add(4000);
@@ -198,7 +202,7 @@ class HeaderTest {
         clock.add(1000);
         t.close();
         assertEquals("v1;w=mwevdy2z;T=" + name(Thread.currentThread().getName()) + ";N=search:load;S=00.0.6/11.1.0~4^c;e=2",
-                t.toHeader());
+                tKept.toHeader());
     }
 
     /**
@@ -209,6 +213,7 @@ class HeaderTest {
     @Test
     void recordsDeeperThan35FoldIntoTheirDepth35Ancestor() throws InterruptedException {
         Trace t = Tempo.trace(SEARCH, opts().cpu(false));
+        Kept tKept = Kept.of(t);
         Span s = t;
         for (int d = 1; d < 34; d++) s = s.span(LOAD);
         Task h = Tempo.task(MATCH); // depth 34
@@ -221,7 +226,7 @@ class HeaderTest {
         }));
         assertNull(TempoTest.onThread("worker-2", () -> next[0].tryBegin().span(LOAD).close())); // 36 and 37
         t.close();
-        Map<String, Object> got = WireDecoder.decode(t.toHeader());
+        Map<String, Object> got = WireDecoder.decode(tKept.toHeader());
         assertEquals(3L, got.get("dropped"));
         List<?> spans = (List<?>) got.get("spans");
         assertEquals(36, spans.size());
@@ -239,6 +244,7 @@ class HeaderTest {
     void overTheLimitTheLadderFoldsFirst() {
         try (GoldenTest.Script s = new GoldenTest.Script(1794567890123L, "http-1", "worker")) {
             Trace t = s.on(0, 0, () -> Tempo.trace(SEARCH, s.options().cpu(false)));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span root = s.on(0, 0, () -> t.set(BYTES, 7));
             Span d = s.on(0, 1000, () -> root.span(DECODE).set(SCORE, 0.5));
             for (int i = 0; i < 40; i++) {
@@ -254,7 +260,7 @@ class HeaderTest {
             s.run(1, 7000, x::close);
             s.run(1, 7500, m::close);
             s.run(0, 8000, t::close);
-            Snapshot snap = s.on(0, 8000, t::snapshot);
+            Snapshot snap = s.on(0, 8000, kept::snapshot);
             assertEquals(45, ((List<?>) WireDecoder.decode(snap.toHeader(1 << 16)).get("spans")).size());
             String folded = "v1;w=mwevdy2z;x=13.0;T=http-1:worker;N=search:decode:load:match:score:ratio:bytes;"
                     + "S=00.0.668:6=7/11.rs.3uw:4=0.5/22.2s.1i6+13.1e.1e.31q.0/22.jg.1y/13.3uw.rs@1~dw/24.go.b4^f/35.2s.2s;e=7";
@@ -268,6 +274,7 @@ class HeaderTest {
     @Test
     void tasksPastTheLimitAreCutOffAndCountAsDropped() {
         Trace t = Tempo.trace(SEARCH, opts().limit(0).cpu(false));
+        Kept tKept = Kept.of(t);
         for (int i = 0; i < 3; i++) {
             clock.add(1000);
             try (Span b = Tempo.task(LOAD).tryBegin()) { // cut off, run inline
@@ -279,16 +286,17 @@ class HeaderTest {
         }
         clock.add(1000);
         t.close();
-        assertEquals(9, t.cutOff());
-        assertEquals("v1;w=mwevdy2z;x=0.9;T=" + name(Thread.currentThread().getName()) + ";N=search;S=00.0.a;e=1", t.toHeader());
-        assertEquals("count=3 sum=6000 mean=2000 min=2000 max=2000 waitSum=0 waitMax=0", t.total(LOAD).toString());
-        assertEquals("count=6 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", t.total(MATCH).toString());
+        assertEquals(9, tKept.cutOff());
+        assertEquals("v1;w=mwevdy2z;x=0.9;T=" + name(Thread.currentThread().getName()) + ";N=search;S=00.0.a;e=1", tKept.toHeader());
+        assertEquals("count=3 sum=6000 mean=2000 min=2000 max=2000 waitSum=0 waitMax=0", tKept.total(LOAD).toString());
+        assertEquals("count=6 sum=0 mean=0 min=0 max=0 waitSum=0 waitMax=0", tKept.total(MATCH).toString());
     }
 
     /** A task cut off and still open at the render is drawn nowhere, and counts as dropped all the same. */
     @Test
     void anOpenCutOffTaskCountsAsDropped() {
         Trace t = Tempo.trace(SEARCH, opts().limit(0).cpu(false));
+        Kept tKept = Kept.of(t);
         Task h = Tempo.task(LOAD);
         clock.add(1000);
         Span x = h.tryBegin(); // caller-runs, past the limit
@@ -298,8 +306,8 @@ class HeaderTest {
         clock.add(1000);
         x.close();
         t.close();
-        assertEquals("v1;w=mwevdy2z;x=0.1;T=" + main + ";N=search;S=00.0.3;e=1", t.toHeader());
-        assertEquals("count=1 sum=2000 mean=2000 min=2000 max=2000 waitSum=1000 waitMax=1000", t.total(LOAD).toString());
+        assertEquals("v1;w=mwevdy2z;x=0.1;T=" + main + ";N=search;S=00.0.3;e=1", tKept.toHeader());
+        assertEquals("count=1 sum=2000 mean=2000 min=2000 max=2000 waitSum=1000 waitMax=1000", tKept.total(LOAD).toString());
     }
 
     /**
@@ -309,27 +317,30 @@ class HeaderTest {
     @Test
     void aValueThatFitsIsKeptAlsoBelow256Bytes() {
         Trace t = Tempo.trace(SEARCH, opts().headerBytes(100));
+        Kept tKept = Kept.of(t);
         clock.add(1500);
         t.close();
-        String v = t.toHeader();
+        String v = tKept.toHeader();
         assertEquals("v1;w=mwevdy2z;T=" + name(Thread.currentThread().getName()) + ";N=search;S=00.0.1;e=1", v);
-        Snapshot snap = t.snapshot();
+        Snapshot snap = tKept.snapshot();
         assertEquals(v, Tempo.Header.of(snap, v.length()));
         assertEquals("v1;x=0.0;T=%3F;N=%3F;S=00.0.1;e=1", Tempo.Header.of(snap, v.length() - 1));
         assertEquals("v1;x=0.0;T=%3F;N=%3F;S=00.0.1;e=1", Tempo.Header.of(snap, 10));
     }
 
     @Test
-    void releasedTraceRendersEmptyAndAnEarlierSnapshotStillRenders() {
+    void aClosedTraceRendersEmptyAndItsCopyStillRenders() {
         Trace t = Tempo.trace(SEARCH, opts());
+        Kept tKept = Kept.of(t);
         clock.add(1500);
         t.close();
-        Snapshot before = t.snapshot();
-        String header = t.toHeader();
-        t.release();
+        Snapshot before = tKept.snapshot();
+        String header = before.toHeader();
+        assertFalse(header.isEmpty());
         assertEquals("", t.toHeader());
         assertEquals("", t.snapshot().toHeader());
         assertEquals(header, before.toHeader());
+        assertEquals(2, tKept.misuses());
     }
 
     // ---- round trips of random recordings ---------------------------------------------------------
@@ -394,6 +405,7 @@ class HeaderTest {
         try (GoldenTest.Script s = new GoldenTest.Script(1794567890123L + round, "http-1", "cpu 1", "cpu-2", "io_1")) {
             Options o = s.options().limit(rnd.nextInt(40)).cpu(rnd.nextBoolean()); // past it, spans and handoffs cut off
             Trace t = s.at(0, () -> Tempo.trace(SEARCH, o));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             List<List<Span>> stacks = new ArrayList<>();
             for (int i = 0; i < 4; i++) stacks.add(new ArrayList<>());
             stacks.get(0).add(t);
@@ -476,10 +488,9 @@ class HeaderTest {
             }
             boolean open = rnd.nextInt(4) == 0;
             if (!open) close(s, stacks, t);
-            Snapshot snap = s.at(0, t::snapshot);
+            Snapshot snap = s.at(0, kept::snapshot);
             if (open) close(s, stacks, t);
             s.at(0, () -> {
-                t.release();
                 return null;
             });
             return snap;

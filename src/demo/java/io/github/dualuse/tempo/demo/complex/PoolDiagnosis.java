@@ -78,17 +78,17 @@ public final class PoolDiagnosis {
         // CORES is fixed rather than read from the machine, so the demo shows the same thing everywhere.
         ThreadPoolExecutor shared = Demo.pool("shared", CORES);
         Demo.say("layout A: one pool, shared-1..2, runs loads and matches");
-        List<Tempo.Trace> a = serve(requests, shared, shared, 1);
+        Reading ra = new Reading(), rb = new Reading(); // filled as each request's trace closes
+        List<String[]> a = serve(requests, shared, shared, 1, ra);
         Demo.shutdown(shared);
-        for (Tempo.Trace t : a) Demo.respond(t);
+        for (String[] h : a) Demo.respond(h[0], h[1], h[2], h[3]);
 
         ThreadPoolExecutor io = Demo.pool("io", IO_THREADS), cpu = Demo.pool("cpu", CORES);
         Demo.say("layout B: loads on io-1..8, matches on cpu-1..2");
-        List<Tempo.Trace> b = serve(requests, io, cpu, 2);
+        List<String[]> b = serve(requests, io, cpu, 2, rb);
         Demo.shutdown(io, cpu, requests);
-        for (Tempo.Trace t : b) Demo.respond(t);
+        for (String[] h : b) Demo.respond(h[0], h[1], h[2], h[3]);
 
-        Reading ra = read(a), rb = read(b);
         Demo.say("");
         Demo.say("layout  match wait: sum       max   load wait: sum   request: p50       max   tasks, cpu/wall per pool");
         Demo.say(ra.row("A"));
@@ -124,24 +124,34 @@ public final class PoolDiagnosis {
         Demo.check(ra.matchWait > 2 * rb.matchWait,
                 "matches wait in the queue more than twice as long in total in A as in B");
 
-        for (Tempo.Trace t : a) t.release();
-        for (Tempo.Trace t : b) t.release();
     }
 
-    /** Serves REQUESTS concurrent searches; loads go to {@code loads}, matches to {@code matches}. */
-    private static List<Tempo.Trace> serve(ExecutorService requests, ThreadPoolExecutor loads,
-                                           ThreadPoolExecutor matches, int pools) throws Exception {
-        List<Future<Tempo.Trace>> served = new ArrayList<>();
-        for (int r = 0; r < REQUESTS; r++) served.add(requests.submit(() -> search(loads, matches, pools)));
-        List<Tempo.Trace> traces = new ArrayList<>();
-        for (Future<Tempo.Trace> f : served) traces.add(f.get());
-        return traces;
+    /**
+     * Serves REQUESTS concurrent searches; loads go to {@code loads}, matches to {@code matches}. Their
+     * response headers, by request, each rendered as its trace closed, which {@code reading} read too.
+     */
+    private static List<String[]> serve(ExecutorService requests, ThreadPoolExecutor loads,
+                                        ThreadPoolExecutor matches, int pools, Reading reading) throws Exception {
+        List<Future<String[]>> served = new ArrayList<>();
+        for (int r = 0; r < REQUESTS; r++) {
+            int request = r;
+            served.add(requests.submit(() -> search(loads, matches, pools, reading, request)));
+        }
+        List<String[]> headers = new ArrayList<>();
+        for (Future<String[]> f : served) headers.add(f.get());
+        return headers;
     }
 
     /** One request, on a request thread: the traced code is the same under both layouts. */
-    private static Tempo.Trace search(ThreadPoolExecutor loads, ThreadPoolExecutor matches, int pools) throws Exception {
-        // cpu(true) measures the CPU time of every task, which the diagnosis needs.
-        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true).cpu(true));
+    private static String[] search(ThreadPoolExecutor loads, ThreadPoolExecutor matches, int pools, Reading reading,
+                                   int request) throws Exception {
+        // cpu(true) measures the CPU time of every task, which the diagnosis needs. As the trace closes, its
+        // onClose renders the response and reads the trace in code: the trace reads nothing after its close.
+        String[][] headers = new String[1][];
+        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true).cpu(true).onClose(x -> {
+            headers[0] = new String[] {x.toRuntime(3), x.toServerTiming(), x.toHeader(), x.toLink()};
+            reading.read(x, request);
+        }));
         try (t) {
             t.set(POOLS, pools);     // tells the layouts apart in a viewer
             List<Future<Future<?>>> pending = new ArrayList<>();
@@ -165,7 +175,7 @@ public final class PoolDiagnosis {
                 for (Future<Future<?>> f : pending) f.get().get();
             }
         }
-        return t;
+        return headers[0];
     }
 
     /** What the traces of one layout say, summed over its requests. */
@@ -194,16 +204,9 @@ public final class PoolDiagnosis {
                     ms(loadWait), ms(sorted[(REQUESTS - 1) / 2]), ms(sorted[REQUESTS - 1]), perPool);
         }
 
-        private static String ms(long nanos) {
-            return String.format(Locale.ROOT, "%.1f ms", nanos / 1e6);
-        }
-    }
-
-    private static Reading read(List<Tempo.Trace> traces) {
-        Reading r = new Reading();
-        for (int i = 0; i < traces.size(); i++) {
-            int request = i;
-            Tempo.Trace t = traces.get(i);
+        /** Reads request {@code request}'s trace {@code t} as it closes, on its thread; the requests run at once. */
+        synchronized void read(Tempo.Trace t, int request) {
+            Reading r = this;
             // The totals: every load's and every match's queue wait, in one call each.
             Tempo.Total loads = t.total(LOAD), matches = t.total(MATCH);
             r.loadWait += loads.waitSum();
@@ -236,6 +239,9 @@ public final class PoolDiagnosis {
             r.totalsAgree &= waits[0] == loads.waitSum() && waits[1] == matches.waitSum()
                     && loads.count() == CANDIDATES && matches.count() == CANDIDATES;
         }
-        return r;
+
+        private static String ms(long nanos) {
+            return String.format(Locale.ROOT, "%.1f ms", nanos / 1e6);
+        }
     }
 }

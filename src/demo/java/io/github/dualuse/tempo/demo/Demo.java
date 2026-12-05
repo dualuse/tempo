@@ -152,15 +152,6 @@ public final class Demo {
         return count(t, v -> v.name() == name);
     }
 
-    /** How many recorded spans of the snapshot match. */
-    public static int count(Tempo.Snapshot s, Predicate<Tempo.SpanView> which) {
-        int[] n = {0};
-        s.forEachSpan(v -> {
-            if (which.test(v)) n[0]++;
-        });
-        return n[0];
-    }
-
     // ------------------------------------------------------------------ reading a trace back
 
     /**

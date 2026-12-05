@@ -67,13 +67,12 @@ public final class MetricsAndTotals {
         }
 
         // A background job has no request: it starts a trace of its own, whose wall time is one sample.
+        // Its onClose reads the wall time as the trace closes.
         background.submit(() -> {
-            Tempo.Trace c = Tempo.trace(COMPACT);
+            Tempo.Trace c = Tempo.trace(COMPACT, Tempo.Options.DEFAULTS.onClose(x -> COMPACT_SECONDS.record(x.elapsedNanos() / 1e9)));
             try (c) {
                 Demo.io(2);
             }
-            COMPACT_SECONDS.record(c.elapsedNanos() / 1e9);
-            c.release();
         }).get();
         Demo.shutdown(shardPool, background);
 
@@ -81,25 +80,28 @@ public final class MetricsAndTotals {
                 "the histogram took one sample per persist span, over all " + RECORDS + " traces");
         Demo.check(COMPACT_SECONDS.count() - compacted == 1, "the compaction's own trace fed the compact histogram");
 
-        Tempo.Trace t = last.trace;
         Demo.say(RECORDS + " requests handled; below is the last one, record " + last.record + ".");
         Demo.say("persist seconds (each persist span, all requests): " + PERSIST_SECONDS);
         Demo.say("compact seconds (the job's own trace):             " + COMPACT_SECONDS);
         Demo.say("this trace's persists: " + last.persists.size() + " samples");
-        Demo.respond(t.toRuntime(3), serverTiming(t), t.toHeader(), t.toLink());
-        Demo.body(body(last));
+        Demo.respond(last.runtime, last.serverTiming, last.header, last.link);
+        Demo.body(last.body);
     }
 
-    /** What one request leaves behind: its trace, and the durations of its persist spans. */
+    /** What one request leaves behind: the durations of its persist spans, and its response, rendered before its trace closed. */
     private static final class Handled {
         final int record;
-        final Tempo.Trace trace;
         final List<Long> persists;
+        final String runtime, serverTiming, header, link, body;
 
-        Handled(int record, Tempo.Trace trace, List<Long> persists) {
+        Handled(int record, Tempo.Trace t, List<Long> persists) {
             this.record = record;
-            this.trace = trace;
             this.persists = persists;
+            runtime = t.toRuntime(3);
+            serverTiming = serverTiming(t);
+            header = t.toHeader();
+            link = t.toLink();
+            body = body(record, t);
         }
     }
 
@@ -143,33 +145,33 @@ public final class MetricsAndTotals {
                 p.set(BYTES, 64);
                 Demo.io(1);
             }
+
+            // The trace, its work done, feeds the histogram before it closes: each persist span is one sample.
+            List<Long> persists = new ArrayList<>();
+            t.forEachSpan(v -> {
+                if (v.name() == PERSIST) persists.add(v.durationNanos());
+            });
+            for (long nanos : persists) PERSIST_SECONDS.record(nanos / 1e9);
+
+            Tempo.Total dedupe = t.total(DEDUPE);
+            Demo.check(Demo.count(t, v -> v.name() == DEDUPE && Demo.attribute(v, WINDOW) > 0) == tries, "each dedupe try is a row with its window");
+            Demo.check(dedupe.count() == tries && tries == record + 1, "t.total(dedupe) counts every try: " + tries);
+            Demo.check(Demo.count(t, PERSIST) == 2 && t.total(PERSIST).count() == 2, "two persist spans");
+            Demo.check(persists.size() == 2 && persists.stream().mapToLong(Long::longValue).sum() == t.total(PERSIST).sum(),
+                    "the walk saw each persist span of this trace, as its total counts them");
+            Tempo.Total shard = t.total(SHARD);
+            Demo.check(shard.count() == SHARDS && shard.sum() > 0 && shard.waitMax() <= shard.waitSum(),
+                    "t.total(shard) counts every shard task with its run time and queue wait");
+            int indexId = Demo.id(t, INDEX);
+            Demo.check(Demo.count(t, v -> v.name() == SHARD && v.parent() == indexId && v.thread().startsWith("shard-")) == SHARDS,
+                    "each shard task is drawn under index, on a thread of the shard pool");
+            Demo.check(t.total(CACHE).count() == SHARDS, "index.add took each cache call the client measured");
+            Demo.check(Demo.count(t, v -> v.name() == INDEX && v.waiting()) == 1, "index is a blocking wait");
+            String header = t.toHeader();
+            Demo.check(header.contains("shard") && !header.contains("cache"),
+                    "a measurement taken elsewhere is not in Tempo-Timing; t.total(cache) reads it");
+            return new Handled(record, t, persists);
         }
-
-        // The finished trace feeds the histogram: each persist span is one sample.
-        List<Long> persists = new ArrayList<>();
-        t.forEachSpan(v -> {
-            if (v.name() == PERSIST) persists.add(v.durationNanos());
-        });
-        for (long nanos : persists) PERSIST_SECONDS.record(nanos / 1e9);
-
-        Tempo.Total dedupe = t.total(DEDUPE);
-        Demo.check(Demo.count(t, v -> v.name() == DEDUPE && Demo.attribute(v, WINDOW) > 0) == tries, "each dedupe try is a row with its window");
-        Demo.check(dedupe.count() == tries && tries == record + 1, "t.total(dedupe) counts every try: " + tries);
-        Demo.check(Demo.count(t, PERSIST) == 2 && t.total(PERSIST).count() == 2, "two persist spans");
-        Demo.check(persists.size() == 2 && persists.stream().mapToLong(Long::longValue).sum() == t.total(PERSIST).sum(),
-                "the walk saw each persist span of this trace, as its total counts them");
-        Tempo.Total shard = t.total(SHARD);
-        Demo.check(shard.count() == SHARDS && shard.sum() > 0 && shard.waitMax() <= shard.waitSum(),
-                "t.total(shard) counts every shard task with its run time and queue wait");
-        int indexId = Demo.id(t, INDEX);
-        Demo.check(Demo.count(t, v -> v.name() == SHARD && v.parent() == indexId && v.thread().startsWith("shard-")) == SHARDS,
-                "each shard task is drawn under index, on a thread of the shard pool");
-        Demo.check(t.total(CACHE).count() == SHARDS, "index.add took each cache call the client measured");
-        Demo.check(Demo.count(t, v -> v.name() == INDEX && v.waiting()) == 1, "index is a blocking wait");
-        String header = t.toHeader();
-        Demo.check(header.contains("shard") && !header.contains("cache"),
-                "a measurement taken elsewhere is not in Tempo-Timing; t.total(cache) reads it");
-        return new Handled(record, t, persists);
     }
 
     /** Stand-in for the near-duplicate search: a window of 8 << record entries is wide enough to decide. */
@@ -182,11 +184,11 @@ public final class MetricsAndTotals {
      * The body reports two totals: the dedupe tries (how many, their total, mean and longest time) and
      * the shard tasks (how many, their mean run time, and their queue wait in all and at most).
      */
-    private static String body(Handled h) {
-        Tempo.Total d = h.trace.total(DEDUPE), s = h.trace.total(SHARD);
+    private static String body(int record, Tempo.Trace t) {
+        Tempo.Total d = t.total(DEDUPE), s = t.total(SHARD);
         return String.format(Locale.ROOT, "{\"record\":%d,\"dedupe\":{\"tries\":%d,\"ms\":%.3f,\"meanMs\":%.3f,\"maxMs\":%.3f},"
                         + "\"shards\":{\"tasks\":%d,\"meanMs\":%.3f,\"waitMs\":%.3f,\"maxWaitMs\":%.3f}}",
-                h.record, d.count(), ms(d.sum()), ms(d.mean()), ms(d.max()),
+                record, d.count(), ms(d.sum()), ms(d.mean()), ms(d.max()),
                 s.count(), ms(s.mean()), ms(s.waitSum()), ms(s.waitMax()));
     }
 

@@ -75,8 +75,9 @@ public final class BatchUpload {
         ExecutorService tiles = Tempo.executor(cpu, TILE), describer = Tempo.executor(cpu, DESCRIBE);
 
         // cpu(true): every task begun on a pool thread shows its CPU time next to its wall time.
-        Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.strict(true).cpu(true));
+        // Its onClose reads the batch back as the trace closes, while it still reads.
         List<Item> items = new ArrayList<>();
+        Tempo.Trace t = Tempo.trace(UPLOAD, Tempo.Options.DEFAULTS.strict(true).cpu(true).onClose(x -> report(x, items, io, cpu)));
         try (t) {
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DEADLINE_MS); // from the request's start
             for (int i = 0; i < ITEMS; i++) {
@@ -127,6 +128,10 @@ public final class BatchUpload {
             }
             t.set(OK, ok).set(FAILED, failed).set(CANCELLED, cancelled);
         }
+    }
+
+    /** Reads the finished trace back as it closes, while it still reads: the response and what the checks claim. */
+    static void report(Tempo.Trace t, List<Item> items, ThreadPoolExecutor io, ThreadPoolExecutor cpu) {
         Demo.shutdown(io, cpu);
 
         int rejected = Demo.count(t, v -> v.handoff() && v.cancelled() && (v.name() == TILE || v.name() == DESCRIBE));
@@ -138,14 +143,13 @@ public final class BatchUpload {
         Demo.say(late + " items had not started after " + DEADLINE_MS
                 + " ms: cancelled (^c), no thread ever ran them.");
 
-        Tempo.Snapshot snap = t.snapshot();
+        Tempo.Trace snap = t; // rendered as the trace closes
         String body = body(items);
         Demo.say("the body, " + body.length() + " bytes, follows the headers: the item results.");
         Demo.respond(snap.toRuntime(3), snap.toServerTiming(), snap.toHeader(), snap.toLink());
         Demo.body(body);
 
         check(t, items, body, cpu, io);
-        t.release(); // the snapshot stays readable
     }
 
     /** One item of the batch, as the request thread tracks it. */

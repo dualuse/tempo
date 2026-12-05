@@ -45,6 +45,7 @@ class LadderTest {
     static Snapshot ladderTrace() {
         try (GoldenTest.Script s = new GoldenTest.Script("ladder")) {
             Trace t = s.on(0, 0, () -> Tempo.trace(RENDER, s.options().cpu(true)));
+            Kept kept = s.at(0, () -> Kept.of(t)); // read as it closed
             Span root = t;
             Span parse = s.on(0, 100, () -> root.span(PARSE).set(BYTES, 5120));
             s.run(0, 2100, parse::close);
@@ -82,7 +83,7 @@ class LadderTest {
             Span encode = s.cpu(-1).on(0, 50000, () -> root.span(ENCODE).set(RATIO, 0.42));
             s.run(0, 52000, encode::close);
             s.run(0, 52500, t::close);
-            return s.on(0, 52500, t::snapshot);
+            return s.on(0, 52500, kept::snapshot);
         }
     }
 
@@ -154,6 +155,7 @@ class LadderTest {
         Name[] names = {PARSE, LAYOUT, MEASURE, FLOW, LINE, GLYPH, TILE};
         TempoTest.Clock clock = new TempoTest.Clock();
         Trace t = Tempo.trace(RENDER, new Tempo.Options().clock(clock).headerBytes(1 << 20));
+        Kept tKept = Kept.of(t);
         List<Span> stack = new ArrayList<>();
         stack.add(t);
         for (int i = 0, steps = rnd.nextInt(600, 3000); i < steps; i++) {
@@ -174,8 +176,7 @@ class LadderTest {
         for (int i = stack.size() - 1; i > 0; i--) stack.get(i).close();
         clock.add(10);
         t.close();
-        Snapshot snap = t.snapshot();
-        t.release();
+        Snapshot snap = tKept.snapshot();
         return snap;
     }
 

@@ -68,6 +68,7 @@ class TaskTest {
         ExecutorService pool = worker("worker-1");
         try {
             Trace t = Tempo.trace(SEARCH, opts().limit(3));
+            Kept tKept = Kept.of(t);
             try (Span r = Tempo.span(RERANK)) {
                 for (int i = 0; i < 2; i++) r.phase(DECODE); // rerank and these spend the limit
                 r.done();
@@ -90,17 +91,16 @@ class TaskTest {
             t.close();
             assertEquals(lines(
                     "search 0+69",
-                    "  rerank 0+69"), tree(v -> t.forEachSpan(s -> { // the phases left out
+                    "  rerank 0+69"), tree(v -> tKept.forEachSpan(s -> { // the phases left out
                         if (!s.phase()) v.visit(s);
                     })));
-            assertEquals("count=1 sum=25 mean=25 min=25 max=25 waitSum=34 waitMax=30", t.total(MATCH).toString());
-            assertEquals(t.total(MATCH).toString(), t.snapshot().total(MATCH).toString());
-            assertEquals("count=1 sum=20 mean=20 min=20 max=20 waitSum=0 waitMax=0", t.total(LOAD).toString());
-            assertEquals(0, t.dropped());
-            assertEquals(3, t.cutOff()); // the two submits and the load in the task
-            assertEquals(0, t.misuses());
-            WireDecoder.decode(t.toHeader()); // a valid value
-            t.release();
+            assertEquals("count=1 sum=25 mean=25 min=25 max=25 waitSum=34 waitMax=30", tKept.total(MATCH).toString());
+            assertEquals(tKept.total(MATCH).toString(), tKept.snapshot().total(MATCH).toString());
+            assertEquals("count=1 sum=20 mean=20 min=20 max=20 waitSum=0 waitMax=0", tKept.total(LOAD).toString());
+            assertEquals(0, tKept.dropped());
+            assertEquals(3, tKept.cutOff()); // the two submits and the load in the task
+            assertEquals(0, tKept.misuses());
+            WireDecoder.decode(tKept.toHeader()); // a valid value
         } finally {
             pool.shutdown();
         }
@@ -121,6 +121,7 @@ class TaskTest {
     @Test
     void aRunnableTaskThrowsOnAndCompletesItsFuture() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts());
+        Kept tKept = Kept.of(t);
         IllegalStateException boom = new IllegalStateException("boom");
         RunnableTask r = Tempo.runnable(MATCH, () -> {
             clock.add(2);
@@ -150,10 +151,10 @@ class TaskTest {
                 "  load 2+0 handoff~0",
                 "  decode 2+0 handoff~0",
                 "  join 2+0 cancelled handoff~0",
-                "  join 2+0 cancelled handoff~0"), tree(t));
-        assertEquals(3, t.misuses()); // begun twice: the second run, call and get
-        assertEquals(1, t.total(LOAD).count());
-        assertEquals(1, t.total(DECODE).count());
+                "  join 2+0 cancelled handoff~0"), tree(tKept));
+        assertEquals(3, tKept.misuses()); // begun twice: the second run, call and get
+        assertEquals(1, tKept.total(LOAD).count());
+        assertEquals(1, tKept.total(DECODE).count());
     }
 
     @Test
@@ -203,6 +204,7 @@ class TaskTest {
         ExecutorService match = Tempo.executor(pool, "match");
         try {
             Trace t = Tempo.trace(SEARCH, opts());
+            Kept tKept = Kept.of(t);
             Future<?> a = match.submit(() -> clock.add(1));
             assertNull(a.get());
             Future<Integer> b = match.submit(() -> {
@@ -230,9 +232,9 @@ class TaskTest {
                     "  match 6+0 handoff~0 @worker-1",
                     "  match 6+0 handoff~0 @worker-1",
                     "  match 6+0 handoff~0 @worker-1",
-                    "  match 6+0 handoff~0 @worker-1"), tree(t));
-            assertEquals(7, t.total(MATCH).count());
-            assertEquals(0, t.misuses());
+                    "  match 6+0 handoff~0 @worker-1"), tree(tKept));
+            assertEquals(7, tKept.total(MATCH).count());
+            assertEquals(0, tKept.misuses());
             assertTrue(match.toString().contains("match"));
         } finally {
             match.shutdown();
@@ -247,6 +249,7 @@ class TaskTest {
         ExecutorService match = Tempo.executor(pool, MATCH);
         try {
             Trace t = Tempo.trace(SEARCH, opts());
+            Kept tKept = Kept.of(t);
             RunnableTask load = Tempo.runnable(LOAD, () -> clock.add(1));
             CallableTask<Integer> decode = Tempo.callable(DECODE, () -> 2);
             assertSame(load, match.submit(load));
@@ -257,7 +260,7 @@ class TaskTest {
             assertEquals(lines(
                     "search 0+1",
                     "  load 0+1 handoff~0 @worker-1",
-                    "  decode 0+0 handoff~1 @worker-1"), tree(t));
+                    "  decode 0+0 handoff~1 @worker-1"), tree(tKept));
         } finally {
             match.shutdownNow();
         }
@@ -269,6 +272,7 @@ class TaskTest {
         ExecutorService match = Tempo.executor(pool, MATCH);
         try {
             Trace t = Tempo.trace(SEARCH, opts());
+            Kept tKept = Kept.of(t);
             RunnableTask load = Tempo.runnable(LOAD, () -> clock.add(1));
             Future<String> f = match.submit(load, "done");
             assertSame(load, f);
@@ -276,8 +280,8 @@ class TaskTest {
             t.close();
             assertEquals(lines(
                     "search 0+1",
-                    "  load 0+1 handoff~0 @worker-1"), tree(t));
-            assertEquals(0, t.total(MATCH).count());
+                    "  load 0+1 handoff~0 @worker-1"), tree(tKept));
+            assertEquals(0, tKept.total(MATCH).count());
         } finally {
             match.shutdownNow();
         }
@@ -293,6 +297,7 @@ class TaskTest {
         ExecutorService match = Tempo.executor(pool, MATCH);
         try {
             Trace t = Tempo.trace(SEARCH, opts().cpu(false));
+            Kept tKept = Kept.of(t);
             String first = match.invokeAny(List.of(() -> "a", () -> "b"));
             assertTrue(first.equals("a") || first.equals("b"));
             List<CallableTask<Integer>> own = List.of(Tempo.callable(LOAD, () -> 1), Tempo.callable(LOAD, () -> 2));
@@ -302,13 +307,13 @@ class TaskTest {
             assertEquals(3, fs.get(0).get() + fs.get(1).get());
             match.submit(() -> { }).get(); // the invokeAny loser, if it ran, has ended too
             t.close();
-            String tree = tree(t);
+            String tree = tree(tKept);
             assertEquals(3, tree.split("  match ", -1).length - 1, tree); // two of invokeAny, one submit
             assertEquals(2, tree.split("  load ", -1).length - 1, tree);
-            assertEquals(2, t.total(LOAD).count());
-            long matches = t.total(MATCH).count(); // the loser may be cancelled before it began
+            assertEquals(2, tKept.total(LOAD).count());
+            long matches = tKept.total(MATCH).count(); // the loser may be cancelled before it began
             assertTrue(matches == 2 || matches == 3, tree);
-            assertEquals(0, t.misuses());
+            assertEquals(0, tKept.misuses());
         } finally {
             match.shutdownNow();
         }
@@ -324,6 +329,7 @@ class TaskTest {
         ExecutorService match = Tempo.executor(pool, MATCH);
         try {
             Trace t = Tempo.trace(SEARCH, opts().cpu(false));
+            Kept tKept = Kept.of(t);
             IllegalStateException boom = new IllegalStateException("boom");
             List<Callable<Integer>> three = List.of(() -> 1, () -> {
                 throw boom;
@@ -351,14 +357,14 @@ class TaskTest {
             assertThrows(IllegalArgumentException.class, () -> match.invokeAny(List.<Callable<Integer>>of()));
             match.submit(() -> { }).get(); // after the last of them
             t.close();
-            String tree = tree(t);
+            String tree = tree(tKept);
             assertEquals(3 + 3 + 2 + 2 + 1 + 1 + 1, tree.split("\n  match ", -1).length - 1, tree);
             assertEquals(1, tree.split("\n  load ", -1).length - 1, tree);
-            assertEquals(3 + 3 + 2 + 2 + 1 + 1 + 1, t.total(MATCH).count());
-            assertEquals(1, t.total(LOAD).count());
+            assertEquals(3 + 3 + 2 + 2 + 1 + 1 + 1, tKept.total(MATCH).count());
+            assertEquals(1, tKept.total(LOAD).count());
             assertEquals(1 + 1 + 1 + 1 + 1 + 1, tree.split(" failed", -1).length - 1, tree);
             assertFalse(tree.contains("cancelled"), tree);
-            assertEquals(0, t.misuses());
+            assertEquals(0, tKept.misuses());
         } finally {
             match.shutdownNow();
         }
@@ -381,6 +387,7 @@ class TaskTest {
             });
             assertTrue(busy.await(10, TimeUnit.SECONDS));
             Trace t = Tempo.trace(SEARCH, opts());
+            Kept tKept = Kept.of(t);
             AtomicInteger ran = new AtomicInteger();
             CallableTask<Integer> own = Tempo.callable(LOAD, ran::incrementAndGet);
             Callable<Integer> plain = ran::incrementAndGet;
@@ -394,8 +401,8 @@ class TaskTest {
                     "search 0+0",
                     "  load 0+0 cancelled handoff~0",
                     "  match 0+0 cancelled handoff~0",
-                    "  match 0+0 handoff~0 @worker-1"), tree(t));
-            assertEquals(0, t.misuses());
+                    "  match 0+0 handoff~0 @worker-1"), tree(tKept));
+            assertEquals(0, tKept.misuses());
         } finally {
             finish.countDown();
             match.shutdownNow();
@@ -418,6 +425,7 @@ class TaskTest {
             });
             assertTrue(busy.await(10, TimeUnit.SECONDS));
             Trace t = Tempo.trace(SEARCH, opts());
+            Kept tKept = Kept.of(t);
             AtomicInteger ran = new AtomicInteger();
             CallableTask<Integer> late = Tempo.callable(LOAD, ran::incrementAndGet);
             Callable<Integer> plain = ran::incrementAndGet;
@@ -432,7 +440,7 @@ class TaskTest {
                     "search 0+0",
                     "  load 0+0 cancelled handoff~0",
                     "  match 0+0 cancelled handoff~0",
-                    "  match 0+0 handoff~0 @worker-1"), tree(t));
+                    "  match 0+0 handoff~0 @worker-1"), tree(tKept));
         } finally {
             finish.countDown();
             match.shutdownNow();
@@ -459,6 +467,7 @@ class TaskTest {
             });
             assertTrue(busy.await(10, TimeUnit.SECONDS));
             Trace t = Tempo.trace(SEARCH, opts());
+            Kept tKept = Kept.of(t);
             Callable<Integer> one = () -> 1, two = () -> 2;
             for (Future<Integer> f : match.invokeAll(List.of(one, two), 0, TimeUnit.NANOSECONDS))
                 assertTrue(f.isCancelled());
@@ -468,9 +477,9 @@ class TaskTest {
             match.submit(() -> { }).get();
             assertEquals(3, plain.get());
             t.close();
-            String tree = tree(t);
+            String tree = tree(tKept);
             assertEquals(2, tree.split("handoff~0 @worker-1", -1).length - 1, tree);
-            assertEquals(0, t.misuses());
+            assertEquals(0, tKept.misuses());
         } finally {
             finish.countDown();
             match.shutdownNow();
@@ -505,7 +514,6 @@ class TaskTest {
         t.close();
         assertNull(NOOP.name());
         assertEquals(0, NOOP.startNanos());
-        t.release();
         assertNull(s.name());
         assertEquals(0, s.startNanos());
         assertEquals(0, k.startNanos());
@@ -518,6 +526,7 @@ class TaskTest {
         dead.shutdown();
         ExecutorService match = Tempo.executor(dead, MATCH);
         Trace t = Tempo.trace(SEARCH, opts());
+        Kept tKept = Kept.of(t);
         AtomicInteger ran = new AtomicInteger();
         clock.add(2);
         assertThrows(RejectedExecutionException.class, () -> match.submit(ran::incrementAndGet));
@@ -532,7 +541,7 @@ class TaskTest {
                 "search 0+2",
                 "  match 2+0 cancelled handoff~0",
                 "  match 2+0 cancelled handoff~0",
-                "  load 2+0 cancelled handoff~0"), tree(t));
+                "  load 2+0 cancelled handoff~0"), tree(tKept));
     }
 
     /**
@@ -556,6 +565,7 @@ class TaskTest {
             });
             assertTrue(busy.await(10, TimeUnit.SECONDS));
             Trace t = Tempo.trace(SEARCH, opts().cpu(false));
+            Kept tKept = Kept.of(t);
             CompletionService<Integer> cs = new ExecutorCompletionService<>(match);
             cs.submit(() -> {
                 clock.add(3);
@@ -571,9 +581,9 @@ class TaskTest {
             assertEquals(lines(
                     "search 0+10",
                     "  match 0+3 handoff~7 @worker-1",
-                    "  match 2+0 handoff~8 @worker-1"), tree(t));
-            assertEquals("count=2 sum=3 mean=1 min=0 max=3 waitSum=15 waitMax=8", t.total(MATCH).toString());
-            assertEquals(0, t.misuses());
+                    "  match 2+0 handoff~8 @worker-1"), tree(tKept));
+            assertEquals("count=2 sum=3 mean=1 min=0 max=3 waitSum=15 waitMax=8", tKept.total(MATCH).toString());
+            assertEquals(0, tKept.misuses());
         } finally {
             finish.countDown();
             match.shutdownNow();
@@ -619,6 +629,7 @@ class TaskTest {
         };
         ExecutorService match = Tempo.executor(refusing, MATCH);
         Trace t = Tempo.trace(SEARCH, opts());
+        Kept tKept = Kept.of(t);
         AtomicInteger ran = new AtomicInteger();
         assertThrows(RejectedExecutionException.class, () -> match.submit(ran::incrementAndGet));
         assertThrows(RejectedExecutionException.class, () -> match.invokeAny(List.of(ran::incrementAndGet)));
@@ -634,9 +645,9 @@ class TaskTest {
                 "  match 0+0 cancelled handoff~4",
                 "  match 4+0 cancelled handoff~4",
                 "  load 8+0 cancelled handoff~4",
-                "  match 12+0 cancelled handoff~4"), tree(t));
-        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=12 waitMax=4", t.total(MATCH).toString());
-        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=4 waitMax=4", t.total(LOAD).toString());
+                "  match 12+0 cancelled handoff~4"), tree(tKept));
+        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=12 waitMax=4", tKept.total(MATCH).toString());
+        assertEquals("count=0 sum=0 mean=0 min=0 max=0 waitSum=4 waitMax=4", tKept.total(LOAD).toString());
     }
 
     /** {@code Future.cancel} cancels the task first: a queued task's body never runs, traced or not. */
@@ -647,6 +658,7 @@ class TaskTest {
             ExecutorService match = Tempo.executor(pool, MATCH);
             try {
                 Trace t = traced ? Tempo.trace(SEARCH, opts()) : null;
+                Kept tKept = Kept.of(t);
                 CountDownLatch busy = new CountDownLatch(1), finish = new CountDownLatch(1);
                 AtomicInteger ran = new AtomicInteger();
                 Future<?> running = match.submit(() -> {
@@ -670,8 +682,7 @@ class TaskTest {
                             "search 0+0",
                             "  match 0+0 handoff~0 @worker-1",
                             "  match 0+0 cancelled handoff~0",
-                            "  match 0+0 handoff~0 @worker-1"), tree(t));
-                    t.release();
+                            "  match 0+0 handoff~0 @worker-1"), tree(tKept));
                 }
             } finally {
                 match.shutdownNow();
@@ -689,6 +700,7 @@ class TaskTest {
         ExecutorService match = Tempo.executor(pool, MATCH);
         try {
             Trace t = Tempo.trace(SEARCH, opts());
+            Kept tKept = Kept.of(t);
             CountDownLatch busy = new CountDownLatch(1);
             AtomicBoolean interrupted = new AtomicBoolean();
             Future<Integer> f = match.submit(() -> {
@@ -712,8 +724,8 @@ class TaskTest {
             assertEquals(lines(
                     "search 0+0",
                     "  match 0+0 cancelled handoff~0 @worker-1",
-                    "  match 0+0 handoff~0 @worker-1"), tree(t));
-            assertEquals(2, t.total(MATCH).count()); // it ran
+                    "  match 0+0 handoff~0 @worker-1"), tree(tKept));
+            assertEquals(2, tKept.total(MATCH).count()); // it ran
         } finally {
             match.shutdownNow();
         }
@@ -758,6 +770,7 @@ class TaskTest {
     @Test
     void aNullPoolThrowsAndANullBodyIsMisuseAndHealed() throws Exception {
         Trace t = Tempo.trace(SEARCH, opts());
+        Kept tKept = Kept.of(t);
         assertThrows(NullPointerException.class, () -> Tempo.executor(null, MATCH));
         assertThrows(NullPointerException.class, () -> Tempo.executor(null, "match"));
         assertEquals(0, t.misuses());
@@ -770,7 +783,7 @@ class TaskTest {
         assertNull(s.get());
         assertNull(r.get());
         t.close();
-        assertEquals(3, t.total(LOAD).count());
+        assertEquals(3, tKept.total(LOAD).count());
         Trace u = Tempo.trace(SEARCH, opts().strict(true));
         assertThrows(NullPointerException.class, () -> Tempo.executor(null, MATCH));
         assertThrows(AssertionError.class, () -> Tempo.runnable(LOAD, null));

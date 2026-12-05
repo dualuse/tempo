@@ -16,9 +16,9 @@ public final class WithoutManagement {
         }
         Tempo.Trace t = Tempo.trace(Tempo.name("search"), new Tempo.Options().cpu(true));
         t.span(Tempo.name("decode")).cpu().close();
-        t.close();
         StringBuilder b = new StringBuilder("management=" + management);
-        t.forEachSpan(s -> b.append(' ').append(s.name()).append(" cpu=").append(s.cpuNanos()));
+        t.forEachSpan(s -> b.append(' ').append(s.name()).append(" cpu=").append(s.cpuNanos())); // before close: it reads the trace
+        t.close();
         System.out.println(b);
     }
 }

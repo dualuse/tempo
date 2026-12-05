@@ -39,7 +39,7 @@ public final class TaskStress {
     /** Of the one task in the totals: 1 if it ran, plus 2 if its queue wait was counted, plus 4 for misuse. */
     static int counted(Tempo.Context ctx) {
         Tempo.Total t = ctx.total(N.id);
-        return (int) t.count() + (t.waitSum() > 0 ? 2 : 0) + (ctx.misuses.get() > 0 ? 4 : 0);
+        return (int) t.count() + (t.waitSum() > 0 ? 2 : 0) + (ctx.misuses() > 0 ? 4 : 0);
     }
 
     /** The record of the one task: 1 run, 2 cancelled before it began, 3 cancelled while it ran, 0 else; plus 4 for misuse. */
@@ -49,12 +49,12 @@ public final class TaskStress {
             if (!v.handoff()) return;
             record[0] = v.neverStarted() ? 0 : !v.cancelled() ? 1 : v.durationNanos() == 0 ? 2 : 3;
         });
-        return record[0] + (ctx.misuses.get() > 0 ? 4 : 0);
+        return record[0] + (ctx.misuses() > 0 ? 4 : 0);
     }
 
     /**
-     * A bare task's begin on a worker races release(): the task begins (recorded, or after release not)
-     * and its lane retires once it ends. Result: begun (1), and every task lane retired (1).
+     * A bare task's begin on a worker races the trace's close: the task begins (recorded, or after the
+     * close not) and its lane retires once it ends. Result: begun (1), and every task lane retired (1).
      */
     @JCStressTest
     @Outcome(id = "1, 1", expect = ACCEPTABLE, desc = "Begun, every task lane retired")
@@ -62,7 +62,9 @@ public final class TaskStress {
     @State
     public static class Release {
         final Tempo.Context ctx = context();
-        final Tempo.Task task = new Tempo.Task(root(ctx), N, null, 0);
+        final Tempo.Lane root = root(ctx);
+        final long gen = ctx.gen;
+        final Tempo.Task task = new Tempo.Task(root, N, null, 0);
 
         @Actor
         public void worker(II_Result r) {
@@ -72,14 +74,15 @@ public final class TaskStress {
         }
 
         @Actor
-        public void release() {
-            ctx.release();
+        public void close() {
+            ctx.close();
         }
 
         @Arbiter
         public void arbiter(II_Result r) {
             int retired = 1;
-            for (Tempo.Lane l : ctx.lanesById()) if (l.id != 0 && !l.retired()) retired = 0;
+            // a lane retired and taken again by its thread for another trace has that trace's gen
+            for (Tempo.Lane l : ctx.lanesById()) if (l != root && !l.retired() && l.gen == gen) retired = 0;
             r.r2 = retired;
         }
     }

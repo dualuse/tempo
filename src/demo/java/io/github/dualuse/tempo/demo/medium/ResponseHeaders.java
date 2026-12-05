@@ -22,7 +22,7 @@ import java.util.concurrent.ThreadPoolExecutor;
  * and count the link against what is left after that;</li>
  * <li>the ladder: one large trace at three limits, and {@code x=folded.dropped} counting what was left out;</li>
  * <li>{@code toLink(base)}: a link to a viewer given per call, here a self-hosted one;</li>
- * <li>a response object that holds a {@code Snapshot}, which still renders and reads after the trace is released;</li>
+ * <li>a response built in the trace's {@code Options.onClose}, from the trace as it closes, while it still reads;</li>
  * <li>reading a trace in code: {@code forEachSpan} for the tree, {@code forEachTop} for the root's phases.</li>
  * </ul>
  *
@@ -31,8 +31,8 @@ import java.util.concurrent.ThreadPoolExecutor;
  * ./gradlew -q demo -Pdemo=ResponseHeaders | tools/tempo    the search request drawn as lanes
  * </pre>
  *
- * Look for: the four header sizes adding up to less than 3,000 bytes; the tree read back from the
- * snapshot after release, with the four {@code match} tasks on {@code cpu-1} and {@code cpu-2} and
+ * Look for: the four header sizes adding up to less than 3,000 bytes; the tree read back as the trace
+ * closes, with the four {@code match} tasks on {@code cpu-1} and {@code cpu-2} and
  * their queue waits; the ladder table, where fewer records go on the wire as the limit shrinks, while
  * the records that are not aggregates, the folded and the dropped spans always add up to the 2,002
  * spans recorded; and in the lanes, the phases {@code decode} and {@code rerank} on the bar of
@@ -67,8 +67,7 @@ public final class ResponseHeaders {
         // Each pool wrapped once: every submit to it is a task of that name.
         ExecutorService matcher = Tempo.executor(cpu, MATCH), indexer = Tempo.executor(index, SHARD);
         try {
-            Response response = search(matcher);
-            readBack(response.tempo);
+            Response response = search(matcher); // reads the trace back as it closes, too
             ladder(indexer);
             send(response);
         } finally {
@@ -79,22 +78,19 @@ public final class ResponseHeaders {
     // ------------------------------------------------------------------ 1. a request and its response
 
     /**
-     * What the service sends. It holds a {@link Tempo.Snapshot}, never the {@link Tempo.Trace}: whatever
-     * reads the trace later does so when the request has long released it.
+     * What the service sends: its headers, rendered from the trace as it closed, never the {@link
+     * Tempo.Trace}, whose handle reads nothing once the trace has closed.
      */
     static final class Response {
         final String runtime, serverTiming, tempoTiming, tempoLink;
         final List<String> hits;
-        final Tempo.Snapshot tempo;
 
-        Response(String runtime, String serverTiming, String tempoTiming, String tempoLink,
-                 List<String> hits, Tempo.Snapshot tempo) {
+        Response(String runtime, String serverTiming, String tempoTiming, String tempoLink, List<String> hits) {
             this.runtime = runtime;
             this.serverTiming = serverTiming;
             this.tempoTiming = tempoTiming;
             this.tempoLink = tempoLink;
             this.hits = hits;
-            this.tempo = tempo;
         }
 
         /** {"hits":[...]}: the service's own body. */
@@ -106,8 +102,10 @@ public final class ResponseHeaders {
     }
 
     static Response search(ExecutorService matcher) throws Exception {
-        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true));
         List<String> hits = new ArrayList<>();
+        Response[] response = new Response[1];
+        // The response is rendered as the trace closes, in its onClose: the trace is whole then, and still reads.
+        Tempo.Trace t = Tempo.trace(SEARCH, Tempo.Options.DEFAULTS.strict(true).onClose(x -> response[0] = respond(x, hits)));
         try (t) {
             // The root's phases are what Runtime and Server-Timing print.
             t.phase(DECODE);
@@ -131,10 +129,11 @@ public final class ResponseHeaders {
             }
         }
 
-        // Every render of a Trace copies it first. The response renders it four times and keeps it for
-        // later reads, so it copies once, while the response is built, and renders everything from that.
-        Tempo.Snapshot snap = t.snapshot();
+        return response[0];
+    }
 
+    /** The response to a search, rendered from its trace {@code snap} as it closes. */
+    static Response respond(Tempo.Trace snap, List<String> hits) {
         // One limit for the timing headers: Runtime and Server-Timing are short and come first, the whole tree
         // gets what is left. Count UTF-8 bytes, not chars: a name may hold any character.
         String runtime = snap.toRuntime(3), serverTiming = snap.toServerTiming();
@@ -146,11 +145,7 @@ public final class ResponseHeaders {
         // server: the viewer's host serves the page and learns nothing of the trace.
         int linkLeft = left - Demo.bytes(tempoTiming);
         String tempoLink = snap.toLink(VIEWER);
-
-        // The response holds the snapshot, never the trace, so it can be read at any time.
-        Response response = new Response(runtime, serverTiming, tempoTiming, tempoLink, hits, snap);
-        String timingBefore = response.tempo.toHeader();
-        t.release(); // the buffers go back to the pool; the trace reads empty from now on
+        Response response = new Response(runtime, serverTiming, tempoTiming, tempoLink, hits);
 
         int total = Demo.bytes(runtime) + Demo.bytes(serverTiming) + Demo.bytes(tempoTiming) + Demo.bytes(tempoLink);
         Demo.say(String.format(Locale.ROOT,
@@ -164,16 +159,15 @@ public final class ResponseHeaders {
         Demo.check(Demo.field(tempoTiming, "x") == null, "the small search trace fits whole: no x=, nothing folded or dropped");
         Demo.check(tempoLink.startsWith(VIEWER) && tempoLink.contains("#t="),
                 "Tempo-Link opens the viewer given to toLink and carries the trace after #t=");
-        Demo.check(t.toHeader().isEmpty(), "a released trace renders empty");
-        Demo.check(response.tempo.toHeader().equals(timingBefore), "the snapshot renders the same header after release");
+        readBack(snap);
         return response;
     }
 
     // ------------------------------------------------------------------ 2. reading a trace in code
 
-    /** Walks the snapshot, after the trace was released, the way a log line or a test would. */
-    static void readBack(Tempo.Snapshot tempo) {
-        Demo.say("the trace, read back from the snapshot after release:");
+    /** Walks the trace as it closes, the way a log line or a test would. */
+    static void readBack(Tempo.Trace tempo) {
+        Demo.say("the trace, read back as it closes:");
         int[] matches = {0}, onPool = {0}, waits = {0};
         tempo.forEachSpan(v -> {
             StringBuilder line = new StringBuilder(String.format(Locale.ROOT, "%-18s %-6s %7.3f ms",
@@ -206,7 +200,7 @@ public final class ResponseHeaders {
     static void ladder(ExecutorService indexer) throws Exception {
         // The limit, 100,000 rows by default, records all 2,000 spans as rows, so that rendering, not
         // recording, decides what to fold: the same trace can then go out whole and trimmed in a header.
-        Tempo.Trace t = Tempo.trace(UPDATE, Tempo.Options.DEFAULTS.strict(true));
+        Tempo.Trace t = Tempo.trace(UPDATE, Tempo.Options.DEFAULTS.strict(true).onClose(ResponseHeaders::atLimits));
         try (t) {
             List<Future<?>> shards = new ArrayList<>();
             for (int i = 0; i < SHARDS; i++) {
@@ -224,9 +218,10 @@ public final class ResponseHeaders {
                 join.set(DOCS, SHARDS * DOCS_PER_SHARD);
             }
         }
-        // Each render of a Trace copies it first; to render it several times, copy once.
-        Tempo.Snapshot snap = t.snapshot();
-        t.release();
+    }
+
+    /** The value of the trace {@code snap} at three limits, rendered as it closes. */
+    static void atLimits(Tempo.Trace snap) {
         int recorded = Demo.count(snap, v -> true);
 
         Demo.say(String.format(Locale.ROOT, "%s: %d spans; its Tempo-Timing value at three limits:", UPDATE, recorded));

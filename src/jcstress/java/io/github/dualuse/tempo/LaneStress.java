@@ -14,8 +14,9 @@ import static org.openjdk.jcstress.annotations.Expect.ACCEPTABLE_INTERESTING;
 import static org.openjdk.jcstress.annotations.Expect.FORBIDDEN;
 
 /**
- * jcstress tests of the lane state (IDLE, ACTIVE, RETIRED), the commit protocol and the pooled arrays of a
- * retired lane; {@link TaskStress} has the task state.
+ * jcstress tests of the lane state (IDLE, ACTIVE, RETIRED), the commit protocol, and the pooled lanes of a
+ * closed trace; {@link TaskStress} has the task state. The lanes written under a read are task lanes (id 1
+ * on), as a render reads them on the trace's thread while tasks on other threads commit.
  */
 public final class LaneStress {
 
@@ -25,11 +26,16 @@ public final class LaneStress {
         return ctx.register(new Tempo.Lane(ctx, new Tempo.ThreadSlot()));
     }
 
+    /** A context with its root lane (id 0) registered, so the lanes registered next are task lanes. */
+    static Tempo.Context context() {
+        Tempo.Context ctx = new Tempo.Context(new Tempo.Options());
+        lane(ctx);
+        return ctx;
+    }
+
     /** A lane whose chunk directories start with one entry, so its 257th row and event grow them. */
     static Tempo.Lane small(Tempo.Context ctx) {
-        Tempo.ThreadSlot slot = new Tempo.ThreadSlot();
-        slot.giveKit(new Tempo.Kit(1));
-        return ctx.register(new Tempo.Lane(ctx, slot));
+        return ctx.register(new Tempo.Lane(ctx, new Tempo.ThreadSlot(), 1));
     }
 
     /** The owner opens a span of {@code n} under the root, with {@code attributes} attributes of value {@code row - 1}, and closes it. */
@@ -51,7 +57,7 @@ public final class LaneStress {
     @Outcome(expect = FORBIDDEN, desc = "An idle copy of a partial span")
     @State
     public static class Commit {
-        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options());
+        final Tempo.Context ctx = context();
         final Tempo.Lane lane = lane(ctx);
 
         @Actor
@@ -73,16 +79,16 @@ public final class LaneStress {
     }
 
     /**
-     * A late annotation by the owner (IDLE to ACTIVE and back) races release(). Whoever moves the lane,
-     * it ends RETIRED with its chunks returned, exactly once. Result: the owner got in (1) or was
-     * refused, and the lane retired with its chunk table cleared (1).
+     * A late annotation by the owner of an idle task lane (IDLE to ACTIVE and back) races the trace's close.
+     * Whoever moves the lane, it ends RETIRED with its chunks returned, exactly once. Result: the owner got
+     * in (1) or was refused, and the lane retired with its chunk table cleared (1).
      */
     @JCStressTest
-    @Outcome(id = {"1, 1", "0, 1"}, expect = ACCEPTABLE, desc = "Retired, by the owner or by release()")
+    @Outcome(id = {"1, 1", "0, 1"}, expect = ACCEPTABLE, desc = "Retired, by the owner or by the close")
     @Outcome(expect = FORBIDDEN, desc = "A lane left unretired, or retired with its chunks")
     @State
     public static class Retire {
-        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options());
+        final Tempo.Context ctx = context();
         final Tempo.Lane lane = lane(ctx);
 
         {
@@ -100,8 +106,8 @@ public final class LaneStress {
         }
 
         @Actor
-        public void release() {
-            ctx.release();
+        public void close() {
+            ctx.close();
         }
 
         @Arbiter
@@ -111,9 +117,9 @@ public final class LaneStress {
     }
 
     /**
-     * A straggler registers a lane and opens a task in it while release() walks the registry. The task
-     * either records in a lane that retires when it ends, or is refused. Result: recorded (1) or not, and
-     * every lane retired (1).
+     * A straggler registers a lane and opens a task in it while the trace's close walks the registry. The
+     * task either records in a lane that retires when it ends, or is refused. Result: recorded (1) or not,
+     * and every lane retired (1).
      */
     @JCStressTest
     @Outcome(id = {"1, 1", "0, 1"}, expect = ACCEPTABLE, desc = "Every lane retired")
@@ -122,11 +128,12 @@ public final class LaneStress {
     public static class Register {
         final Tempo.Context ctx = new Tempo.Context(new Tempo.Options());
         final Tempo.Lane first = lane(ctx);
+        final Tempo.ThreadSlot slot = new Tempo.ThreadSlot();
         Tempo.Lane late;
 
         @Actor
         public void straggler(II_Result r) {
-            Tempo.Lane l = lane(ctx);
+            Tempo.Lane l = slot.lane(ctx, first.gen);
             late = l;
             if (l != null && l.openRoot(N, 0, -1) != Tempo.NOOP) {
                 l.close(0);
@@ -135,8 +142,8 @@ public final class LaneStress {
         }
 
         @Actor
-        public void release() {
-            ctx.release();
+        public void close() {
+            ctx.close();
         }
 
         @Arbiter
@@ -146,21 +153,21 @@ public final class LaneStress {
     }
 
     /**
-     * A retired lane's arrays go to its owner's next lane. The owner records 5 spans of N in a lane of a
-     * second trace, which takes the arrays of the first trace's lane if release() has retired it by then,
-     * while a reader totals N in the first trace, which has 3. The reader sees the first trace's 3 or,
-     * released, none: never the second trace's spans. Result: the reader's count, the second trace's
-     * count, and whether the second lane took the first one's arrays (1).
+     * A closed trace's lanes go back to their owners' pools. A worker's idle lane of trace A is asked to
+     * retire by A's close on another thread, while the worker takes a lane for trace B from its pool, which
+     * is that lane if it has retired by then, and records 5 spans of N in it. The close of A never retires
+     * the lane in its life in B (its request carries A's gen), and B sees only its own spans. Result: B's
+     * count, the lane B recorded in still unretired (1), and whether it was A's lane (1).
      */
     @JCStressTest
-    @Outcome(id = {"3, 5, 0", "0, 5, 0"}, expect = ACCEPTABLE, desc = "The first trace's count, or none once released")
-    @Outcome(id = {"3, 5, 1", "0, 5, 1"}, expect = ACCEPTABLE_INTERESTING, desc = "The same, the arrays reused")
-    @Outcome(expect = FORBIDDEN, desc = "The reader saw the second trace's spans, or the second trace lost some")
+    @Outcome(id = "5, 1, 0", expect = ACCEPTABLE, desc = "B's spans in a lane of its own")
+    @Outcome(id = "5, 1, 1", expect = ACCEPTABLE_INTERESTING, desc = "B's spans in A's lane, pooled and taken again")
+    @Outcome(expect = FORBIDDEN, desc = "B lost spans or saw A's, or A's close retired B's lane")
     @State
     public static class Reuse {
         final Tempo.ThreadSlot slot = new Tempo.ThreadSlot();
-        final Tempo.Context first = new Tempo.Context(new Tempo.Options()), second = new Tempo.Context(new Tempo.Options());
-        final Tempo.Lane a = first.register(new Tempo.Lane(first, slot));
+        final Tempo.Context first = context(), second = context();
+        final Tempo.Lane a = slot.lane(first, first.gen);
         Tempo.Lane b;
 
         {
@@ -169,12 +176,13 @@ public final class LaneStress {
                 a.openSpan(N, 0);
                 a.close(1);
             }
-            a.close(0);
+            a.close(0); // a task lane: idle, not retired
         }
 
         @Actor
-        public void owner() {
-            Tempo.Lane l = second.register(new Tempo.Lane(second, slot));
+        public void worker() {
+            Tempo.Lane l = slot.lane(second, second.gen);
+            l.owner = Thread.currentThread();
             l.openRoot(K, 0, -1);
             for (int i = 0; i < 5; i++) {
                 l.openSpan(N, 0);
@@ -185,19 +193,15 @@ public final class LaneStress {
         }
 
         @Actor
-        public void release() {
-            first.release();
-        }
-
-        @Actor
-        public void reader(III_Result r) {
-            r.r1 = (int) first.total(N.id).count();
+        public void close() {
+            first.close();
         }
 
         @Arbiter
         public void arbiter(III_Result r) {
-            r.r2 = (int) second.total(N.id).count();
-            r.r3 = b.rows == a.rows ? 1 : 0;
+            r.r1 = (int) second.total(N.id).count();
+            r.r2 = b.retired() ? 0 : 1;
+            r.r3 = b == a ? 1 : 0;
         }
     }
 
@@ -215,7 +219,7 @@ public final class LaneStress {
     @Outcome(expect = FORBIDDEN, desc = "A row or event lost to the growth, or an idle copy of part of the spans")
     @State
     public static class Grow {
-        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options());
+        final Tempo.Context ctx = context();
         final Tempo.Lane lane = small(ctx);
 
         @Actor
@@ -251,7 +255,7 @@ public final class LaneStress {
     @Outcome(expect = FORBIDDEN, desc = "A span lost or counted twice in the growth")
     @State
     public static class GrowTotal {
-        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options());
+        final Tempo.Context ctx = context();
         final Tempo.Lane lane = small(ctx);
 
         {
@@ -274,6 +278,60 @@ public final class LaneStress {
         @Arbiter
         public void arbiter(II_Result r) {
             r.r2 = (int) ctx.total(N.id).count();
+        }
+    }
+
+    /**
+     * A worker records a root and two spans with two attributes each on its task lane while the trace's
+     * owner renders the trace and totals N. A span not marked live is whole: closed, with both its
+     * attributes, each on its own row; no row past the commit is read. Result: the render saw the lane live
+     * (1) or not, the spans of N it saw on the worker's lane, and whether every one not live was whole (1).
+     */
+    @JCStressTest
+    @Outcome(id = "0, 0, 1", expect = ACCEPTABLE, desc = "Rendered before the worker recorded")
+    @Outcome(id = "0, 3, 1", expect = ACCEPTABLE, desc = "Rendered after, complete")
+    @Outcome(id = "1, \\d+, 1", expect = ACCEPTABLE_INTERESTING, desc = "Rendered while the worker recorded: marked live")
+    @Outcome(expect = FORBIDDEN, desc = "A span not marked live read in part, a row past the commit, or an attribute on another row")
+    @State
+    public static class RenderVsCommit {
+        final Tempo.Context ctx = new Tempo.Context(new Tempo.Options());
+        final Tempo.Lane root = lane(ctx), lane = lane(ctx);
+
+        {
+            root.openRoot(K, 0, -1); // stays open: the trace is rendered while open
+        }
+
+        @Actor
+        public void worker() {
+            lane.owner = Thread.currentThread();
+            lane.openRoot(N, 0, -1);
+            span(lane, N, 2);
+            span(lane, N, 2);
+            lane.close(0);
+        }
+
+        @Actor
+        public void owner(III_Result r) {
+            boolean[] live = {false};
+            int[] seen = {0};
+            boolean[] ok = {true};
+            Tempo.Snapshot.of(ctx).forEachSpan(v -> {
+                if (v.shape.lane != 1) return;
+                seen[0]++;
+                if (v.live()) {
+                    live[0] = true;
+                    return;
+                }
+                ok[0] &= v.name() == N && !v.open();
+                if (v.depth() > 0) {
+                    ok[0] &= v.attributes() == 2;
+                    for (int i = 0; i < v.attributes(); i++) ok[0] &= v.longAttribute(i) == v.row - 1;
+                }
+            });
+            long total = ctx.total(N.id).count();
+            r.r1 = live[0] ? 1 : 0;
+            r.r2 = seen[0];
+            r.r3 = ok[0] && total <= 3 ? 1 : 0;
         }
     }
 }
