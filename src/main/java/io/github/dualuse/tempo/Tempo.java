@@ -73,7 +73,8 @@ import java.util.zip.Deflater;
  * after close are ignored and counted as misuse, while a handle kept past its close and used after its
  * depth was reopened acts on the new span, undetected: keep a handle inside the code block that opened
  * it. In {@link Options#strict strict mode} every span has a handle of its own until the trace closes,
- * so each such use throws.
+ * so each such use throws, in the trace and after its close; the thread's next strict trace lends those
+ * handles again, and a handle kept into it acts on that trace's span undetected.
  *
  * <p><b>Misuse.</b> Recording never throws into the caller. Misuse (a null name, a call on a closed,
  * foreign or stale handle, a span closed out of order, a second begin) is healed and counted; with
@@ -451,7 +452,8 @@ public final class Tempo {
          * A trace that starts as a new root even where one is open on the thread, for the boundary of a
          * request on a pooled thread: what is still open there, traces and the tasks run on the thread, is
          * closed first, healed, and counted as misuse of the new trace ("stale trace closed"); strict mode
-         * throws once the new trace is open. Read only where a trace starts; a nested Trace Block ignores it.
+         * throws once it healed, without opening the new trace, so the thread is left with nothing open. Read
+         * only where a trace starts; a nested Trace Block ignores it.
          */
         public Options fresh() { return new Options(limit, headerBytes, lanes, cpu, strict, clock, cpuClock, wallClock, set, onClose, true); }
     }
@@ -1716,7 +1718,8 @@ public final class Tempo {
         // row, its handle's row FRAME, NO_ROW in rowAt, so all that opens under it is cut off too; its start,
         // name and, once ended, duration are in startAt, frameName and frameDur (made with the first frame).
         // A strict trace lends every record a handle of its own (spare, else new; linked on lent by Span.link)
-        // and takes them back as the lane retires, so a stale use of one is always caught.
+        // and takes them back as the lane retires, so a stale use of one is caught in that trace and after it,
+        // until the lane's next strict trace lends it again.
         final int[] rowAt = new int[MAX_DEPTH];
         final Trace[] handles = new Trace[MAX_DEPTH];
         final long[] stampAt = new long[MAX_DEPTH];
@@ -4443,6 +4446,8 @@ public final class Tempo {
             int stale = 0;
             if (options.fresh) {
                 for (Lane l; (l = slot.current) != null; stale++) l.close(0, true); // the innermost lane root first
+                // Strict throws healed, before the new root opens: its handle could never reach the caller to close it.
+                if (stale > 0 && options.strict) throw new AssertionError("Tempo misuse: stale trace closed (" + stale + ")");
             }
             Lane cur = slot.current;
             if (cur != null && cur.ctx.live(cur.gen)) {
@@ -4459,10 +4464,7 @@ public final class Tempo {
             ctx.register(lane, lane.gen);
             ctx.scope.lane = lane;
             Trace h = lane.openRoot(n, Context.nameFlags(name, text, n), cpu);
-            if (stale > 0) {
-                ctx.misused(stale);
-                if (ctx.strict) throw new AssertionError("Tempo misuse: stale trace closed (" + stale + ")");
-            }
+            if (stale > 0) ctx.misused(stale);
             return h;
         }
 

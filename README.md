@@ -97,8 +97,9 @@ nothing.
 
 **Stale handles.** A call through a handle after its close is ignored and counted as misuse. Once its
 depth was opened again, the handle belongs to the new span, and a stale call reaches that span
-undetected. Strict mode gives every span a handle of its own until the trace closes, so every stale
-use throws:
+undetected. Strict mode gives every span a handle of its own until the trace closes, so a stale use
+throws, in the trace and after its close; the thread's next strict trace lends those handles again,
+so a handle kept into it acts on that trace's span undetected:
 
 ```java
 try (Tempo.Span a = t.span("a")) { }
@@ -459,7 +460,8 @@ guards: close every trace where it always runs (a try block around the method, o
 runs at the end of every request), and start the trace at a request boundary with
 `Options.fresh()`. A fresh trace first closes whatever is still open on its thread, firing its
 `onClose` consumers, counts each one closed as misuse of the new trace ("stale trace closed"), and
-then starts a new root; strict mode throws once the new trace is open.
+then starts a new root. Strict mode throws once it closed them, without starting the new trace, so
+nothing is left open on the thread.
 
 ### Handles, misuse and strict mode
 
@@ -474,7 +476,8 @@ mode Tempo never throws, but for `Tempo.executor` over a null pool (`NullPointer
 cancelled before it began still throws `CancellationException` from `get()`, as its `Future` does,
 since it has no result. `Options.strict(true)` throws an `AssertionError` at the offending call
 instead, and at a record past the limit or the lane limit, and gives every span a handle of its own
-until the trace closes, so every stale use throws: use it in tests.
+until the trace closes, so a stale use throws in that trace and after its close (the thread's next
+strict trace lends the handles again): use it in tests.
 
 ### Options
 
@@ -495,8 +498,9 @@ constant configured once is safe to share, and a setting derived from it never l
 
 ### Reading a trace
 
-A trace is read on its thread while it is open, or in its `onClose` consumer; a read on another
-thread or after close is misuse and returns an empty result. `forEachSpan(visitor)` walks the
+A trace is read on its thread while it is open, or in its `onClose` consumer; a nested Trace Block
+also after its close, until its depth opens again or the request closes. A read on another thread or
+after that is misuse and returns an empty result. `forEachSpan(visitor)` walks the
 stitched tree with a reused read-only `SpanView` (start, duration, thread, queue wait, CPU, flags,
 phase, attributes) and allocates nothing; `total(name)` reads the totals of a name. The renders are
 listed under [Headers](#headers); each allocates only the String it returns.

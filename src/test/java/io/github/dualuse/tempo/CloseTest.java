@@ -123,7 +123,7 @@ class CloseTest {
         assertEquals(List.of("search: 1.0s; 1 span cut off at the limit of 1"), out);
     }
 
-    /** fresh() closes what a request left open on the thread, counted on the new trace; strict throws once it is open. */
+    /** fresh() closes what a request left open on the thread, counted on the new trace; strict throws once healed, opening nothing. */
     @Test
     void freshClosesWhatIsLeftOpenAndCountsItOnTheNewTrace() {
         List<String> closed = new ArrayList<>();
@@ -141,9 +141,21 @@ class CloseTest {
         Tempo.trace(SEARCH, opts());
         AssertionError e = assertThrows(AssertionError.class, () -> Tempo.trace(RERANK, opts().strict(true).fresh()));
         assertTrue(e.getMessage().contains("stale trace closed"), e.getMessage());
-        Trace open = (Trace) Here.current(); // the new trace is open, and healed
-        assertNotSame(NOOP, open);
-        open.close();
+        assertSame(NOOP, Here.current()); // healed, and no new trace left open that the caller never got
+    }
+
+    /** A strict fresh() that throws leaves nothing for the thread's next trace to nest into or inherit strictness from. */
+    @Test
+    void aStrictFreshThatThrowsLeavesTheThreadClean() {
+        Tempo.trace(SEARCH, opts()); // left open
+        assertThrows(AssertionError.class, () -> Tempo.trace(RERANK, opts().strict(true).fresh()));
+        Trace next = Tempo.trace(DECODE, opts()); // not fresh: a root of its own, not nested in a leaked strict one
+        Kept k = Kept.of(next);
+        next.span((String) null).close(); // lenient misuse: counted, never thrown
+        assertEquals(1, next.misuses());
+        next.close();
+        assertEquals(1, k.misuses());
+        assertSame(NOOP, Here.current()); // its close left nothing open: there was no root above it
     }
 
     /** Without anything open, fresh() is a plain start: nothing closed, no misuse. */

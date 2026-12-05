@@ -87,8 +87,9 @@ thread and are kept. Once warm, `toHeader`, `toHeader(maxBytes)`, `toLink`, `toR
 `toServerTiming` allocate only the String they return, and `forEachSpan` nothing: its visitor gets
 the scratch's one `SpanView`. A `total` allocates only the `Total` it returns (64 B).
 
-The benchmark counts the bytes of each String it gets back (24 B for the `String` and its `byte[]`,
-Latin-1), and the gate subtracts them from the bytes the render allocated. JMH itself allocates about 7
+The benchmark counts the bytes of each String it gets back (24 B for the `String` object, plus its
+Latin-1 `byte[]`: 16 B and one byte per character, rounded up to 8), and the gate subtracts them from
+the bytes the render allocated. JMH itself allocates about 7
 KB per measurement iteration on the benchmark thread; an operation that takes milliseconds carries that
 in its B/op divided by its few hundred operations per iteration. So the gate allows `0.01` B plus 12 KB
 divided by the renders per iteration besides the String: under 0.3 B for the 300-span trace, about 20 B
