@@ -1304,7 +1304,7 @@ public final class Tempo {
                 RAN_BITS = Handles.field(Scope.class, "ran", int.class),
                 CAP = Handles.field(Scope.class, "capLeft", int.class);
 
-        boolean root;                 // the trace's own record, its Context's
+        boolean root;                 // the trace's own record, its Context's; never changes once set, reset keeps it
         volatile long stamp;          // the push's; a root's, its trace's gen; 0 while a shared record is reset
         private volatile int busy;    // foreign users inside, see enter
         boolean shared;               // owner only: a task was submitted in it, or the trace is strict
@@ -1344,7 +1344,6 @@ public final class Tempo {
          * {@code l}, enclosed by {@code up} of stamp {@code upStamp}; the overlay given, the stamp still to set.
          */
         void reset(Lane l, int d, Scope up, long upStamp, Scope capped, long cappedStamp, boolean cpu, int headerBytes, int events) {
-            root = false;
             lane = l;
             depth = d;
             this.up = up;
