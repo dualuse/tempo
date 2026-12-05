@@ -139,6 +139,48 @@ class ApiTest {
         assertEquals(0, tKept.misuses());
     }
 
+    /**
+     * A body that throws with a nested Trace Block left open above its span, the code that leaks one on a throw,
+     * still flags the span failed; the close heals the nested trace, the one misuse. Not a second one for the flag.
+     */
+    @Test
+    void aThrowFlagsItsSpanFailedAlsoWithANestedTraceLeftOpen() {
+        Trace t = Tempo.trace(SEARCH, new Options().clock(clock));
+        Kept tKept = Kept.of(t);
+        IOException io = new IOException("gone");
+        assertSame(io, assertThrows(IOException.class, () -> t.span(DECODE, () -> {
+            Tempo.trace(MATCH); // its close is never reached
+            clock.add(2);
+            throw io;
+        })));
+        t.close();
+        assertEquals(lines(
+                "search 0+2",
+                "  decode 0+2 failed",
+                "    match 0+2 healed"), tree(tKept));
+        assertEquals(1, tKept.misuses());
+    }
+
+    /** The same in a strict trace: the leak throws its AssertionError, with the body's throw suppressed, not lost. */
+    @Test
+    void aStrictThrowWithANestedTraceLeftOpenKeepsTheBodysThrow() {
+        Trace t = Tempo.trace(SEARCH, opts());
+        Kept tKept = Kept.of(t);
+        IOException io = new IOException("gone");
+        AssertionError e = assertThrows(AssertionError.class, () -> t.span(DECODE, () -> {
+            Tempo.trace(MATCH); // its close is never reached
+            clock.add(2);
+            throw io;
+        }));
+        assertArrayEquals(new Throwable[] {io}, e.getSuppressed());
+        t.close();
+        assertEquals(lines(
+                "search 0+2",
+                "  decode 0+2 failed",
+                "    match 0+2 healed"), tree(tKept));
+        assertEquals(1, tKept.misuses());
+    }
+
     /** Where nothing records (a span opened under a nested Trace Block on an outer handle) the body still runs. */
     @Test
     void aBodyRunsWhereItsSpanRecordsNothing() {

@@ -5004,22 +5004,37 @@ public final class Tempo {
             try {
                 body.run();
             } catch (Throwable t) {
-                s.fail();
+                s.failed(t);
                 throw t;
-            } finally {
-                s.close();
             }
+            s.close();
         }
 
         /** The body of {@link #span(Name, ThrowingSupplier)} and its overload, on the span {@code s} they opened. */
         private static <T, E extends Exception> T call(Span s, ThrowingSupplier<T, E> body) throws E {
+            T v;
             try {
-                return body.get();
+                v = body.get();
             } catch (Throwable t) {
-                s.fail();
+                s.failed(t);
                 throw t;
-            } finally {
-                s.close();
+            }
+            s.close();
+            return v;
+        }
+
+        /**
+         * Flags this open span failed for {@code t}, thrown by its body, and closes it. The body may have left a
+         * nested Trace Block open above it, the code that leaks one on a throw: the flag goes on regardless, and
+         * the close heals it (misuse). A strict trace's AssertionError for that comes out with {@code t} suppressed.
+         */
+        private void failed(Throwable t) {
+            if (open() && row != Lane.FRAME) lane.flag(row, FAILED);
+            try {
+                close();
+            } catch (Throwable e) {
+                e.addSuppressed(t);
+                throw e;
             }
         }
 
