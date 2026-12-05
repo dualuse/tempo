@@ -2251,25 +2251,74 @@ public final class Tempo {
             if (popped != 0) closeBlocks(d);
             if (scopeAt >= d) leaveScopes(d);
             stops &= (1L << d) - 1;
-            Throwable thrown = null; // strict mode: an onClose's, thrown once the span has closed
-            for (long b = popped; b != 0; ) { // before exitRoot, which may return the rows to the pool
-                int k = 63 - Long.numberOfLeadingZeros(b);
-                b &= ~(1L << k);
-                Consumer<? super Trace> c = scopes[d + k].onClose;
-                if (c == null) continue;
-                Throwable t = fire(c, handles[d + k]);
-                if (thrown == null) thrown = t;
-            }
+            if (d == 0) exitRoot(); // first: what an onClose opens on this thread is not in this lane, closed
+            // strict mode: an onClose's, thrown once the span has closed; all run before idle, which may return the rows to the pool
+            Throwable thrown = popped == 0 ? null : fireBlocks(d, popped);
             if (d == 0 && id == 0 && ctx.scope.onClose != null) {
                 Throwable t = fire(ctx.scope.onClose, handles[0]);
                 if (thrown == null) thrown = t;
             }
-            if (d == 0) exitRoot();
+            if (d == 0) idle();
             if (thrown != null && ctx.strict) throw Context.printerThrew(thrown);
             int misused = leaked + (above > leaked ? 1 : 0);
             if (misused == 0) return;
             ctx.misuses.addAndGet(misused - 1);
             ctx.misuse(leaked > 0 ? "a nested Trace Block left open, closed by an enclosing close" : "span closed while a child span was open");
+        }
+
+        /**
+         * Runs the {@code onClose} of the nested Trace Blocks popped at depths {@code d + k}, for the bits
+         * {@code k} of {@code popped}, the innermost first; what the first one threw. When several were popped
+         * (left open, closed by an enclosing close), each one's record, handle and stamp leave their depth
+         * before any runs, so a trace an {@code onClose} opens on this thread takes new ones there, and come back
+         * just before its own runs, unless its depth is open again: no {@code onClose} resets another's.
+         */
+        private Throwable fireBlocks(int d, long popped) {
+            boolean held = (popped & popped - 1) != 0, frames = frameName != null;
+            Scope[] rec = null; // allocated only when held: a misuse healed
+            Trace[] hs = null;
+            long[] st = null, dur = null;
+            Name[] fn = null;
+            if (held) {
+                int n = 64 - Long.numberOfLeadingZeros(popped);
+                rec = new Scope[n];
+                hs = new Trace[n];
+                st = new long[n];
+                dur = new long[n];
+                fn = new Name[n];
+            }
+            for (long b = held ? popped : 0; b != 0; b &= b - 1) {
+                int k = Long.numberOfTrailingZeros(b), j = d + k;
+                rec[k] = scopes[j];
+                hs[k] = handles[j];
+                st[k] = stampAt[j];
+                if (frames) {
+                    dur[k] = frameDur[j];
+                    fn[k] = frameName[j];
+                }
+                scopes[j] = null;
+                if (!ctx.strict) own[j] = null;
+            }
+            Throwable thrown = null;
+            for (long b = popped; b != 0; ) {
+                int k = 63 - Long.numberOfLeadingZeros(b), j = d + k;
+                b &= ~(1L << k);
+                if (held && j >= depth) {
+                    scopes[j] = rec[k];
+                    handles[j] = hs[k];
+                    if (!ctx.strict) own[j] = hs[k];
+                    stampAt[j] = st[k];
+                    if (frames) {
+                        frameDur[j] = dur[k];
+                        frameName[j] = fn[k];
+                    }
+                }
+                Consumer<? super Trace> c = (held ? rec[k] : scopes[j]).onClose;
+                if (c == null) continue;
+                Throwable t = fire(c, held ? hs[k] : handles[j]);
+                if (thrown == null) thrown = t;
+            }
+            return thrown;
         }
 
         /** Runs {@code onClose} consumer {@code c} with handle {@code h}; what it threw, counted as misuse. */
@@ -2457,7 +2506,7 @@ public final class Tempo {
             slot.current = this;
         }
 
-        /** Unlinks this lane from the slot's chain of open lane roots, which may close in any order. */
+        /** Unlinks this lane, its root just closed, from the slot's chain of open lane roots, which may close in any order; idle follows. */
         private void exitRoot() {
             if (slot.current == this) {
                 slot.current = saved;
@@ -2470,7 +2519,6 @@ public final class Tempo {
                 }
             }
             saved = null;
-            idle();
         }
 
         /** Flags row {@code r}, also after the lane went idle; false once the lane is retired. */

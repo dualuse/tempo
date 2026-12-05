@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Consumer;
 
 import static io.github.dualuse.tempo.Tempo.NOOP;
 import static io.github.dualuse.tempo.TempoTest.allocatedBy;
@@ -1141,6 +1142,68 @@ class BlockTest {
         assertSame(NOOP, Tempo.current());
         assertEquals(1, strict.misuses());
         strict.release();
+    }
+
+    /**
+     * An onClose that opens a nested trace while the nested Trace Blocks left open are closed for it (an
+     * instrumented logger) does not reset those whose onClose runs after it: each prints its own line.
+     */
+    @Test
+    void anOnCloseOpeningANestedTraceKeepsTheOnCloseOfTheOthersPopped() {
+        for (boolean strict : new boolean[] {false, true}) {
+            List<String> out = new ArrayList<>();
+            Consumer<String> log = line -> {
+                try (Trace x = Tempo.trace(DECODE)) {
+                    clock.add(500);
+                }
+                out.add(line);
+            };
+            Trace req = Tempo.trace(SEARCH, opts().strict(strict));
+            Trace a = Tempo.trace(INDEX).printOnClose(log, "a");
+            clock.add(1_000_000);
+            Tempo.trace(RERANK).printOnClose(log, "b"); // left open
+            clock.add(1_000_000);
+            if (strict) assertThrows(AssertionError.class, a::close); // thrown once it closed
+            else a.close();
+            assertEquals(List.of("b: 0.001s", "a: 0.002s"), out);
+            assertEquals(1, req.misuses());              // the nested Trace Block left open
+            assertSame(req, Tempo.current());
+            req.close();
+            req.release();
+        }
+    }
+
+    /**
+     * Inside the onClose of a trace's root, the trace is closed: a trace opened there is a new one, and
+     * Tempo.span and Tempo.current see no open span of the closed trace.
+     */
+    @Test
+    void aTraceOpenedInTheOnCloseOfARootIsANewTrace() {
+        List<String> out = new ArrayList<>();
+        Context[] inner = new Context[1];
+        Span[] current = new Span[1];
+        Trace req = Tempo.trace(SEARCH, opts());
+        Tempo.trace(RERANK).printOnClose(line -> {
+            current[0] = Tempo.current();
+            out.add(line);
+        }, "in");
+        Tempo.span(LOAD);                                // left open: popped with the nested Trace Block
+        req.printOnClose(line -> {
+            try (Trace x = Tempo.trace(DECODE)) {
+                inner[0] = x.ctx();
+                Tempo.span(LOAD).close();
+            }
+            out.add(line);
+        }, null);
+        clock.add(1_000_000);
+        req.close();
+        assertEquals(List.of("in: 0.001s", "0.001s"), out);
+        assertSame(NOOP, current[0]);
+        assertNotNull(inner[0]);
+        assertNotSame(req.ctx(), inner[0]);
+        assertEquals(0, inner[0].misuses.get());
+        assertEquals(2, req.misuses());                  // the nested Trace Block left open, and one heal of spans
+        req.release();
     }
 
     /** A nested Trace Block past the depth cap is the inert NOOP: it records nothing, and closing it does nothing. */
